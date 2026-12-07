@@ -14346,6 +14346,124 @@ mod text_safety_tests {
         assert!(left_aside.is_empty(), "left aside: {left_aside:?}");
     }
 
+    /// An attach to a removed session whose file is back (Save here, another
+    /// program) before the watcher told the session: the file folds in under
+    /// the path's lock first, so the page gets the file's text and no
+    /// `removed`, and a page already attached stays live and holds the file.
+    /// While the file is still absent the attach gets the removed session and
+    /// `removed`. Documents and drawings alike.
+    #[tokio::test]
+    async fn an_attach_to_a_removed_session_whose_file_is_back_gets_the_file() {
+        let (_cfg, root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        let board = |id: &str| {
+            json!({
+                "type": "excalidraw", "version": 2, "source": "t",
+                "elements": [{"id": id, "type": "rectangle", "version": 1, "versionNonce": 1,
+                              "index": "a1", "isDeleted": false}],
+                "appState": {}, "files": {},
+            })
+            .to_string()
+        };
+        workspace.write_text("n.md", "old text\n").unwrap();
+        workspace.write_text("absent.md", "kept away\n").unwrap();
+        workspace.write_text("b.excalidraw", &board("old")).unwrap();
+        let (first, mut first_frames, _) = attach_page(&state, "n.md", "w-first").await;
+        let (absent, _absent_frames, _) = attach_page(&state, "absent.md", "w-first").await;
+        let mut canvas = state
+            .scene_sessions
+            .attach(&workspace, "b.excalidraw", "w-first")
+            .await
+            .unwrap();
+        let _canvas_frames = canvas.take_frames();
+        for name in ["n.md", "absent.md", "b.excalidraw"] {
+            std::fs::remove_file(root.path().join(name)).unwrap();
+            let removed =
+                WatchEvent::file(WatchKind::Removed, name, WorkspaceGeneration::default());
+            state
+                .doc_sessions
+                .reconcile_event(&workspace, removed.clone())
+                .await;
+            state
+                .scene_sessions
+                .reconcile_event(&workspace, removed)
+                .await;
+        }
+        first.session().test_backdate_pending_removal();
+        absent.session().test_backdate_pending_removal();
+        canvas.session().test_backdate_pending_removal();
+        state.doc_sessions.reconcile_pending(&workspace).await;
+        state.scene_sessions.reconcile_pending(&workspace).await;
+        assert!(
+            first.session().is_removed()
+                && absent.session().is_removed()
+                && canvas.session().is_removed(),
+            "fixture: every removal is held"
+        );
+        drain(&mut first_frames);
+
+        // Save here puts the document back; another program the drawing.
+        let (saved, answer) = http(&state, "PUT", "/api/fs/n.md?if_absent=1", "brand new\n").await;
+        assert_eq!(saved, StatusCode::OK, "{answer}");
+        std::fs::write(root.path().join("b.excalidraw"), board("new")).unwrap();
+
+        let mut second = state
+            .doc_sessions
+            .attach(&workspace, "n.md", "w-second", None)
+            .await
+            .unwrap();
+        let second_frames = drain(&mut second.take_frames());
+        let mut still_absent = state
+            .doc_sessions
+            .attach(&workspace, "absent.md", "w-second", None)
+            .await
+            .unwrap();
+        let absent_frames = drain(&mut still_absent.take_frames());
+        let mut second_canvas = state
+            .scene_sessions
+            .attach(&workspace, "b.excalidraw", "w-second")
+            .await
+            .unwrap();
+        let canvas_frames = drain(&mut second_canvas.take_frames());
+        let first_heard = drain(&mut first_frames);
+        let kinds = |frames: &[Value]| {
+            frames
+                .iter()
+                .map(|frame| frame["type"].as_str().unwrap_or("").to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            (
+                second_frames[0]["doc"].as_str(),
+                second_frames[0]["mtime_ns"].is_string(),
+                kinds(&second_frames).contains(&"removed".to_string()),
+                canvas_frames[0]["elements"][0]["id"].as_str(),
+                kinds(&canvas_frames).contains(&"removed".to_string()),
+                first.session().authority_view().0,
+                kinds(&first_heard).contains(&"closed".to_string()),
+            ),
+            (
+                Some("brand new\n"),
+                true,
+                false,
+                Some("new"),
+                false,
+                "brand new\n".to_string(),
+                false,
+            ),
+            "(document snapshot, it names a file time, removed follows; drawing snapshot's \
+             element, removed follows; the first page's session text, it heard closed)"
+        );
+        assert_eq!(
+            (
+                absent_frames[0]["doc"].as_str(),
+                kinds(&absent_frames).contains(&"removed".to_string()),
+            ),
+            (Some("kept away\n"), true),
+            "a file still absent: the removed session and removed"
+        );
+    }
+
     /// A removed session holds no text of its own: a file put back at its
     /// path folds in as it is, an empty one too, even right after the
     /// session's own write, when an empty read is otherwise waited out as a

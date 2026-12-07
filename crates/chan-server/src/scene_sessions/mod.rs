@@ -2087,10 +2087,11 @@ impl SceneRegistry {
         let path =
             &chan_workspace::fs_ops::rel_path_text(&chan_workspace::fs_ops::validate_rel(path)?);
         loop {
-            // Fast path: live session.
+            // Fast path: live session. A removed one is attached to only
+            // under the path's lock, once the disk has been looked at.
             {
                 let sessions = self.lock_sessions();
-                if let Some(session) = sessions.get(path) {
+                if let Some(session) = sessions.get(path).filter(|session| !session.is_removed()) {
                     if let Some(handle) = self.register_attach(session.clone(), window_id) {
                         return Ok(handle);
                     }
@@ -2106,6 +2107,18 @@ impl SceneRegistry {
             // since a session must never hold a scene its flush could not
             // represent).
             let _path = self.path_locks.lock(path).await;
+            let removed = self
+                .lock_sessions()
+                .get(path)
+                .filter(|session| session.is_removed())
+                .cloned();
+            if let Some(session) = removed {
+                // A file back at a removed session's path folds in before
+                // the page attaches; parity with doc_sessions.
+                if crate::doc_sessions::file_is_back(workspace, path).await {
+                    reconcile_session(&session, workspace).await;
+                }
+            }
             {
                 let sessions = self.lock_sessions();
                 if let Some(session) = sessions.get(path) {
@@ -6786,6 +6799,8 @@ mod tests {
         let fx = fixture(&[("b.excalidraw", &seed)]);
         let (handle, mut frames) = attach(&fx, "b.excalidraw", "w1").await;
         drain(&mut frames);
+        // A session turns removed once its file is gone.
+        std::fs::remove_file(fx.root.path().join("b.excalidraw")).unwrap();
         handle.session().mark_removed();
         let (_late, mut late_frames) = attach(&fx, "b.excalidraw", "w2").await;
         assert_eq!(types(&drain(&mut late_frames)), vec!["snapshot", "removed"]);
@@ -6804,6 +6819,7 @@ mod tests {
             st.flush_failures = 1;
             st.last_flush_error = Some("disk full".into());
         }
+        std::fs::remove_file(fx.root.path().join("b.excalidraw")).unwrap();
         handle.session().mark_removed();
         let (_late, mut late_frames) = attach(&fx, "b.excalidraw", "w2").await;
         assert_eq!(types(&drain(&mut late_frames)), vec!["snapshot", "removed"]);

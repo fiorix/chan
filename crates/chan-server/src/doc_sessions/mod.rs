@@ -3236,10 +3236,11 @@ impl DocRegistry {
         let path =
             &chan_workspace::fs_ops::rel_path_text(&chan_workspace::fs_ops::validate_rel(path)?);
         loop {
-            // Fast path: live session.
+            // Fast path: live session. A removed one is attached to only
+            // under the path's lock, once the disk has been looked at.
             {
                 let sessions = self.lock_sessions();
-                if let Some(session) = sessions.get(path) {
+                if let Some(session) = sessions.get(path).filter(|session| !session.is_removed()) {
                     if let Some(handle) = self.register_attach(session.clone(), window_id, resume) {
                         return Ok(handle);
                     }
@@ -3255,6 +3256,22 @@ impl DocRegistry {
             // enforces the editable-text gate, valid UTF-8, and the size
             // cap).
             let _path = self.path_locks.lock(path).await;
+            let removed = self
+                .lock_sessions()
+                .get(path)
+                .filter(|session| session.is_removed())
+                .cloned();
+            if let Some(session) = removed {
+                // A file back at a removed session's path (Save here, another
+                // program) that the watcher has not told the session of yet:
+                // it folds in now, as the reconciler folds it, so the page
+                // gets the file and never the text the session let go, nor
+                // `removed`. The classic write that put it there holds this
+                // lock through its rename, so it is on disk by now.
+                if file_is_back(workspace, path).await {
+                    reconcile_session(&session, workspace).await;
+                }
+            }
             {
                 let sessions = self.lock_sessions();
                 if let Some(session) = sessions.get(path) {
@@ -4197,6 +4214,20 @@ async fn flush_session_locked(
 /// vanished file routes into the removed path after absence
 /// corroborates. Unreadable content (non-UTF-8, oversized) enters a
 /// retained conflict instead of risking authority loss.
+/// Whether a regular file is at `path` now, for an attach that found a
+/// removed session there. A look that fails finds none.
+pub(crate) async fn file_is_back(workspace: &Arc<Workspace>, path: &str) -> bool {
+    let (workspace, path) = (Arc::clone(workspace), path.to_string());
+    tokio::task::spawn_blocking(move || {
+        matches!(
+            workspace.classify_workspace_path(&path),
+            Ok(chan_workspace::WorkspacePath::Regular(_))
+        )
+    })
+    .await
+    .unwrap_or(false)
+}
+
 pub(crate) async fn reconcile_session(session: &Arc<DocSession>, workspace: &Arc<Workspace>) {
     let io = session.lock_io().await;
     let _io = reconcile_session_locked(session, workspace, false, io).await;
@@ -10883,6 +10914,8 @@ mod tests {
         let (handle, mut frames) = attach(&fx, "a.md", "w1", None).await;
         let epoch = handle.session().epoch().to_string();
         drain(&mut frames);
+        // A session turns removed once its file is gone.
+        std::fs::remove_file(fx.root.path().join("a.md")).unwrap();
         handle.session().mark_removed();
         drain(&mut frames);
 
@@ -10915,6 +10948,7 @@ mod tests {
             st.flush_failures = 1;
             st.last_flush_error = Some("disk full".into());
         }
+        std::fs::remove_file(fx.root.path().join("a.md")).unwrap();
         handle.session().mark_removed();
         let (_late, mut late_frames) = attach(&fx, "a.md", "w2", None).await;
         assert_eq!(types(&drain(&mut late_frames)), vec!["snapshot", "removed"]);
