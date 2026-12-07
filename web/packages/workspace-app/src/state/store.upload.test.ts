@@ -531,6 +531,18 @@ describe("replacing a file", () => {
     }
   });
 
+  test("whose open tab's reload finds the file gone says so, not only that the file was replaced", async () => {
+    resetLayout([fileTab({ id: "replaced-tab", path: "a.md", content: "old body", saved: "old body" })]);
+    vi.spyOn(api, "readStream").mockRejectedValue(new Error("not found: a.md"));
+    try {
+      await fileOps.replaceFileAt("a.md", new File(["new body"], "other.md"));
+      expect(ui.status).toBe("Replaced 'a.md'; reloading its open tab failed, and the tab keeps the text it had");
+    } finally {
+      resetLayout([]);
+      vi.restoreAllMocks();
+    }
+  });
+
   test("with several open tabs says what happened to each one that did not take the new text", async () => {
     resetLayout([
       fileTab({ id: "reloads", path: "a.md", content: "old body", saved: "old body" }),

@@ -3588,22 +3588,30 @@ function promotedDestination(promoted: DraftPromoteResponse): string {
 /// Move a tab that holds text past its base, or the unsaved mark, to `path`,
 /// where its draft was saved, keeping that text: nothing is read over it, and
 /// its next save meets the file that is there now. A Reload still reading the
-/// draft ends here, since its install would put the draft's text over the
-/// tab's and name the draft's file on a tab no longer on it; the tab keeps
-/// its text, as after a read that failed, and the status line says so.
+/// draft ends here (`endLoadKeepingText`).
 function followKeepingText(t: FileTab, path: string): void {
-  if (t.loading) {
-    endTabLoad(t.id);
-    // A choice of Overwrite made while the load ran ends where the load
-    // does, as the load's own end would have ended it.
-    overwritePending.delete(t.id);
-    t.loading = false;
-    t.loadProgress = undefined;
-    notify(`Reload of ${t.path} ended: the draft was saved to ${path}. The tab keeps its text.`);
-  }
+  if (t.loading) endLoadKeepingText(t, `Reload of ${t.path} ended: the draft was saved to ${path}. The tab keeps its text.`);
   t.path = path;
   t.fileMissing = null;
   t.error = null;
+}
+
+/// End the load running on `t`, a tab that holds text past its base or the
+/// unsaved mark and is leaving the path the load reads: the install would
+/// put that path's text over text the file is not known to have, and name
+/// that file on a tab no longer on it. The tab keeps its text, saved text,
+/// marks and tokens, as after a read that failed, and the status line says
+/// `why`.
+function endLoadKeepingText(t: FileTab, why: string): void {
+  endTabLoad(t.id);
+  // A choice of Overwrite made while the load ran ends where the load
+  // does, as the load's own end would have ended it.
+  overwritePending.delete(t.id);
+  t.loading = false;
+  t.loadProgress = undefined;
+  // A save asked for while it read said the file is still loading.
+  t.error = null;
+  notify(why);
 }
 
 /// Follow a promoted draft's tab to `path`, the file the draft became: a
@@ -3778,8 +3786,10 @@ function holdsBuffer(t: FileTab): boolean {
 
 /// Whether `t` holds text the file is not known to have: text past the base
 /// it names, or the unsaved mark. `isDirty` asks this of a tab that is not
-/// loading; a loading tab holds its buffer until the load's install, so a
-/// close asks it too.
+/// loading. A loading tab holds its buffer until the load's install, so what
+/// would remove a tab or put a read over its text asks this too, loading or
+/// not: a close (a draft's included), a move to another window, a layout
+/// reconcile, a draft's promotion, a rename and a replace's reload.
 function holdsUnsavedText(t: FileTab): boolean {
   return t.content !== t.saved || t.unresolvedLiveSave === true;
 }
@@ -3801,22 +3811,23 @@ export const TAB_LOAD_STALL_MS = 30_000;
 /// tab there, with this kind and mode.
 type LoadReopen = { fileKind: FileKind; mode: Mode };
 
-/// End the load running for `tabId`, because its tab has left the layout.
+/// End the load running for `tabId`: its tab has left the layout, or has
+/// left the path the load reads while it holds text the load's install would
+/// replace (`endLoadKeepingText`).
 ///
-/// Removal is the only thing that can decide this. The load itself finds out
-/// that its tab is gone on its next callback, which is whenever the server
-/// sends the next chunk and may be never, so a read parked mid-stream outlives
-/// the close: it holds a connection nobody is waiting for, and a reopen puts
-/// the same tab id back within reach of it. The completion then writes a
-/// download the user cancelled over whatever that id holds now.
+/// The load cannot decide this itself. It finds out that its tab is gone on
+/// its next callback, which is whenever the server sends the next chunk and
+/// may be never, so a read parked mid-stream outlives the close: it holds a
+/// connection nobody is waiting for, and a reopen puts the same tab id back
+/// within reach of it. The completion then writes a download the user
+/// cancelled over whatever that id holds now. A tab that moved is still
+/// there, so nothing the load sees tells it that its read is of another path
+/// than the tab's.
 ///
 /// Retiring the generation is what closes that second door, and it moves
 /// forward rather than being deleted: a later load for the same id counts up
 /// from here, so it can never land on the number a parked read is still
 /// carrying.
-///
-/// A tab that follows its draft to the file it was saved as, with text the
-/// load must not replace, ends its load here too (`followKeepingText`).
 function endTabLoad(tabId: string): void {
   tabLoadControllers.get(tabId)?.abort();
   tabLoadControllers.delete(tabId);
@@ -3956,8 +3967,10 @@ async function loadTabContent(
       // keeps its text and base, the banner says the file changed where the
       // read found other text, and the next save meets that file as a write
       // or a conflict. A re-open read another file than the tab's, which
-      // says nothing of the tab's own.
+      // says nothing of the tab's own. A save asked for during the read
+      // ("file is still loading") left nothing to say once it ends.
       if (!reopen && r.content !== t.saved) t.externalChange = true;
+      t.error = null;
       notify(`${verb} of ${path} was not applied: the tab was edited while it read. The tab keeps its text.`);
       return "edited";
     }
@@ -3999,9 +4012,14 @@ async function loadTabContent(
     if (!t) return "ended";
     if (isMissingFileError(e)) {
       // The file a re-open picked is gone too; the tab is missing its own
-      // already, and stays as it was.
-      if (reopen) notify(`Re-open of ${path} failed: not found. The tab keeps the text it had.`);
-      else markFileMissing(t);
+      // already, and stays as it was, with nothing left of a save's word
+      // that the file is still loading.
+      if (reopen) {
+        t.error = null;
+        notify(`Re-open of ${path} failed: not found. The tab keeps the text it had.`);
+      } else {
+        markFileMissing(t);
+      }
       return "missing";
     }
     const reason = (e as Error).message;
@@ -5302,7 +5320,9 @@ export function enterPaneMode(): void {
 ///
 /// Everything else stays the draft's, `content` first of all: the editors
 /// stay mounted on the draft's tabs while the mode is up, so a remote edit
-/// applied then lives there and has to survive the commit.
+/// applied then lives there and has to survive the commit. The path, kind
+/// and mode stay the draft's too, unless the live tab moved to another file
+/// during the mode (`carryLiveAuthorityState`).
 const PANE_MODE_SESSION_FIELDS = [
   "diskConflicted",
   "externalChange",
@@ -5415,6 +5435,18 @@ function carryLiveAuthorityState(next: LayoutState): void {
       if (t.kind !== "file") continue;
       const from = live.get(t.id);
       if (!from) continue;
+      // The live tab moved to another file during the mode (a rename, a
+      // pick's re-open that installed, a draft's promotion), which is where
+      // the live tree changes a tab's kind and mode: the path, kind and mode
+      // describe the file the fields below name, and the draft goes there
+      // whichever buffer it keeps. Where both copies' texts moved, it keeps
+      // its own text, base and create-only on that path, and its next save
+      // meets the file there as a write or the conflict.
+      if (from.path !== t.path) {
+        t.path = from.path;
+        t.fileKind = from.fileKind;
+        t.mode = from.mode;
+      }
       for (const field of PANE_MODE_SESSION_FIELDS) {
         (t as Record<string, unknown>)[field] = from[field];
       }
@@ -10221,7 +10253,12 @@ export function tabsForPath(path: string): { paneId: string; tabId: string }[] {
 /// Tabs that were dirty stay dirty after the rename: the user's
 /// unsaved buffer follows the file. If the new path doesn't accept
 /// it (kind change, etc.) the next save surfaces the failure beside
-/// the editor.
+/// the editor. Create-only goes with the tab too: the renamed file
+/// is one the tab still holds no token for.
+///
+/// A load running on a renamed tab reads the path the file left, and
+/// its install would put that answer on a tab no longer on it, so the
+/// load ends here (`followRenameWhileLoading`).
 export function rekeyTabsForRename(from: string, to: string): void {
   // Move the persisted caret(s) with the file/dir so a renamed file keeps its
   // remembered caret and does not orphan a stale entry.
@@ -10232,6 +10269,7 @@ export function rekeyTabsForRename(from: string, to: string): void {
     if (node.kind !== "leaf") continue;
     for (const t of allPaneTabs(node)) {
       if (t.kind !== "file") continue;
+      const before = t.path;
       if (t.path === from) {
         // The doc session is keyed to the old path server-side; detach
         // now and let the acquire effect re-attach under the new path.
@@ -10248,6 +10286,20 @@ export function rekeyTabsForRename(from: string, to: string): void {
       if (!isExcalidraw(t.path) && t.saveError?.startsWith(DRAWING_PARSE_FAILURE_PREFIX)) {
         t.saveError = null;
       }
+      if (t.loading) followRenameWhileLoading(t, before);
     }
   }
+}
+
+/// End the load of a tab a rename moved from `before`: its read is of the
+/// path the file left. A tab that holds unsaved text keeps it with the base
+/// it descends from, as after a read that failed, and the status line says
+/// so; any other tab (a clean buffer, a first open) is read again where the
+/// file now is, a load that supersedes the one reading `before`.
+function followRenameWhileLoading(t: FileTab, before: string): void {
+  if (holdsUnsavedText(t)) {
+    endLoadKeepingText(t, `Reload of ${before} ended: the file was renamed to ${t.path}. The tab keeps its text.`);
+    return;
+  }
+  void loadTabContent(t.id, t.path);
 }

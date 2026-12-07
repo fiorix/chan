@@ -71,6 +71,8 @@ type Put = { token: string | null; base: string | null; ifAbsent: string | null;
 let file: ServedFile | null = null;
 let server: "durable" | "older" = "durable";
 let puts: Put[] = [];
+/// The path of every write, in order.
+let paths: string[] = [];
 /// Run once after the next read is answered: another program acting between
 /// a read and the write that follows it.
 let afterRead: (() => void) | null = null;
@@ -146,6 +148,7 @@ function serve(): void {
       body: String(init?.body ?? ""),
     };
     puts.push(put);
+    paths.push(url.pathname);
     if (failNextPut) {
       failNextPut = false;
       throw new TypeError("network error");
@@ -184,6 +187,7 @@ beforeEach(() => {
   file = null;
   server = "durable";
   puts = [];
+  paths = [];
   afterRead = null;
   failNextPut = false;
   conflictedOnServer = false;
@@ -666,6 +670,27 @@ describe("create-only through Hybrid Nav goes with the base the committed tab na
     });
   });
 
+  test("a rename on the live tree during the mode: the committed tab is on the file's new path, create-only, and its save meets that file as the write conflict", async () => {
+    resetLayout([missingTab()]);
+    afterRead = () => (file = { text: "theirs", token: "300" });
+    await saveMissingTabHere(TAB);
+    dismissConflict();
+    enterPaneMode();
+    rekeyTabsForRename(PATH, "notes/b.md");
+    commitPaneMode();
+    const t = readTab(TAB)!;
+    const committed = { path: t.path, token: t.savedMtimeNs ?? null };
+    t.content = `${TYPED}!`;
+    await saveTab(t);
+
+    expect({ committed, path: paths.at(-1), put: puts.at(-1), file: file?.text, prompt: prompt() }).toEqual({
+      committed: { path: "notes/b.md", token: null },
+      path: "/api/fs/notes/b.md",
+      put: { token: null, base: null, ifAbsent: "1", body: `${TYPED}!` },
+      file: "theirs",
+      prompt: { open: true, tab: TAB, current: "300" },
+    });
+  });
 });
 
 describe("a workspace write names the hash of the text it is based on", () => {

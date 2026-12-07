@@ -28,6 +28,7 @@ import {
   layout,
   openInPane,
   paneMode,
+  rekeyTabsForRename,
   reloadTabFromDisk,
   saveTab,
   type FileTab,
@@ -49,6 +50,8 @@ let notes: string[] = [];
 let writes: { token: string | null; body: string }[] = [];
 /// The path of every write, in order.
 let puts: string[] = [];
+/// The path of every read, in order.
+let reads: string[] = [];
 /// The read a test holds open, line by line.
 let held: HeldRead | null = null;
 /// How the next read is answered when no test holds it. `silent` is a
@@ -100,6 +103,7 @@ function serve(): void {
     const url = new URL(String(input), window.location.origin);
     if (!url.pathname.startsWith("/api/fs/")) return json(200, {});
     if ((init?.method ?? "GET") === "GET") {
+      reads.push(url.pathname);
       const how = nextRead;
       nextRead = "serve";
       if (how === "hold") {
@@ -187,6 +191,7 @@ beforeEach(() => {
   notes = [];
   writes = [];
   puts = [];
+  reads = [];
   held = null;
   nextRead = "serve";
   window.history.replaceState(null, "", "/?t=token&w=w-ws");
@@ -658,6 +663,86 @@ describe("a move to another window while a load reads", () => {
   });
 });
 
+describe("a rename while a load reads", () => {
+  test("over a tab that holds unsaved text ends the read: its answer installs nothing, and the tab keeps its text and base on the new path and says so", async () => {
+    resetLayout([heldTab()]);
+    nextRead = "hold";
+    const reloading = reloadTabFromDisk(TAB);
+    await settle();
+    held!.meta(file!);
+    held!.chunk("the", 3);
+    await settle();
+    rekeyTabsForRename(PATH, "notes/b.md");
+    held!.finish(file!, 3);
+    await reloading;
+    await settle();
+
+    const t = readTab(TAB)!;
+    expect({ path: t.path, ...what(t), reads, notes }).toEqual({
+      path: "notes/b.md",
+      ...KEPT,
+      reads: ["/api/fs/notes/a.md"],
+      notes: ["Reload of notes/a.md ended: the file was renamed to notes/b.md. The tab keeps its text."],
+    });
+  });
+
+  test("with a save asked for during the read: the save writes nothing, and its word that the file is still loading ends with the read", async () => {
+    resetLayout([heldTab()]);
+    nextRead = "hold";
+    const reloading = reloadTabFromDisk(TAB);
+    await settle();
+    held!.meta(file!);
+    await settle();
+    await saveTab(readTab(TAB)!);
+    const during = readTab(TAB)!.error;
+    rekeyTabsForRename(PATH, "notes/b.md");
+    held!.finish(file!, 0);
+    await reloading;
+    await settle();
+
+    const t = readTab(TAB)!;
+    expect({ during, path: t.path, ...what(t), writes }).toEqual({
+      during: "file is still loading",
+      path: "notes/b.md",
+      ...KEPT,
+      writes: [],
+    });
+  });
+
+  // Guards: a tab whose buffer the file's text may replace is read again at
+  // its new path, and the old path's answer installs nothing.
+  test.each([
+    ["a clean tab", { content: "old", unresolvedLiveSave: false, saveError: null, externalChange: false }],
+    ["a first open", { content: "", saved: "", savedMtime: null, savedMtimeNs: null, unresolvedLiveSave: false,
+      saveError: null, externalChange: false }],
+  ] as const)("over %s ends the read and reads the file again at its new path", async (_what, over) => {
+    resetLayout([heldTab(over)]);
+    nextRead = "hold";
+    const reloading = reloadTabFromDisk(TAB);
+    await settle();
+    const old = held!;
+    file = { text: "the renamed file", token: "160" };
+    rekeyTabsForRename(PATH, "notes/b.md");
+    await settle();
+    old.meta({ text: "theirs to", token: "150" });
+    old.finish({ text: "theirs to", token: "150" }, 0);
+    await reloading;
+    await settle();
+
+    const t = readTab(TAB)!;
+    expect({ path: t.path, content: t.content, saved: t.saved, token: t.savedMtimeNs, loading: t.loading, reads, notes })
+      .toEqual({
+        path: "notes/b.md",
+        content: "the renamed file",
+        saved: "the renamed file",
+        token: "160",
+        loading: false,
+        reads: ["/api/fs/notes/a.md", "/api/fs/notes/b.md"],
+        notes: [],
+      });
+  });
+});
+
 describe("text typed into Hybrid Nav's shown copy while a load reads", () => {
   function shownCopy(): FileTab {
     const node = paneMode.draft!.nodes["pane-test"] as LeafNode;
@@ -735,6 +820,51 @@ describe("text typed into Hybrid Nav's shown copy while a load reads", () => {
       token: "100",
       loading: false,
       banner: true,
+    });
+  });
+
+  test("with a save asked for during the read: the save's word that the file is still loading ends where the load ends, edited", async () => {
+    resetLayout([heldTab(CLEAN)]);
+    enterPaneMode();
+    nextRead = "hold";
+    const reloading = reloadTabFromDisk(TAB);
+    await settle();
+    held!.meta(file!);
+    await settle();
+    await saveTab(readTab(TAB)!);
+    const during = readTab(TAB)!.error;
+    shownCopy().content = "important plus mine";
+    commitPaneMode();
+    held!.finish(file!, 0);
+    await reloading;
+
+    const t = readTab(TAB)!;
+    expect({ during, error: t.error, loading: t.loading, content: t.content }).toEqual({
+      during: "file is still loading",
+      error: null,
+      loading: false,
+      content: "important plus mine",
+    });
+  });
+
+  test("and the live tab took the file's text and was renamed during the mode: the commit moves the tab to the new path with the typed text over the base it descends from", async () => {
+    resetLayout([heldTab(CLEAN)]);
+    enterPaneMode();
+    shownCopy().content = "important plus mine";
+    await reloadTabFromDisk(TAB);
+    rekeyTabsForRename(PATH, "notes/b.md");
+    commitPaneMode();
+    const t = readTab(TAB)!;
+    const committed = { path: t.path, content: t.content, saved: t.saved, token: t.savedMtimeNs ?? null,
+      banner: t.externalChange };
+    await saveTab(t);
+
+    expect({ committed, puts, writes, prompt: conflictDialog.open, file: file!.text }).toEqual({
+      committed: { path: "notes/b.md", content: "important plus mine", saved: "important", token: "100", banner: true },
+      puts: ["/api/fs/notes/b.md"],
+      writes: [{ token: "100", body: "important plus mine" }],
+      prompt: true,
+      file: "theirs to",
     });
   });
 });
@@ -874,6 +1004,97 @@ describe("a missing file's re-open by a pick", () => {
     const t = readTab(TAB)!;
     expect({ path: t.path, content: t.content, saved: t.saved, missing: t.fileMissing, token: t.savedMtimeNs }).toEqual({
       path: MOVED, content: "theirs to", saved: "theirs to", missing: null, token: "150",
+    });
+  });
+
+  test("whose read completes on a file of another kind takes that file's kind and mode with its path", async () => {
+    resetLayout([{ ...missing(), mode: "wysiwyg" }]);
+    beginMissingFileReopen(TAB, "open");
+    await openInPane("pane-test", "moved/a.txt");
+
+    const t = readTab(TAB)!;
+    expect({ path: t.path, kind: t.fileKind, mode: t.mode, content: t.content }).toEqual({
+      path: "moved/a.txt", kind: "text", mode: "source", content: "theirs to",
+    });
+  });
+
+  test("with a save asked for during the read: the save's word that the file is still loading ends where the picked file is found gone", async () => {
+    resetLayout([missing()]);
+    beginMissingFileReopen(TAB, "open");
+    nextRead = "hold";
+    const reopening = openInPane("pane-test", MOVED);
+    await settle();
+    await saveTab(readTab(TAB)!);
+    const during = readTab(TAB)!.error;
+    held!.send({ type: "error", error: `not found: ${MOVED}` });
+    held!.close();
+    await reopening;
+
+    const t = readTab(TAB)!;
+    expect({ during, error: t.error, missing: t.fileMissing?.path ?? null, content: t.content, notes }).toEqual({
+      during: "file is still loading",
+      error: null,
+      missing: PATH,
+      content: "important",
+      notes: [`Re-open of ${MOVED} failed: not found. The tab keeps the text it had.`],
+    });
+  });
+
+  describe("and Hybrid Nav", () => {
+    function shownCopy(): FileTab {
+      const node = paneMode.draft!.nodes["pane-test"] as LeafNode;
+      return node.tabs.find((t) => t.id === TAB) as FileTab;
+    }
+
+    // A guard: the read is of another file than the tab's, so it says
+    // nothing of a change to the tab's own file.
+    test("whose tab was edited while it read installs nothing and raises no changed-on-disk banner", async () => {
+      resetLayout([missing()]);
+      beginMissingFileReopen(TAB, "open");
+      nextRead = "hold";
+      const reopening = openInPane("pane-test", MOVED);
+      await settle();
+      enterPaneMode();
+      shownCopy().content = "important plus mine";
+      commitPaneMode();
+      held!.meta(file!);
+      held!.finish(file!, 0);
+      await reopening;
+
+      const t = readTab(TAB)!;
+      expect({ path: t.path, content: t.content, missing: t.fileMissing?.path ?? null, banner: t.externalChange ?? false,
+        notes }).toEqual({
+        path: PATH,
+        content: "important plus mine",
+        missing: PATH,
+        banner: false,
+        notes: [`Re-open of ${MOVED} was not applied: the tab was edited while it read. The tab keeps its text.`],
+      });
+    });
+
+    test("whose read installs on the live tree during the mode: the committed tab is on the picked file, with its kind, mode and text, and saves there", async () => {
+      const PICKED = "moved/a.txt";
+      resetLayout([{ ...missing(), mode: "wysiwyg" }]);
+      beginMissingFileReopen(TAB, "open");
+      nextRead = "hold";
+      const reopening = openInPane("pane-test", PICKED);
+      await settle();
+      enterPaneMode();
+      held!.meta(file!);
+      held!.finish(file!, 0);
+      await reopening;
+      commitPaneMode();
+      const t = readTab(TAB)!;
+      const committed = { path: t.path, kind: t.fileKind, mode: t.mode, content: t.content, token: t.savedMtimeNs ?? null,
+        missing: t.fileMissing };
+      t.content = "theirs to, edited";
+      await saveTab(t);
+
+      expect({ committed, puts, writes }).toEqual({
+        committed: { path: PICKED, kind: "text", mode: "source", content: "theirs to", token: "150", missing: null },
+        puts: [`/api/fs/${PICKED}`],
+        writes: [{ token: "150", body: "theirs to, edited" }],
+      });
     });
   });
 });
