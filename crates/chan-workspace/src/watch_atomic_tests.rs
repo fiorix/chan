@@ -250,6 +250,26 @@ fn ordinary_renames_keep_their_paths_and_cookies_beside_a_save() {
     ]);
 }
 
+/// A file moved aside to a reserved name, as a conditional removal does
+/// before it judges the file, leaves its path as a file moved out of the
+/// root does; its return from that name to the path is the path created.
+#[test]
+fn a_file_moved_aside_leaves_its_path_and_its_return_creates_it() {
+    let aside = "notes/.chan-write-new-a-0001";
+    let mut trace = Trace::new();
+    trace.rename(RenameMode::From, &["notes/a.md"], 31);
+    trace.rename(RenameMode::To, &[aside], 31);
+    trace.rename(RenameMode::Both, &["notes/a.md", aside], 31);
+    trace.rename(RenameMode::From, &[aside], 32);
+    trace.rename(RenameMode::To, &["notes/a.md"], 32);
+    trace.rename(RenameMode::Both, &[aside, "notes/a.md"], 32);
+    let generation = trace.policy.read().unwrap().generation();
+    trace.assert_events(&[
+        WatchEvent::rename(Some("notes/a.md".into()), None, false, Some(31), generation),
+        trace.file(WatchKind::Created, "notes/a.md"),
+    ]);
+}
+
 #[test]
 fn untracked_windows_and_fsevents_shapes_keep_backend_mapping() {
     for mode in [RenameMode::To, RenameMode::Any] {

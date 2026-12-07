@@ -169,6 +169,25 @@ pub enum WorkspacePath {
     Special(fs_ops::PathKind),
 }
 
+/// What [`Workspace::remove_if_empty`] did with its path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EmptyRemoval {
+    /// The file was empty, and is in the trash.
+    Removed,
+    /// The path holds something other than an empty regular file, and it
+    /// stays at its name.
+    Kept,
+    /// The file the removal moved aside held something, and another file
+    /// took its name meanwhile: it is kept beside that name, at this
+    /// root-relative path.
+    KeptBeside(String),
+}
+
+/// How many free names beside its own a file
+/// [`Workspace::remove_if_empty`] moved aside tries when another file took
+/// its name, each taken by yet another writer before the rename.
+const PUT_BACK_ATTEMPTS: usize = 16;
+
 /// Successful strict write preflight.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WritableFile {
@@ -733,6 +752,68 @@ impl RecoveryWorker {
 impl Drop for RecoveryWorker {
     fn drop(&mut self) {
         self.stop_and_join();
+    }
+}
+
+/// One-shot steps inside [`Workspace::remove_if_empty`], for a test that
+/// plays another program writing at a point the removal cannot be paused at
+/// from outside.
+///
+/// Compiled for this crate's tests and for downstream test builds that
+/// enable `test-hooks`. A hook is keyed by the file's path under the
+/// workspace's root ([`Workspace::root`]) and the step, runs once, when a
+/// removal of that file reaches the step, and the guard [`at`] returns
+/// removes a hook no removal ran.
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub mod empty_removal_hooks {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{LazyLock, Mutex, PoisonError};
+
+    /// Where in the removal a hook runs.
+    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+    pub enum Step {
+        /// After the look that found an empty file, before the move aside.
+        Looked,
+        /// After the move aside, before the moved file is judged.
+        MovedAside,
+    }
+
+    type Key = (PathBuf, Step);
+    type Hook = Box<dyn FnOnce() + Send>;
+    static HOOKS: LazyLock<Mutex<HashMap<Key, Hook>>> = LazyLock::new(Default::default);
+
+    /// Removes its hook if no removal ran it.
+    pub struct HookGuard(Key);
+
+    impl Drop for HookGuard {
+        fn drop(&mut self) {
+            HOOKS
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&self.0);
+        }
+    }
+
+    /// Run `hook` once when a removal of the file at `path` reaches `step`.
+    pub fn at(path: &Path, step: Step, hook: impl FnOnce() + Send + 'static) -> HookGuard {
+        let key = (path.to_path_buf(), step);
+        HOOKS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key.clone(), Box::new(hook));
+        HookGuard(key)
+    }
+
+    pub(super) fn run(path: &Path, step: Step) {
+        let hook = HOOKS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&(path.to_path_buf(), step));
+        if let Some(hook) = hook {
+            hook();
+        }
     }
 }
 
@@ -2661,6 +2742,129 @@ impl Workspace {
         // file is the cosmetic ghost).
         self.cleanup_after_remove(rel, &indexed_paths);
         Ok(())
+    }
+
+    /// Soft-delete `rel` only while it is an empty regular file, judged by
+    /// the file the removal takes, not by an earlier look at the path. The
+    /// caller holds whatever lock orders its own writes to the path.
+    ///
+    /// A path that is missing is `NotFound`; one that holds a directory, a
+    /// special file or a file with bytes in it is kept. An empty file is
+    /// first moved aside, by a rename that refuses an existing name, to a
+    /// private name in its folder that nothing lists or indexes, so no
+    /// program that opens the path from then on reaches it. The moved file
+    /// is then judged by its own handle: still an empty regular file, it
+    /// goes to the trash recorded under its name; otherwise (another program
+    /// wrote to it after the look, in place or by putting a new file at the
+    /// path) it goes back to its name, by a rename that refuses an existing
+    /// name, and is kept. When another file took the name while it was
+    /// aside, it is kept beside that name instead, under the first free
+    /// `<stem> copy<ext>` name, and nothing at the name is touched.
+    ///
+    /// What this cannot see is a program that holds the file open from
+    /// before the move and writes to it after the moved file's look: that
+    /// text goes to the trash with the file, where `trash_restore` gets it
+    /// back.
+    pub fn remove_if_empty(&self, rel: &str) -> Result<EmptyRemoval> {
+        let rel_path = self.rel(rel)?;
+        let rel_key = fs_ops::rel_path_text(&rel_path);
+        let rel = rel_key.as_str();
+        let dir = self.fs.dir();
+        let meta = match dir.symlink_metadata(&rel_path) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(ChanError::NotFound(format!("not found: {rel}")));
+            }
+            Err(error) => return Err(fs_ops::map_cap_err(error, &rel_path)),
+        };
+        let file_type = meta.file_type();
+        if !file_type.is_file() || file_type.is_symlink() || meta.len() > 0 {
+            return Ok(EmptyRemoval::Kept);
+        }
+        #[cfg(any(test, feature = "test-hooks"))]
+        empty_removal_hooks::run(
+            &self.root().join(&rel_path),
+            empty_removal_hooks::Step::Looked,
+        );
+        let folder = rel_path.parent().unwrap_or(Path::new(""));
+        let aside = match fs_ops::move_aside(folder, |to| self.fs.rename_no_replace(&rel_path, to))
+        {
+            Ok(aside) => aside,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(ChanError::NotFound(format!("not found: {rel}")));
+            }
+            Err(error) => return Err(fs_ops::map_cap_err(error, &rel_path)),
+        };
+        #[cfg(any(test, feature = "test-hooks"))]
+        empty_removal_hooks::run(
+            &self.root().join(&rel_path),
+            empty_removal_hooks::Step::MovedAside,
+        );
+        let moved_is_empty = dir
+            .symlink_metadata(&aside)
+            .is_ok_and(|meta| meta.file_type().is_file() && !meta.file_type().is_symlink())
+            && dir
+                .open(&aside)
+                .and_then(|file| file.metadata())
+                .is_ok_and(|meta| meta.is_file() && meta.len() == 0);
+        if !moved_is_empty {
+            return self.put_back(&aside, &rel_path, rel);
+        }
+        let abs = self.entry.root_path.join(&rel_path);
+        let indexed_paths = self.collect_indexed_paths_for_remove(&abs, rel, false);
+        let _ = trash::sweep_expired(&self.paths.trash, TRASH_RETENTION_SECS);
+        if let Err(error) = trash::move_into(
+            &self.paths.trash,
+            &self.entry.root_path.join(&aside),
+            rel,
+            false,
+        ) {
+            // Nothing in it, but a file left aside is out of sight.
+            let _ = self.put_back(&aside, &rel_path, rel);
+            return Err(error);
+        }
+        self.cleanup_after_remove(rel, &indexed_paths);
+        Ok(EmptyRemoval::Removed)
+    }
+
+    /// Return a file [`Workspace::remove_if_empty`] moved aside to `rel_path`,
+    /// or beside it when another file took that name meanwhile.
+    fn put_back(&self, aside: &Path, rel_path: &Path, rel: &str) -> Result<EmptyRemoval> {
+        let stranded = |error: std::io::Error| {
+            ChanError::io_with_context(
+                error,
+                format!(
+                    "{rel} was moved aside to {} and could not be put back",
+                    aside.display()
+                ),
+            )
+        };
+        match self.fs.rename_no_replace(aside, rel_path) {
+            Ok(()) => return Ok(EmptyRemoval::Kept),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(stranded(error)),
+        }
+        let folder = rel_path
+            .parent()
+            .map(fs_ops::rel_path_text)
+            .unwrap_or_default();
+        let leaf = rel_path
+            .file_name()
+            .and_then(|leaf| leaf.to_str())
+            .ok_or(ChanError::PathEmpty)?;
+        for _ in 0..PUT_BACK_ATTEMPTS {
+            let beside = self.fs.resolve_free_name(&folder, leaf)?;
+            match self.fs.rename_no_replace(aside, Path::new(&beside)) {
+                Ok(()) if beside == rel => return Ok(EmptyRemoval::Kept),
+                Ok(()) => return Ok(EmptyRemoval::KeptBeside(beside)),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(stranded(error)),
+            }
+        }
+        Err(stranded(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "every name tried beside it was taken",
+        )))
     }
 
     /// Walk the (still-present) target of a `remove` and collect

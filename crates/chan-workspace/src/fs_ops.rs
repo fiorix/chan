@@ -45,7 +45,7 @@ use crate::workspace::WorkspaceGeneration;
 #[path = "atomic_write_temp.rs"]
 mod atomic_write_temp;
 use atomic_write_temp::AtomicWriteStage;
-pub(crate) use atomic_write_temp::{AtomicWriteDestination, AtomicWriteTemp};
+pub(crate) use atomic_write_temp::{move_aside, AtomicWriteDestination, AtomicWriteTemp};
 
 /// Semantic policy applied by `Workspace::write_atomic_stream`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -8378,8 +8378,12 @@ pub async fn api_delete_file(
 /// write on the disk path holds it from its last look through its rename, so
 /// a classic write lands before the look or after the removal. It is taken
 /// without a thread, and the blocking job that looks and removes owns it.
-/// Another program can still fill the file between the look and the removal,
-/// which moves it to the trash.
+/// Another program's write is judged by the file itself
+/// ([`chan_workspace::Workspace::remove_if_empty`]): the file is moved aside
+/// before it is judged, so one filled after the look goes back to its name,
+/// or is kept beside it (`kept_as`) when another file took the name. A
+/// program that holds the file open from before the move and writes after
+/// the moved file's look sends that text to the trash with the file.
 async fn delete_if_empty(
     state: &Arc<AppState>,
     workspace: Arc<chan_workspace::Workspace>,
@@ -8405,27 +8409,23 @@ async fn delete_if_empty(
         })
         .unwrap_or(false);
     if holds_text {
-        return file_not_empty_response();
+        return file_not_empty_response(None);
     }
     let reservation = state.self_writes.reserve_from(&path, window);
     let removed = run_blocking("delete empty file", move || {
         let _path_lock = path_lock;
-        match workspace.classify_workspace_path(&path)? {
-            chan_workspace::WorkspacePath::Regular(stat) if stat.size == 0 => {
-                workspace.remove(&path).map(|()| true)
-            }
-            chan_workspace::WorkspacePath::Missing => Err(chan_workspace::ChanError::NotFound(
-                format!("not found: {path}"),
-            )),
-            _ => Ok(false),
-        }
+        workspace.remove_if_empty(&path)
     })
     .await;
     match removed {
-        Ok(Ok(true)) => StatusCode::NO_CONTENT.into_response(),
-        Ok(Ok(false)) => {
+        Ok(Ok(chan_workspace::EmptyRemoval::Removed)) => StatusCode::NO_CONTENT.into_response(),
+        Ok(Ok(chan_workspace::EmptyRemoval::Kept)) => {
             state.self_writes.cancel(reservation);
-            file_not_empty_response()
+            file_not_empty_response(None)
+        }
+        Ok(Ok(chan_workspace::EmptyRemoval::KeptBeside(beside))) => {
+            state.self_writes.cancel(reservation);
+            file_not_empty_response(Some(beside))
         }
         Ok(Err(error)) => {
             state.self_writes.cancel(reservation);
@@ -8438,13 +8438,29 @@ async fn delete_if_empty(
     }
 }
 
-/// The refusal of [`delete_if_empty`]: the file is not empty, and is kept.
-fn file_not_empty_response() -> Response {
+/// The body of [`file_not_empty_response`].
+#[derive(Serialize)]
+struct FileNotEmptyBody {
+    /// Where the file is kept when another file took its name while the
+    /// discard had it aside: the root-relative path beside that name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    kept_as: Option<String>,
+}
+
+/// The refusal of [`delete_if_empty`]: the file is not empty, and is kept,
+/// at its name or at `kept_as`.
+fn file_not_empty_response(kept_as: Option<String>) -> Response {
+    let error = match &kept_as {
+        Some(beside) => format!(
+            "the file is not empty, so it was kept, as {beside}: another file took its name"
+        ),
+        None => "the file is not empty, so it was kept".into(),
+    };
     err_code(
         StatusCode::CONFLICT,
-        "the file is not empty, so it was kept".into(),
+        error,
         "file_not_empty",
-        serde_json::Map::new(),
+        FileNotEmptyBody { kept_as },
     )
 }
 
@@ -14207,6 +14223,112 @@ mod text_safety_tests {
             "{body}"
         );
         assert_took_nothing(&state, root.path(), &page, &mut frames);
+    }
+
+    /// The close's discard judges the file it takes, not its look at the
+    /// path: a file another program writes after the look, into it or by
+    /// putting a new file at the path, is found holding text once it is
+    /// moved aside, goes back to its name, and the answer is 409. When
+    /// another file took the name while the filled one was aside, that file
+    /// keeps the name and the filled one is kept beside it, named in the
+    /// answer. An empty file still goes to the trash under its own name, and
+    /// nothing is left aside.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_empty_file_discard_keeps_a_file_written_after_its_look() {
+        use chan_workspace::workspace::empty_removal_hooks::{at, Step};
+        use std::io::Write as _;
+        let (_cfg, root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        for name in ["in-place.md", "replaced.md", "beside.md", "empty.md"] {
+            workspace.write_text(name, "").unwrap();
+        }
+        let write_into = |name: &str| {
+            let file = root.path().join(name);
+            move || {
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&file)
+                    .unwrap()
+                    .write_all(b"agent text\n")
+                    .unwrap();
+            }
+        };
+        let _in_place = at(
+            &workspace.root().join("in-place.md"),
+            Step::Looked,
+            write_into("in-place.md"),
+        );
+        let _replaced = at(&workspace.root().join("replaced.md"), Step::Looked, {
+            let workspace = Arc::clone(&workspace);
+            move || workspace.write_text("replaced.md", "agent text\n").unwrap()
+        });
+        let _filled = at(
+            &workspace.root().join("beside.md"),
+            Step::Looked,
+            write_into("beside.md"),
+        );
+        let _taken = at(&workspace.root().join("beside.md"), Step::MovedAside, {
+            let file = root.path().join("beside.md");
+            move || std::fs::write(&file, "another program's file\n").unwrap()
+        });
+
+        let mut answers = Vec::new();
+        for name in ["in-place.md", "replaced.md", "beside.md", "empty.md"] {
+            let (status, body) =
+                http(&state, "DELETE", &format!("/api/fs/{name}?if_empty=1"), "").await;
+            answers.push((
+                name,
+                status,
+                body["code"].as_str().map(str::to_string),
+                body["kept_as"].as_str().map(str::to_string),
+                std::fs::read_to_string(root.path().join(name)).ok(),
+            ));
+        }
+        let kept = |name, kept_as: Option<&str>, text: &str| {
+            (
+                name,
+                StatusCode::CONFLICT,
+                Some("file_not_empty".to_string()),
+                kept_as.map(str::to_string),
+                Some(text.to_string()),
+            )
+        };
+        assert_eq!(
+            answers,
+            [
+                kept("in-place.md", None, "agent text\n"),
+                kept("replaced.md", None, "agent text\n"),
+                kept(
+                    "beside.md",
+                    Some("beside copy.md"),
+                    "another program's file\n"
+                ),
+                ("empty.md", StatusCode::NO_CONTENT, None, None, None),
+            ],
+            "(path, status, code, kept as, the file at the path after)"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("beside copy.md")).ok(),
+            Some("agent text\n".to_string()),
+            "the filled file kept beside the name"
+        );
+        let trashed: Vec<String> = workspace
+            .trash_list()
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.original_path)
+            .collect();
+        assert_eq!(
+            trashed,
+            ["empty.md"],
+            "the trash holds the empty file alone"
+        );
+        let left_aside: Vec<String> = std::fs::read_dir(root.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(".chan-write-"))
+            .collect();
+        assert!(left_aside.is_empty(), "left aside: {left_aside:?}");
     }
 
     /// The close's discard of a file it found empty deletes the file only

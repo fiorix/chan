@@ -2,6 +2,7 @@ use cap_std::fs::{Dir, File, OpenOptions};
 use std::ffi::OsStr;
 use std::io;
 use std::ops::Deref;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub(super) const PREFIX: &str = ".chan-write-";
@@ -52,6 +53,22 @@ fn create_named<T>(
         io::ErrorKind::AlreadyExists,
         "atomic write temporary names occupied",
     ))
+}
+
+/// Move an entry aside to a fresh temporary name in `folder` (root-relative,
+/// empty for the root): `rename` moves it to the path it is given and
+/// refuses one that exists. The name carries the create marker, so the
+/// watcher reads the entry's return to a visible name as that name created,
+/// and nothing lists, copies or indexes it while it is aside. Answers the
+/// root-relative path it was moved to.
+pub(crate) fn move_aside(
+    folder: &Path,
+    mut rename: impl FnMut(&Path) -> io::Result<()>,
+) -> io::Result<PathBuf> {
+    let ((), name) = create_named(AtomicWriteDestination::Create, &NEXT_NAME, |name| {
+        rename(&folder.join(name))
+    })?;
+    Ok(folder.join(name))
 }
 
 /// `P` is how the temporary holds its parent: borrowed for a write that
