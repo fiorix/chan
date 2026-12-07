@@ -318,7 +318,7 @@ mod tests {
             Arc::new(chan_workspace::NoProgress),
             state.events_tx.clone(),
         ));
-        *state.workspace_cell.write().unwrap() = Some(crate::state::WorkspaceCell {
+        *state.workspace_cell.try_write().unwrap() = Some(crate::state::WorkspaceCell {
             workspace: workspace.clone(),
             watch_handle: None,
             indexer,

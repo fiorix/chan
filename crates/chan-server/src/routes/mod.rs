@@ -133,6 +133,43 @@ pub(crate) async fn blocking_response(
         .unwrap_or_else(IntoResponse::into_response)
 }
 
+/// What a value is dropped by when its drop asks the filesystem or joins a
+/// thread that may: the blocking pool, wherever the owner lets it go.
+pub(crate) struct DropOnPool<T: Send + 'static>(Option<T>);
+
+impl<T: Send + 'static> DropOnPool<T> {
+    pub(crate) fn new(value: T) -> Self {
+        Self(Some(value))
+    }
+
+    /// The value, now the caller's to drop.
+    pub(crate) fn into_inner(mut self) -> T {
+        self.0.take().expect("a value is taken out once")
+    }
+}
+
+impl<T: Send + 'static> std::ops::Deref for DropOnPool<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        self.0.as_ref().expect("a value is taken out once")
+    }
+}
+
+impl<T: Send + 'static> Drop for DropOnPool<T> {
+    fn drop(&mut self) {
+        let Some(value) = self.0.take() else {
+            return;
+        };
+        // Outside a runtime, or once it is shutting down, the value drops
+        // here: there is no pool to hand it to.
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => drop(runtime.spawn_blocking(move || drop(value))),
+            Err(_) => drop(value),
+        }
+    }
+}
+
 pub use attachments::api_post_attachment;
 pub use build_info::api_build_info;
 pub use contacts::{api_get_contacts, api_post_contacts_import};

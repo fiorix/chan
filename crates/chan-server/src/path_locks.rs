@@ -16,6 +16,14 @@
 //! whether it got the lock or was dropped while it waited, and the last one
 //! out removes the entry. The map is bounded by the paths in flight, never by
 //! the paths ever locked.
+//!
+//! A session in the removed state takes no classic write and does not refuse
+//! one, so a write recreating its file may be between its last look at the
+//! sessions and its rename when the page types into that session. The push
+//! that would give the removed session text the file lacks takes the path's
+//! lock without waiting ([`PathLocks::try_lock`]), and is refused while a
+//! write holds it: the path is never published as free while a session at it
+//! holds unwritten text.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -73,13 +81,12 @@ impl PathLocks {
         held
     }
 
-    /// Wait for `path`'s lock on a thread that may block, never a runtime
-    /// worker: there it panics, rather than stall the worker that the
-    /// holder may need to let go.
-    pub(crate) fn lock_blocking(self: &Arc<Self>, path: &str) -> PathGuard {
+    /// `path`'s lock if nobody holds it now, without waiting: for a step
+    /// that runs under a session's state lock and cannot wait.
+    pub(crate) fn try_lock(self: &Arc<Self>, path: &str) -> Option<PathGuard> {
         let (mut held, mutex) = self.enter(path);
-        held.guard = Some(mutex.blocking_lock_owned());
-        held
+        held.guard = Some(mutex.try_lock_owned().ok()?);
+        Some(held)
     }
 
     /// How many paths have a holder or a waiter now.
@@ -147,12 +154,18 @@ mod tests {
         assert_eq!(locks.len(), 0, "a cancelled waiter leaves no entry behind");
     }
 
-    /// The blocking form refuses a runtime worker loudly, before it could
-    /// stall the worker a holder needs to let go.
+    /// A lock taken without waiting is refused while another holds the
+    /// path, and a refusal leaves no entry behind.
     #[tokio::test]
-    #[should_panic(expected = "Cannot block the current thread from within a runtime")]
-    async fn a_blocking_lock_on_a_runtime_worker_panics() {
+    async fn a_lock_taken_without_waiting_is_refused_while_the_path_is_held() {
         let locks = Arc::new(PathLocks::default());
-        let _held = locks.lock_blocking("a.md");
+        let holder = locks.lock("a.md").await;
+        assert!(locks.try_lock("a.md").is_none(), "a held path is refused");
+        drop(holder);
+        assert_eq!(locks.len(), 0, "a refused try leaves no entry");
+        let taken = locks.try_lock("a.md").expect("a free path is taken");
+        assert!(locks.try_lock("a.md").is_none());
+        drop(taken);
+        assert_eq!(locks.len(), 0);
     }
 }

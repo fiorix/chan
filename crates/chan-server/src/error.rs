@@ -196,7 +196,6 @@ pub fn err_state(e: &StateAccessError) -> Response {
             response
         }
         StateAccessError::Missing => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-        StateAccessError::Poisoned => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }
 

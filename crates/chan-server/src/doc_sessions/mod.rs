@@ -71,7 +71,7 @@ use crate::collab_sessions::CloseEnd;
 use chan_library::StopKind;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock, TryLockError};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chan_workspace::{
@@ -99,7 +99,7 @@ use crate::self_writes::{
     check_write_preconditions_based, LiveAuthority, SelfWrites, WritePreconditionError,
     WritePreconditions,
 };
-use crate::state::WorkspaceCell;
+use crate::state::WorkspaceCellLock;
 use changes::{
     changeset_cost, Applied, ApplyError, ChangeSetJson, ChangedLines, DiffBudget, UpdateJson,
 };
@@ -232,8 +232,9 @@ pub struct DocSession {
     io_lock: tokio::sync::Mutex<()>,
     /// Serializes this session's recovery record: each write or removal and
     /// the capture that decides it. Taken after `io_lock` when both are held
-    /// and before the state lock; see the module doc.
-    record_lock: tokio::sync::Mutex<()>,
+    /// and before the state lock; see the module doc. Shared so that the
+    /// blocking job of a record write owns its guard until its IO lands.
+    record_lock: Arc<tokio::sync::Mutex<()>>,
     #[cfg(test)]
     fail_after_preflight: AtomicBool,
     #[cfg(test)]
@@ -242,6 +243,8 @@ pub struct DocSession {
     record_gate: Mutex<Option<RecordGate>>,
     #[cfg(test)]
     write_gate: Mutex<Option<RecordGate>>,
+    #[cfg(test)]
+    store_gate: Mutex<Option<StoreGate>>,
 }
 
 /// A test's hold on one step: the next record write or removal, between the
@@ -253,6 +256,31 @@ pub struct DocSession {
 pub(crate) struct RecordGate {
     pub(crate) entered: tokio::sync::oneshot::Sender<()>,
     pub(crate) release: tokio::sync::oneshot::Receiver<()>,
+}
+
+/// A test's hold on the IO of the next record write or removal, inside the
+/// blocking job that does it: the job says it is there, waits for its
+/// release (within a bound, so a test that never releases it still ends),
+/// then says when its IO has landed.
+#[cfg(test)]
+pub(crate) struct StoreGate {
+    pub(crate) entered: std::sync::mpsc::Sender<()>,
+    pub(crate) release: std::sync::mpsc::Receiver<()>,
+    pub(crate) landed: std::sync::mpsc::Sender<()>,
+}
+
+#[cfg(test)]
+impl StoreGate {
+    /// Inside the blocking job, before its IO.
+    pub(crate) fn hold(&self) {
+        let _ = self.entered.send(());
+        let _ = self.release.recv_timeout(Duration::from_secs(10));
+    }
+
+    /// Inside the blocking job, once its IO has landed.
+    pub(crate) fn landed(&self) {
+        let _ = self.landed.send(());
+    }
 }
 
 struct AttachSink {
@@ -501,6 +529,10 @@ pub enum PushError {
     /// page keeps the edit and sends it again once it can attach.
     #[error("the workspace is being reset; the edit was not applied and is sent again later")]
     Resetting,
+    /// The session's file is gone and a classic save is writing it again:
+    /// the edit would give the session text that save's file lacks.
+    #[error("a save is writing this file again; the edit was not applied and is sent again later")]
+    PathWriting,
 }
 
 /// Where a reconnecting client asks to resume: the version it has
@@ -808,7 +840,7 @@ impl DocSession {
             detached_at: AtomicI64::new(0),
             closed: AtomicBool::new(false),
             io_lock: tokio::sync::Mutex::new(()),
-            record_lock: tokio::sync::Mutex::new(()),
+            record_lock: Arc::new(tokio::sync::Mutex::new(())),
             #[cfg(test)]
             fail_after_preflight: AtomicBool::new(false),
             #[cfg(test)]
@@ -817,6 +849,8 @@ impl DocSession {
             record_gate: Mutex::new(None),
             #[cfg(test)]
             write_gate: Mutex::new(None),
+            #[cfg(test)]
+            store_gate: Mutex::new(None),
         }
     }
 
@@ -1105,7 +1139,7 @@ impl DocSession {
             detached_at: AtomicI64::new(0),
             closed: AtomicBool::new(false),
             io_lock: tokio::sync::Mutex::new(()),
-            record_lock: tokio::sync::Mutex::new(()),
+            record_lock: Arc::new(tokio::sync::Mutex::new(())),
             #[cfg(test)]
             fail_after_preflight: AtomicBool::new(false),
             #[cfg(test)]
@@ -1114,6 +1148,8 @@ impl DocSession {
             record_gate: Mutex::new(None),
             #[cfg(test)]
             write_gate: Mutex::new(None),
+            #[cfg(test)]
+            store_gate: Mutex::new(None),
         }
     }
 
@@ -1197,8 +1233,14 @@ impl DocSession {
     /// lock after its own last record write, so a reconcile, a flush or a
     /// resolve that still holds it cannot remove or write over the record of
     /// the session that took its path since.
-    async fn persist_record(&self, workspace: &Arc<Workspace>) -> Result<(), String> {
-        let _record = self.record_lock.lock().await;
+    ///
+    /// The lock's guard is the blocking job's, which drops it only once its
+    /// IO has landed: a caller dropped while the IO runs (a cancelled
+    /// request, a task aborted at a grace's end) lets no close and no reap
+    /// past the lock before then, so the write, captured from the state
+    /// before, never lands after the record of what took the path since.
+    async fn persist_record(self: &Arc<Self>, workspace: &Arc<Workspace>) -> Result<(), String> {
+        let record_lock = Arc::clone(&self.record_lock).lock_owned().await;
         if self.closed.load(Ordering::SeqCst) {
             return Ok(());
         }
@@ -1206,18 +1248,39 @@ impl DocSession {
         #[cfg(test)]
         self.wait_at_record_gate().await;
         let workspace = Arc::clone(workspace);
-        let path = self.path.clone();
-        let persisted = tokio::task::spawn_blocking(move || match record {
-            Some(record) => recovery::store(&workspace, &record),
-            None => recovery::remove(&workspace, RecoveryKind::Document, &path),
+        let session = Arc::clone(self);
+        #[cfg(test)]
+        let store_gate = self
+            .store_gate
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+        tokio::task::spawn_blocking(move || {
+            let _record = record_lock;
+            #[cfg(test)]
+            if let Some(gate) = &store_gate {
+                gate.hold();
+            }
+            let stored = match record {
+                Some(record) => recovery::store(&workspace, &record),
+                None => recovery::remove(&workspace, RecoveryKind::Document, &session.path),
+            };
+            #[cfg(test)]
+            if let Some(gate) = &store_gate {
+                gate.landed();
+            }
+            // Still under the lock: the record does not hold the state, and
+            // the flusher's next tick tries again.
+            if stored.is_err() {
+                session.lock_state().recovery_pending = true;
+            }
+            stored.map_err(|error| error.to_string())
         })
         .await
-        .map_err(|error| format!("document recovery write task failed: {error}"))
-        .and_then(|written| written.map_err(|error| error.to_string()));
-        if persisted.is_err() {
+        .unwrap_or_else(|error| {
             self.lock_state().recovery_pending = true;
-        }
-        persisted
+            Err(format!("document recovery write task failed: {error}"))
+        })
     }
 
     #[cfg(test)]
@@ -1240,6 +1303,23 @@ impl DocSession {
             .record_gate
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = Some(gate);
+    }
+
+    /// Hold the IO of this session's next record write or removal inside its
+    /// blocking job.
+    #[cfg(test)]
+    pub(crate) fn test_hold_next_store(&self, gate: StoreGate) {
+        *self
+            .store_gate
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(gate);
+    }
+
+    /// Mark this session's record as not holding its state, as a record
+    /// write or removal that failed leaves it.
+    #[cfg(test)]
+    pub(crate) fn test_mark_record_pending(&self) {
+        self.lock_state().recovery_pending = true;
     }
 
     /// Hold this session's next write of its file at its gate, after the
@@ -1280,6 +1360,7 @@ impl DocSession {
         }
     }
 
+    #[cfg(test)]
     pub(crate) async fn persist_recovery(self: &Arc<Self>, workspace: &Arc<Workspace>) {
         let _io = self.io_lock.lock().await;
         if let Err(error) = self.persist_record(workspace).await {
@@ -1444,14 +1525,17 @@ impl DocSession {
     /// counts as before it: a refusal costs a retry, a doubled edit does
     /// not undo itself.
     ///
-    /// While the registry's `editors` are frozen nothing is applied: a
-    /// removal, a reset, an import or a close is between its look at this
-    /// text and its close, and a write taken now could reach neither the
-    /// file nor a record before the session ends. Read under the state
+    /// While the registry's `editors` are frozen nothing is applied, and the
+    /// write is refused as frozen whether or not a close took the session
+    /// meanwhile: a removal, a reset, an import or a close is between its
+    /// look at this text and its close, or past the close and in its
+    /// teardown, and a write taken now, here or judged again on the disk
+    /// path, could land over the text the close wrote. Read under the state
     /// lock, as a push reads it, so a write that passed this before a
     /// holder took its share is in the text that holder's capture sees.
     ///
-    /// A session a close took after the route looked it up takes nothing
+    /// A session a close took after the route looked it up, with no freeze
+    /// held (the reaper's close), takes nothing
     /// ([`HttpReplaceOutcome::Closed`]): the route judges the write again by
     /// what holds the path now. Read under the state lock, under which every
     /// close sets `closed`, so a write applied before is in the text the
@@ -1511,12 +1595,12 @@ impl DocSession {
         preconditions: &WritePreconditions,
         editors: &Freezes,
     ) -> Result<Option<HttpReplaceOutcome>, ApplyError> {
+        if editors.held() {
+            return Ok(Some(HttpReplaceOutcome::Frozen));
+        }
         // A close took this session: it takes and writes nothing.
         if self.closed.load(Ordering::SeqCst) {
             return Ok(Some(HttpReplaceOutcome::Closed));
-        }
-        if editors.held() {
-            return Ok(Some(HttpReplaceOutcome::Frozen));
         }
         if let Some(disk_mtime_ns) = st.session_state.conflict_disk_mtime_ns() {
             return Ok(Some(HttpReplaceOutcome::Conflicted { disk_mtime_ns }));
@@ -1905,12 +1989,32 @@ impl DocSession {
     /// the session untouched and answers that the reload failed, for an
     /// honest error. While `editors` is frozen the session takes nothing, as
     /// it takes no push or classic write then.
+    ///
+    /// A reload that resolves records the state it leaves (a clean or a
+    /// removed session's record removed) before it lets go of `io_lock`,
+    /// which the reaper must take: a session the reload left clean is never
+    /// reaped with the record of its conflict still in the store.
     pub(crate) async fn reload_from_disk(
         self: &Arc<Self>,
         workspace: &Arc<Workspace>,
         editors: &Freezes,
     ) -> Resolution {
         let _io = self.io_lock.lock().await;
+        let resolution = self.reload_locked(workspace, editors).await;
+        if resolution == Resolution::Resolved {
+            if let Err(error) = self.persist_record(workspace).await {
+                tracing::warn!(error = %error, path = %self.path, "persist document recovery failed");
+            }
+        }
+        resolution
+    }
+
+    /// [`Self::reload_from_disk`] with `io_lock` held by the caller.
+    async fn reload_locked(
+        self: &Arc<Self>,
+        workspace: &Arc<Workspace>,
+        editors: &Freezes,
+    ) -> Resolution {
         let ws = Arc::clone(workspace);
         let path = self.path.clone();
         let read = tokio::task::spawn_blocking(move || ws.read_text_with_stat(&path)).await;
@@ -1934,12 +2038,12 @@ impl DocSession {
                     return Resolution::Failed;
                 }
                 let mut st = self.lock_state();
+                if editors.held() {
+                    return Resolution::Frozen;
+                }
                 // A close took this session: it takes and writes nothing.
                 if self.closed.load(Ordering::SeqCst) {
                     return Resolution::Closed;
-                }
-                if editors.held() {
-                    return Resolution::Frozen;
                 }
                 let was_conflicted = matches!(st.session_state, SessionState::Conflicted(_));
                 st.flushed_mtime_ns = None;
@@ -1967,12 +2071,12 @@ impl DocSession {
         loop {
             let (version, authority) = {
                 let mut st = self.lock_state();
+                if editors.held() {
+                    return Resolution::Frozen;
+                }
                 // A close took this session: it takes and writes nothing.
                 if self.closed.load(Ordering::SeqCst) {
                     return Resolution::Closed;
-                }
-                if editors.held() {
-                    return Resolution::Frozen;
                 }
                 if disk_text == st.text {
                     self.commit_reload_locked(&mut st, disk_text, &disk_stat, disk_verbatim, None);
@@ -2075,12 +2179,12 @@ impl DocSession {
         let _io = self.io_lock.lock().await;
         let (conflict, flushed_mtime_ns, flushed_size, verbatim) = {
             let mut st = self.lock_state();
+            if editors.held() {
+                return Resolution::Frozen;
+            }
             // A close took this session: it takes and writes nothing.
             if self.closed.load(Ordering::SeqCst) {
                 return Resolution::Closed;
-            }
-            if editors.held() {
-                return Resolution::Frozen;
             }
             let dirty = SessionState::Dirty {
                 since: Instant::now(),
@@ -2273,6 +2377,12 @@ const LOST_UNWRITTEN_ERROR: &str = "the workspace closed before this text reache
      recovery copy: the text is lost on the server, and this page holds the only copy; copy it \
      out to keep it";
 
+/// [`LOST_UNWRITTEN_ERROR`] at the process's exit (a restart, an upgrade, a
+/// quit), where the workspace is not closed and the page dials again.
+const LOST_AT_EXIT_ERROR: &str = "the server shut down before this text reached its file or a \
+     recovery copy: the text is lost on the server, and this page holds the only copy; copy it \
+     out to keep it";
+
 struct FlushJob {
     text: String,
     expected_mtime_ns: Option<i64>,
@@ -2352,6 +2462,19 @@ impl DocAttachHandle {
         if epoch.is_some_and(|named| named != self.session.epoch) {
             return Err(PushError::WrongEpoch);
         }
+        // A removed session that takes text holds what its file lacks. A
+        // classic write recreating the file holds the path from its last
+        // look at the sessions through its rename: while it does, the edit
+        // is refused, and once this holds the path that write's look finds
+        // the session dirty.
+        let _publishing = if matches!(st.session_state, SessionState::Removed) {
+            match self.registry.path_locks.try_lock(&self.session.path) {
+                Some(held) => Some(held),
+                None => return Err(PushError::PathWriting),
+            }
+        } else {
+            None
+        };
         if st.version != base_version {
             let frame = serialize(&ServerFrame::PushStale {
                 version: st.version,
@@ -2822,16 +2945,15 @@ impl DocRegistry {
     /// The load every open makes ([`Self::load_recoveries_with`] and
     /// [`GoneFiles::Draft`]).
     #[cfg(test)]
-    pub(crate) fn load_recoveries(&self, workspace: &Arc<Workspace>) {
-        self.load_recoveries_with(workspace, GoneFiles::Draft);
+    pub(crate) async fn load_recoveries(&self, workspace: &Arc<Workspace>) {
+        self.load_recoveries_with(workspace, GoneFiles::Draft).await;
     }
 
     /// Load every document record a previous process left, before the
     /// workspace serves a request: at startup and at every reinstall of the
     /// workspace cell, keeping the text of a record whose file is gone as a
     /// draft ([`GoneFiles::Draft`]), and at an Everything reset, leaving such
-    /// a record where it is ([`GoneFiles::Leave`]). Runs on a thread that may
-    /// block.
+    /// a record where it is ([`GoneFiles::Leave`]).
     ///
     /// A path that already has a session is skipped: that session owns the
     /// record. Each other record is handled under its path's lock. A clean or
@@ -2854,10 +2976,23 @@ impl DocRegistry {
     /// open. Recoveries that became a conflict or a draft, and every
     /// record set aside, are added to [`Self::recovery_notices`].
     ///
-    /// Takes each path's lock blocking, so it never runs on a runtime worker.
-    pub(crate) fn load_recoveries_with(&self, workspace: &Arc<Workspace>, gone: GoneFiles) {
-        let paths = match recovery::list(workspace, RecoveryKind::Document) {
-            Ok(paths) => paths,
+    /// Each path's lock is awaited without a thread, and only then is that
+    /// record's filesystem work (its read, its file's, a draft, a removal) a
+    /// job of the blocking pool: an attach that holds the path while its own
+    /// read waits for a thread of the pool gets one, and the load goes on
+    /// once the attach let the path go, finding its session.
+    pub(crate) async fn load_recoveries_with(&self, workspace: &Arc<Workspace>, gone: GoneFiles) {
+        let listed = Arc::clone(workspace);
+        let paths = match tokio::task::spawn_blocking(move || {
+            recovery::list(&listed, RecoveryKind::Document)
+        })
+        .await
+        {
+            Ok(Ok(paths)) => paths,
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "listing document recovery records failed");
+                Vec::new()
+            }
             Err(error) => {
                 tracing::warn!(%error, "listing document recovery records failed");
                 Vec::new()
@@ -2868,19 +3003,33 @@ impl DocRegistry {
             if self.get(&path).is_some() {
                 continue;
             }
-            let _path = self.path_locks.lock_blocking(&path);
+            let _path = self.path_locks.lock(&path).await;
             if self.get(&path).is_some() {
                 continue;
             }
-            if let Some(notice) = self.load_recovery(workspace, &path, gone) {
-                notices.push(notice);
+            let (loading, at) = (Arc::clone(workspace), path.clone());
+            let loaded =
+                match tokio::task::spawn_blocking(move || load_recovery(&loading, &at, gone)).await
+                {
+                    Ok(loaded) => loaded,
+                    Err(error) => {
+                        tracing::warn!(path, %error, "loading a document recovery record failed");
+                        continue;
+                    }
+                };
+            if let Some(session) = loaded.session {
+                self.lock_sessions().insert(path, Arc::new(session));
             }
+            notices.extend(loaded.notice);
         }
-        notices.extend(
-            recovery::unusable(workspace, RecoveryKind::Document)
-                .iter()
-                .map(|aside| KeptNotice::of(aside.notice())),
-        );
+        let looked_at = Arc::clone(workspace);
+        if let Ok(unusable) = tokio::task::spawn_blocking(move || {
+            recovery::unusable(&looked_at, RecoveryKind::Document)
+        })
+        .await
+        {
+            notices.extend(unusable.iter().map(|aside| KeptNotice::of(aside.notice())));
+        }
         self.keep_notices(notices);
     }
 
@@ -2892,125 +3041,6 @@ impl DocRegistry {
                 .unwrap_or_else(|error| error.into_inner()),
             notices,
         );
-    }
-
-    /// [`Self::load_recoveries_with`] for one path, under its lock.
-    fn load_recovery(
-        &self,
-        workspace: &Arc<Workspace>,
-        path: &str,
-        gone: GoneFiles,
-    ) -> Option<KeptNotice> {
-        let record = match recovery::read(workspace, RecoveryKind::Document, path) {
-            Ok(recovery::Stored::Record(record)) => record,
-            Ok(recovery::Stored::Skipped) => {
-                sweep_record(workspace, RecoveryKind::Document, path);
-                return None;
-            }
-            Ok(recovery::Stored::Missing) => return None,
-            Ok(recovery::Stored::Unusable(error)) => {
-                let reason = error.to_string();
-                if let Err(error) =
-                    recovery::set_aside(workspace, RecoveryKind::Document, path, &reason)
-                {
-                    tracing::warn!(
-                        path,
-                        %error,
-                        "setting aside an unusable document recovery record failed; left"
-                    );
-                }
-                return None;
-            }
-            Ok(recovery::Stored::Unreadable(error)) => {
-                tracing::warn!(
-                    path,
-                    %error,
-                    "a document recovery record cannot be read; left for a later open"
-                );
-                return None;
-            }
-            Err(error) => {
-                tracing::warn!(path, %error, "reading a document recovery record failed");
-                return None;
-            }
-        };
-        if matches!(
-            record.lifecycle,
-            RecoveryState::Clean | RecoveryState::Removed
-        ) {
-            sweep_record(workspace, RecoveryKind::Document, path);
-            return None;
-        }
-        // Only a file the workspace confirms missing, or whose path runs
-        // through a file where a directory was, frees its path into a draft.
-        // One that cannot be looked at keeps its record for a later open; a
-        // directory or a special file at the path loads in conflict with it,
-        // as an attach would build it.
-        match recovery::classify_recorded_file(workspace, path) {
-            Err(error) => {
-                tracing::warn!(
-                    path,
-                    %error,
-                    "the file of a document recovery record cannot be checked; record kept"
-                );
-                return None;
-            }
-            Ok(WorkspacePath::Missing) if gone == GoneFiles::Leave => {
-                tracing::info!(
-                    path,
-                    "the file of a document recovery record is gone; record left for an open \
-                     that keeps it as a draft"
-                );
-                return None;
-            }
-            Ok(WorkspacePath::Missing) => match recovery::keep_as_draft(workspace, &record) {
-                Ok(draft) => return Some(KeptNotice::of(draft)),
-                // No draft to hold the text: the session holds it, in
-                // conflict with the missing file, as an attach would build it.
-                Err(error) => tracing::warn!(
-                    path,
-                    %error,
-                    "keeping a recovered document as a draft failed; loading it in conflict"
-                ),
-            },
-            Ok(_) => {}
-        }
-        let seed = match seed_read(workspace, path, Some(record)) {
-            Ok(seed) => seed,
-            Err(error) => {
-                tracing::warn!(path, %error, "reading a recovered document failed; record kept");
-                return None;
-            }
-        };
-        let record = seed.recovery.expect("the record was read");
-        let session = match DocSession::from_recovery(path, seed.disk, seed.unreadable_disk, record)
-        {
-            Ok(session) => session,
-            Err(error) => {
-                tracing::warn!(path, %error, "a document recovery record does not load; kept");
-                return None;
-            }
-        };
-        let settled = match &session.lock_state().session_state {
-            SessionState::Clean => None,
-            SessionState::Conflicted(conflict) => Some(Some(conflict.baseline_version)),
-            _ => Some(None),
-        };
-        let Some(conflict_baseline) = settled else {
-            sweep_record(workspace, RecoveryKind::Document, path);
-            return None;
-        };
-        session
-            .detached_at
-            .store(now_unix_millis(), Ordering::Relaxed);
-        self.lock_sessions()
-            .insert(path.to_string(), Arc::new(session));
-        conflict_baseline.map(|baseline| KeptNotice {
-            notice: RecoveryNotice::Conflict {
-                path: path.to_string(),
-            },
-            conflict_baseline: Some(baseline),
-        })
     }
 
     /// Register an attachment on `session` and enqueue its catch-up.
@@ -3136,7 +3166,10 @@ impl DocRegistry {
     /// A session whose `io_lock` or record lock is held (a flush, a
     /// reconcile or a record write in flight) is left for a later pass:
     /// `closed` is set with both locks held, so no record write of the
-    /// session lands after its close.
+    /// session lands after its close. So is one whose record does not yet
+    /// say its state (`recovery_pending`: a removal that failed, a resolve
+    /// before its record step): a closed session writes no record, and the
+    /// one it would leave would bring back text the person chose against.
     pub fn reap_pass(&self) {
         let now = now_unix_millis();
         let mut sessions = self.lock_sessions();
@@ -3145,6 +3178,7 @@ impl DocRegistry {
             let detached_at = session.detached_at.load(Ordering::Relaxed);
             let reap = st.attaches.is_empty()
                 && !st.session_state.is_dirty()
+                && !st.recovery_pending
                 && detached_at > 0
                 && now.saturating_sub(detached_at) >= DOC_DETACH_GRACE.as_millis() as i64;
             if !reap {
@@ -3260,7 +3294,11 @@ impl DocRegistry {
             let unwritten = st.session_state.is_dirty();
             let unrecorded = unwritten && (!recorded || st.recovery_pending);
             if unrecorded && !keep {
-                st.fan(&flush_error_frame(LOST_UNWRITTEN_ERROR));
+                st.fan(&flush_error_frame(if end == CloseEnd::Exit {
+                    LOST_AT_EXIT_ERROR
+                } else {
+                    LOST_UNWRITTEN_ERROR
+                }));
                 closed.lost.push(session.path.clone());
             } else if unwritten && st.flush_failures == failures_before {
                 // A flush that failed has said why; one that stopped short of
@@ -3405,6 +3443,140 @@ impl DocRegistry {
                 reconcile_session(&session, workspace).await;
             }
         }
+    }
+}
+
+/// What the load of one record keeps: the session it became, if any, and
+/// what the person is told of it.
+#[derive(Default)]
+struct LoadedRecovery {
+    session: Option<DocSession>,
+    notice: Option<KeptNotice>,
+}
+
+impl LoadedRecovery {
+    fn told(notice: KeptNotice) -> Self {
+        Self {
+            session: None,
+            notice: Some(notice),
+        }
+    }
+}
+
+/// [`DocRegistry::load_recoveries_with`] for one path, under its lock, on the
+/// blocking pool: the record's and its file's reads, a draft for a gone file,
+/// a settled record's removal. The session it builds is the caller's to
+/// insert, under the same lock.
+fn load_recovery(workspace: &Arc<Workspace>, path: &str, gone: GoneFiles) -> LoadedRecovery {
+    let record = match recovery::read(workspace, RecoveryKind::Document, path) {
+        Ok(recovery::Stored::Record(record)) => record,
+        Ok(recovery::Stored::Skipped) => {
+            sweep_record(workspace, RecoveryKind::Document, path);
+            return LoadedRecovery::default();
+        }
+        Ok(recovery::Stored::Missing) => return LoadedRecovery::default(),
+        Ok(recovery::Stored::Unusable(error)) => {
+            let reason = error.to_string();
+            if let Err(error) =
+                recovery::set_aside(workspace, RecoveryKind::Document, path, &reason)
+            {
+                tracing::warn!(
+                    path,
+                    %error,
+                    "setting aside an unusable document recovery record failed; left"
+                );
+            }
+            return LoadedRecovery::default();
+        }
+        Ok(recovery::Stored::Unreadable(error)) => {
+            tracing::warn!(
+                path,
+                %error,
+                "a document recovery record cannot be read; left for a later open"
+            );
+            return LoadedRecovery::default();
+        }
+        Err(error) => {
+            tracing::warn!(path, %error, "reading a document recovery record failed");
+            return LoadedRecovery::default();
+        }
+    };
+    if matches!(
+        record.lifecycle,
+        RecoveryState::Clean | RecoveryState::Removed
+    ) {
+        sweep_record(workspace, RecoveryKind::Document, path);
+        return LoadedRecovery::default();
+    }
+    // Only a file the workspace confirms missing, or whose path runs
+    // through a file where a directory was, frees its path into a draft.
+    // One that cannot be looked at keeps its record for a later open; a
+    // directory or a special file at the path loads in conflict with it,
+    // as an attach would build it.
+    match recovery::classify_recorded_file(workspace, path) {
+        Err(error) => {
+            tracing::warn!(
+                path,
+                %error,
+                "the file of a document recovery record cannot be checked; record kept"
+            );
+            return LoadedRecovery::default();
+        }
+        Ok(WorkspacePath::Missing) if gone == GoneFiles::Leave => {
+            tracing::info!(
+                path,
+                "the file of a document recovery record is gone; record left for an open \
+                 that keeps it as a draft"
+            );
+            return LoadedRecovery::default();
+        }
+        Ok(WorkspacePath::Missing) => match recovery::keep_as_draft(workspace, &record) {
+            Ok(draft) => return LoadedRecovery::told(KeptNotice::of(draft)),
+            // No draft to hold the text: the session holds it, in
+            // conflict with the missing file, as an attach would build it.
+            Err(error) => tracing::warn!(
+                path,
+                %error,
+                "keeping a recovered document as a draft failed; loading it in conflict"
+            ),
+        },
+        Ok(_) => {}
+    }
+    let seed = match seed_read(workspace, path, Some(record)) {
+        Ok(seed) => seed,
+        Err(error) => {
+            tracing::warn!(path, %error, "reading a recovered document failed; record kept");
+            return LoadedRecovery::default();
+        }
+    };
+    let record = seed.recovery.expect("the record was read");
+    let session = match DocSession::from_recovery(path, seed.disk, seed.unreadable_disk, record) {
+        Ok(session) => session,
+        Err(error) => {
+            tracing::warn!(path, %error, "a document recovery record does not load; kept");
+            return LoadedRecovery::default();
+        }
+    };
+    let settled = match &session.lock_state().session_state {
+        SessionState::Clean => None,
+        SessionState::Conflicted(conflict) => Some(Some(conflict.baseline_version)),
+        _ => Some(None),
+    };
+    let Some(conflict_baseline) = settled else {
+        sweep_record(workspace, RecoveryKind::Document, path);
+        return LoadedRecovery::default();
+    };
+    session
+        .detached_at
+        .store(now_unix_millis(), Ordering::Relaxed);
+    LoadedRecovery {
+        session: Some(session),
+        notice: conflict_baseline.map(|baseline| KeptNotice {
+            notice: RecoveryNotice::Conflict {
+                path: path.to_string(),
+            },
+            conflict_baseline: Some(baseline),
+        }),
     }
 }
 
@@ -3960,14 +4132,12 @@ pub(crate) enum CellRead {
 /// Look into the workspace cell without waiting for it. The session tasks
 /// run on the async runtime's workers, and a worker that waits for the cell
 /// is lost to every request for as long as a reset or an import holds it.
-pub(crate) fn read_cell(cell: &RwLock<Option<WorkspaceCell>>) -> CellRead {
+pub(crate) fn read_cell(cell: &WorkspaceCellLock) -> CellRead {
     match cell.try_read() {
         Ok(cell) => cell.as_ref().map_or(CellRead::Empty, |cell| {
             CellRead::Workspace(cell.workspace.clone())
         }),
-        Err(TryLockError::WouldBlock) => CellRead::Held,
-        // A poisoned cell has no workspace a task may write through.
-        Err(TryLockError::Poisoned(_)) => CellRead::Empty,
+        Err(_) => CellRead::Held,
     }
 }
 
@@ -3988,7 +4158,7 @@ pub(crate) const STOP_CELL_WARN_AFTER: Duration = Duration::from_secs(1);
 /// worker and ends when its task is aborted. `still_held` runs once, at the
 /// first look that finds the cell held `warn_after` into the wait.
 pub(crate) async fn read_cell_once_let_go(
-    cell: &RwLock<Option<WorkspaceCell>>,
+    cell: &WorkspaceCellLock,
     warn_after: Duration,
     mut still_held: impl FnMut(),
 ) -> Option<Arc<Workspace>> {
@@ -4029,7 +4199,7 @@ pub(crate) async fn read_cell_once_let_go(
 /// its sessions to the flusher.
 pub fn spawn_flusher(
     registry: Arc<DocRegistry>,
-    workspace_cell: Arc<RwLock<Option<WorkspaceCell>>>,
+    workspace_cell: Arc<WorkspaceCellLock>,
     self_writes: Arc<SelfWrites>,
     mut shutdown_rx: watch::Receiver<bool>,
     records_first: Option<Arc<crate::collab_sessions::RecordsFirst>>,
@@ -4103,7 +4273,7 @@ pub fn spawn_flusher(
 /// can be read, so no event's effect is lost to the hold.
 pub fn spawn_reconciler(
     registry: Arc<DocRegistry>,
-    workspace_cell: Arc<RwLock<Option<WorkspaceCell>>>,
+    workspace_cell: Arc<WorkspaceCellLock>,
     mut events: broadcast::Receiver<WatchEvent>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
@@ -7318,6 +7488,144 @@ mod tests {
         );
     }
 
+    /// A store gate, with the ends a test keeps.
+    fn store_gate() -> (
+        StoreGate,
+        std::sync::mpsc::Receiver<()>,
+        std::sync::mpsc::Sender<()>,
+        std::sync::mpsc::Receiver<()>,
+    ) {
+        let (entered_tx, entered) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        let (landed_tx, landed) = std::sync::mpsc::channel();
+        (
+            StoreGate {
+                entered: entered_tx,
+                release: release_rx,
+                landed: landed_tx,
+            },
+            entered,
+            release,
+            landed,
+        )
+    }
+
+    /// Whether `rx` hears within ten seconds, waited for off the runtime.
+    async fn heard_within(rx: std::sync::mpsc::Receiver<()>) -> bool {
+        tokio::task::spawn_blocking(move || rx.recv_timeout(Duration::from_secs(10)).is_ok())
+            .await
+            .unwrap()
+    }
+
+    /// A record write whose caller is dropped while its IO runs keeps the
+    /// session's record lock until that IO has landed: the reaper leaves the
+    /// session meanwhile, so the write, captured from the session's older
+    /// state, cannot land after the record of a session that took its path
+    /// since. Here the dropped write removes a clean session's record; the
+    /// edit typed into the session that holds the path next keeps its own.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_record_write_whose_caller_is_dropped_keeps_its_lock_until_it_lands() {
+        let fx = fixture(&[("a.md", "base")]);
+        let (handle, _frames) = attach(&fx, "a.md", "w1", None).await;
+        let session = Arc::clone(handle.session());
+        drop(handle);
+        backdate_detach(&session);
+        let (gate, entered, release, landed) = store_gate();
+        session.test_hold_next_store(gate);
+        let writing = {
+            let session = Arc::clone(&session);
+            let workspace = Arc::clone(&fx.workspace);
+            tokio::spawn(async move { session.persist_record(&workspace).await })
+        };
+        assert!(heard_within(entered).await, "fixture: the removal was held");
+        writing.abort();
+        let _ = writing.await;
+        fx.registry.reap_pass();
+        let reaped_while_in_flight = session.closed.load(Ordering::SeqCst);
+        // The page types into what holds the path now, and its record is
+        // written; a reaped session's removal is still in flight.
+        let (next, _next_frames) = attach(&fx, "a.md", "w2", None).await;
+        next.push(0, None, vec![update("c2", json!([4, [0, " typed"]]))])
+            .unwrap();
+        let recording = {
+            let session = Arc::clone(next.session());
+            let workspace = Arc::clone(&fx.workspace);
+            tokio::spawn(async move { session.persist_record(&workspace).await })
+        };
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let _ = release.send(());
+        assert!(heard_within(landed).await, "fixture: the removal landed");
+        tokio::time::timeout(Duration::from_secs(10), recording)
+            .await
+            .expect("the typed edit's record write ended")
+            .unwrap()
+            .expect("the typed edit's record");
+        assert_eq!(
+            (reaped_while_in_flight, record_on_disk(&fx, "a.md")),
+            (false, "dirty base typed".to_string()),
+            "(reaped while a dropped caller's removal was in flight, the record after it landed)"
+        );
+    }
+
+    /// A reload that leaves a detached conflicted session clean removes its
+    /// record before the reaper can close the session: a reap pass between
+    /// the reload and the route's own record step strands no record of the
+    /// conflict for the next open to bring back.
+    #[tokio::test]
+    async fn a_reload_reaped_before_its_record_step_leaves_no_record() {
+        let fx = fixture(&[("a.md", "alpha\nbeta\n")]);
+        let (handle, _frames) = attach(&fx, "a.md", "w1", None).await;
+        let session = Arc::clone(handle.session());
+        session.apply_replace("c1", "alpha local\nbeta\n").unwrap();
+        fx.external_write("a.md", "alpha disk\nbeta\n");
+        let stat = fx.workspace.stat("a.md").unwrap();
+        session
+            .merge_disk("alpha disk\nbeta\n".to_string(), &stat, true, true)
+            .await;
+        session.persist_record(&fx.workspace).await.unwrap();
+        assert!(
+            record_on_disk(&fx, "a.md").starts_with("conflicted"),
+            "fixture: the conflict's record"
+        );
+        drop(handle);
+        backdate_detach(&session);
+        let resolution = session
+            .reload_from_disk(&fx.workspace, fx.registry.freezes())
+            .await;
+        fx.registry.reap_pass();
+        session.persist_recovery(&fx.workspace).await;
+        assert_eq!(
+            (
+                resolution == Resolution::Resolved,
+                record_on_disk(&fx, "a.md")
+            ),
+            (true, "missing".to_string()),
+            "(resolved, the record) after a reload the reaper closed before its record step"
+        );
+    }
+
+    /// The reaper does not close a clean session whose record removal is
+    /// still due (a removal that failed): the flusher's next tick removes
+    /// the record, and only then is the session reaped.
+    #[tokio::test]
+    async fn the_reaper_leaves_a_clean_session_whose_record_removal_is_due() {
+        let fx = fixture(&[("a.md", "base")]);
+        let (handle, _frames) = attach(&fx, "a.md", "w1", None).await;
+        let session = Arc::clone(handle.session());
+        drop(handle);
+        backdate_detach(&session);
+        session.test_mark_record_pending();
+        fx.registry.reap_pass();
+        let reaped_while_due = session.closed.load(Ordering::SeqCst);
+        session.persist_pending_recovery(&fx.workspace).await;
+        fx.registry.reap_pass();
+        assert_eq!(
+            (reaped_while_due, session.closed.load(Ordering::SeqCst)),
+            (false, true),
+            "(reaped while its record removal was due, reaped once it ran)"
+        );
+    }
+
     /// A resolve that reaches a session a close took, after its route looked
     /// the session up, changes nothing: an overwrite writes neither the file
     /// nor a record.
@@ -9299,7 +9607,7 @@ mod tests {
         let loader = {
             let restarted = Arc::clone(&restarted);
             let workspace = Arc::clone(&fx.workspace);
-            tokio::task::spawn_blocking(move || restarted.load_recoveries(&workspace))
+            tokio::spawn(async move { restarted.load_recoveries(&workspace).await })
         };
         tokio::time::sleep(Duration::from_millis(150)).await;
         assert!(
@@ -9564,14 +9872,9 @@ mod tests {
 
     // ---- what the open-time load keeps ------------------------------------
 
-    /// Run the open-time load as the open runs it, on a thread that may
-    /// block.
+    /// Run the open-time load as the open runs it.
     async fn load_on_blocking(registry: &Arc<DocRegistry>, workspace: &Arc<Workspace>) {
-        let registry = Arc::clone(registry);
-        let workspace = Arc::clone(workspace);
-        tokio::task::spawn_blocking(move || registry.load_recoveries(&workspace))
-            .await
-            .unwrap();
+        registry.load_recoveries(workspace).await;
     }
 
     fn draft_names(fx: &Fixture) -> Vec<String> {

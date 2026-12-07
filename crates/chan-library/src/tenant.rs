@@ -13,7 +13,9 @@
 //!   socket hold `Weak<dyn HostControl>` instead of a concrete `WorkspaceHost`.
 
 use std::any::Any;
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -52,19 +54,24 @@ pub trait WorkspaceCellHandle: Send + Sync {
     fn cancel_reindex(&self);
 
     /// Tear the cell down -- cancel the indexer, drop the watcher + the strong
-    /// `Arc<Workspace>` -- and return a `Weak` to the workspace plus its lock
+    /// `Arc<Workspace>` -- and answer a `Weak` to the workspace plus its lock
     /// directory so the host can wait for the per-workspace flock to release
     /// before an immediate reopen. `None` when the cell was already cleared.
-    fn clear(&self) -> Option<(Weak<Workspace>, PathBuf)>;
+    ///
+    /// The answer is a future: it waits for a cell that a reset or an import
+    /// holds without a thread of the blocking pool, and the teardown's
+    /// filesystem work (joining the watcher and the recovery worker) is its
+    /// own job of the pool.
+    fn clear(&self) -> ClearCell;
 
     /// Claim the tenant's hold on its editors, without waiting, for a removal
     /// or a turn-off that keeps the person's text before it closes anything.
     /// `None` while another hold of the tenant is in flight: one runs at a
-    /// time, so a close that comes meanwhile is answered at once and takes no
-    /// thread of the blocking pool to wait for it.
+    /// time, so a close that comes meanwhile is answered at once.
     ///
-    /// The claimed hold is blocking work for the blocking pool: it freezes
-    /// the tenant's editors, so no edit lands from here on, takes the
+    /// The claimed hold is a future that waits without a thread of the
+    /// blocking pool, its record and file writes leaf jobs of the pool: it
+    /// freezes the tenant's editors, so no edit lands from here on, takes the
     /// workspace's cell within a bound, writes every document's and
     /// drawing's record, then flushes every session with every session open.
     /// It answers a hold that keeps the editors frozen until it drops,
@@ -78,18 +85,27 @@ pub trait WorkspaceCellHandle: Send + Sync {
     /// until they end, and the tenant's claim with them. A tenant with no
     /// editors holds nothing.
     fn hold_editors(&self) -> Option<PendingHold> {
-        Some(Box::new(|| Ok((Box::new(()) as EditorHold, Vec::new()))))
+        Some(Box::pin(async {
+            Ok((Box::new(()) as EditorHold, Vec::new()))
+        }))
     }
 }
+
+/// What [`WorkspaceCellHandle::clear`] answers: once the cell is torn down, a
+/// `Weak` to the workspace it held and its lock directory, or `None` for a
+/// cell already cleared.
+pub type ClearCell = Pin<Box<dyn Future<Output = Option<(Weak<Workspace>, PathBuf)>> + Send>>;
 
 /// What [`WorkspaceCellHandle::hold_editors`] keeps of a tenant's editors
 /// until it drops.
 pub type EditorHold = Box<dyn Any + Send>;
 
 /// A claimed hold on a tenant's editors ([`WorkspaceCellHandle::hold_editors`]):
-/// blocking work that answers the hold and the paths whose text reached
-/// neither its file nor its record.
-pub type PendingHold = Box<dyn FnOnce() -> Result<(EditorHold, Vec<String>), Error> + Send>;
+/// a future that answers the hold and the paths whose text reached neither
+/// its file nor its record. A caller runs it as a task of its own, so a hold
+/// whose writes outlast the caller's wait still ends and lets its freeze go.
+pub type PendingHold =
+    Pin<Box<dyn Future<Output = Result<(EditorHold, Vec<String>), Error>> + Send>>;
 
 /// How long an exit waits for the editor sockets of the tenants it stops to
 /// finish telling their pages what became of their text

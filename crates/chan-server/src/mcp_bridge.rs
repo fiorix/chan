@@ -2,10 +2,14 @@
 //!
 //! External agents connect through `chan __mcp-proxy`, which pipes stdio
 //! through the bridge endpoint. The in-process MCP service borrows the
-//! tenant's workspace through its cell resolver. Each blocking tool body
-//! reads the cell, waiting for any reset or import to install its replacement.
-//! Waiting requests, idle sessions and stalled response writes do not retain
-//! the workspace; a cleared cell answers "workspace is closed".
+//! tenant's workspace through its cell resolver. Each tool reads the cell
+//! as it runs, waiting in async code for any reset or import to install its
+//! replacement, and only then takes a thread of the blocking pool for its
+//! body: no thread of the pool waits for the cell. Requests waiting for the
+//! cell, idle sessions and stalled response writes do not retain the
+//! workspace; a request queued for a thread of the pool holds the workspace
+//! it resolved, as a running body does; a cleared cell answers "workspace is
+//! closed".
 //!
 //! Transport: the bridge reuses the control socket's cross-platform
 //! [`transport`](crate::control_socket::transport) module -- a Unix-domain
@@ -318,11 +322,12 @@ impl Drop for BridgeHandle {
 
 /// Bind the endpoint and spawn an accept loop. Each accepted connection
 /// gets a fresh `chan_llm::mcp::Server` with the tenant workspace resolver.
-/// Only blocking tool bodies invoke the resolver, so session admission does
-/// not wait on a workspace swap or retain a workspace snapshot.
-pub fn start<DF>(socket_path: PathBuf, workspace_for: DF) -> std::io::Result<BridgeHandle>
+/// Only a running tool invokes the resolver, so session admission does not
+/// wait on a workspace swap or retain a workspace snapshot.
+pub fn start<DF, Resolved>(socket_path: PathBuf, workspace_for: DF) -> std::io::Result<BridgeHandle>
 where
-    DF: Fn() -> Option<Arc<chan_workspace::Workspace>> + Send + Sync + 'static,
+    DF: Fn() -> Resolved + Send + Sync + 'static,
+    Resolved: std::future::Future<Output = Option<Arc<chan_workspace::Workspace>>> + Send + 'static,
 {
     #[cfg(unix)]
     {
@@ -362,7 +367,7 @@ where
                 }
             };
             let resolver = workspace_for.clone();
-            let server = chan_llm::mcp::Server::from_resolver(move || resolver());
+            let server = chan_llm::mcp::Server::from_async_resolver(move || resolver());
             sessions.spawn(async move {
                 let (read, write) = conn.into_split();
                 if let Err(e) = server.serve_io(read, write).await {
@@ -477,7 +482,7 @@ mod tests {
         let selected = unix_socket_dir_from(None, root.path());
         assert_eq!(selected, fallback);
         let socket = selected.join("chan-mcp-refused.sock");
-        let error = match start(socket.clone(), || None) {
+        let error = match start(socket.clone(), || async { None }) {
             Ok(_) => panic!("bound an MCP endpoint in an unsafe fallback"),
             Err(error) => error,
         };
@@ -494,7 +499,7 @@ mod tests {
             xdg.path()
         );
         let path = xdg.path().join("chan-control-systemd.sock");
-        let _listener = start(path.clone(), || None).unwrap();
+        let _listener = start(path.clone(), || async { None }).unwrap();
         assert!(path.exists());
     }
 
@@ -548,7 +553,8 @@ mod tests {
                     let entered: tokio::sync::oneshot::Sender<()> = entered;
                     entered.send(()).unwrap();
                 }
-                resolver_cell.read().unwrap().as_ref().map(|cell| cell.workspace.clone())
+                let cell = Arc::clone(&resolver_cell);
+                async move { cell.read().await.as_ref().map(|cell| cell.workspace.clone()) }
             }).unwrap();
             let client = tokio::net::UnixStream::connect(bridge.socket_path()).await.unwrap();
             let (read, mut write) = client.into_split();
@@ -639,7 +645,7 @@ mod tests {
             }
             assert_eq!(weak.strong_count(), 0);
             drop(bridge);
-            if let Some(cell) = artifacts.workspace_cell.write().unwrap().take() {
+            if let Some(cell) = artifacts.workspace_cell.write().await.take() {
                 cell.indexer.cancel();
                 cell.workspace.stop_open_recovery();
             };
@@ -680,7 +686,10 @@ mod tests {
             library.register_workspace(root.path()).unwrap();
             let cell = Arc::new(std::sync::Mutex::new(None::<Arc<chan_workspace::Workspace>>));
             let bridge_cell = cell.clone();
-            let handle = start(pick_socket_path(), move || bridge_cell.lock().unwrap().clone()).unwrap();
+            let handle = start(pick_socket_path(), move || {
+                std::future::ready(bridge_cell.lock().unwrap().clone())
+            })
+            .unwrap();
             let mut released = Vec::new();
             let mut controls = Vec::new();
             for _ in 0..RELEASE_PAIRS {
@@ -758,7 +767,10 @@ mod tests {
                 let unreached = library.open_workspace(root.path()).unwrap();
                 let weak = Arc::downgrade(&unreached);
                 let lock_dir = unreached.paths().lock.clone();
-                let handle = start(pick_socket_path(), move || Some(unreached.clone())).unwrap();
+                let handle = start(pick_socket_path(), move || {
+                    std::future::ready(Some(unreached.clone()))
+                })
+                .unwrap();
                 let unmounted = std::time::Instant::now();
                 drop(handle);
                 let control = let_go_since(&weak, &lock_dir, unmounted)
@@ -768,7 +780,10 @@ mod tests {
                 let workspace = library.open_workspace(root.path()).unwrap();
                 let weak = Arc::downgrade(&workspace);
                 let lock_dir = workspace.paths().lock.clone();
-                let handle = start(pick_socket_path(), move || Some(workspace.clone())).unwrap();
+                let handle = start(pick_socket_path(), move || {
+                    std::future::ready(Some(workspace.clone()))
+                })
+                .unwrap();
                 let client = tokio::net::UnixStream::connect(handle.socket_path())
                     .await
                     .unwrap();
@@ -820,7 +835,10 @@ mod tests {
             let lock_dir = workspace.paths().lock.clone();
             let mut hold = chan_llm::mcp::test_hooks::arm_tool_hold(workspace.root().to_path_buf());
             let resolver = weak.clone();
-            let handle = start(pick_socket_path(), move || resolver.upgrade()).unwrap();
+            let handle = start(pick_socket_path(), move || {
+                std::future::ready(resolver.upgrade())
+            })
+            .unwrap();
             let client = tokio::net::UnixStream::connect(handle.socket_path())
                 .await
                 .unwrap();

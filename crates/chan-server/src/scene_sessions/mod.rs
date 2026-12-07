@@ -47,7 +47,7 @@ use crate::collab_sessions::CloseEnd;
 use chan_library::StopKind;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chan_workspace::{
@@ -76,7 +76,6 @@ use crate::self_writes::{
     check_write_preconditions, LiveAuthority, SelfWrites, WritePreconditionError,
     WritePreconditions,
 };
-use crate::state::WorkspaceCell;
 use scene::{Applied, Scene, SceneError};
 
 /// Debounce between a session turning dirty and its disk flush; parity
@@ -149,13 +148,15 @@ pub struct SceneSession {
     /// Serializes this session's recovery record: each write or removal and
     /// the capture that decides it. Taken after `io_lock` when both are held
     /// and before the state lock.
-    record_lock: tokio::sync::Mutex<()>,
+    record_lock: Arc<tokio::sync::Mutex<()>>,
     #[cfg(test)]
     fail_after_preflight: AtomicBool,
     #[cfg(test)]
     record_gate: Mutex<Option<crate::doc_sessions::RecordGate>>,
     #[cfg(test)]
     write_gate: Mutex<Option<crate::doc_sessions::RecordGate>>,
+    #[cfg(test)]
+    store_gate: Mutex<Option<crate::doc_sessions::StoreGate>>,
 }
 
 struct AttachSink {
@@ -197,6 +198,9 @@ struct SceneState {
     /// Record capture clears this under the state lock before IO, so
     /// a push landing during persistence remains pending.
     recovery_pending: bool,
+    /// The close told the attachments `closed`, which stops their boards:
+    /// their sockets close as at the end of live editing, also at an exit.
+    told_closed: bool,
     /// CAS token of the last flushed (or adopted) disk state. None
     /// when the file is gone or the token is unknown; a CAS write
     /// against None creates the file.
@@ -329,6 +333,10 @@ pub enum PushError {
     /// A storage reset is under way (see the document registry's).
     #[error("the workspace is being reset; the edit was not applied and is sent again later")]
     Resetting,
+    /// The session's file is gone and a classic save is writing it again
+    /// (see the document registry's).
+    #[error("a save is writing this file again; the edit was not applied and is sent again later")]
+    PathWriting,
 }
 
 fn now_unix_millis() -> i64 {
@@ -454,6 +462,7 @@ impl SceneSession {
                 baseline,
                 flush_now: false,
                 recovery_pending: false,
+                told_closed: false,
                 flushed_mtime_ns: stat.mtime_ns,
                 flushed_size: stat.mtime_ns.map(|_| stat.size),
                 flush_epoch_version: 0,
@@ -465,13 +474,15 @@ impl SceneSession {
             detached_at: AtomicI64::new(0),
             closed: AtomicBool::new(false),
             io_lock: tokio::sync::Mutex::new(()),
-            record_lock: tokio::sync::Mutex::new(()),
+            record_lock: Arc::new(tokio::sync::Mutex::new(())),
             #[cfg(test)]
             fail_after_preflight: AtomicBool::new(false),
             #[cfg(test)]
             record_gate: Mutex::new(None),
             #[cfg(test)]
             write_gate: Mutex::new(None),
+            #[cfg(test)]
+            store_gate: Mutex::new(None),
         }
     }
 
@@ -742,6 +753,7 @@ impl SceneSession {
                 baseline,
                 flush_now: false,
                 recovery_pending: false,
+                told_closed: false,
                 flushed_mtime_ns: disk_mtime_ns,
                 flushed_size: disk_mtime_ns.and(disk_size),
                 flush_epoch_version: version,
@@ -753,13 +765,15 @@ impl SceneSession {
             detached_at: AtomicI64::new(0),
             closed: AtomicBool::new(false),
             io_lock: tokio::sync::Mutex::new(()),
-            record_lock: tokio::sync::Mutex::new(()),
+            record_lock: Arc::new(tokio::sync::Mutex::new(())),
             #[cfg(test)]
             fail_after_preflight: AtomicBool::new(false),
             #[cfg(test)]
             record_gate: Mutex::new(None),
             #[cfg(test)]
             write_gate: Mutex::new(None),
+            #[cfg(test)]
+            store_gate: Mutex::new(None),
         }
     }
 
@@ -827,8 +841,10 @@ impl SceneSession {
     ///
     /// A closed session writes nothing, as a document session's does: its
     /// close set `closed` under this lock after its own last record write.
-    async fn persist_record(&self, workspace: &Arc<Workspace>) -> Result<(), String> {
-        let _record = self.record_lock.lock().await;
+    /// The lock's guard is the blocking job's until its IO lands, as a
+    /// document session's is, so a dropped caller lets no close or reap past.
+    async fn persist_record(self: &Arc<Self>, workspace: &Arc<Workspace>) -> Result<(), String> {
+        let record_lock = Arc::clone(&self.record_lock).lock_owned().await;
         if self.closed.load(Ordering::SeqCst) {
             return Ok(());
         }
@@ -836,18 +852,37 @@ impl SceneSession {
         #[cfg(test)]
         self.wait_at_record_gate().await;
         let workspace = Arc::clone(workspace);
-        let path = self.path.clone();
-        let persisted = tokio::task::spawn_blocking(move || match record {
-            Some(record) => recovery::store(&workspace, &record),
-            None => recovery::remove(&workspace, RecoveryKind::Scene, &path),
+        let session = Arc::clone(self);
+        #[cfg(test)]
+        let store_gate = self
+            .store_gate
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+        tokio::task::spawn_blocking(move || {
+            let _record = record_lock;
+            #[cfg(test)]
+            if let Some(gate) = &store_gate {
+                gate.hold();
+            }
+            let stored = match record {
+                Some(record) => recovery::store(&workspace, &record),
+                None => recovery::remove(&workspace, RecoveryKind::Scene, &session.path),
+            };
+            #[cfg(test)]
+            if let Some(gate) = &store_gate {
+                gate.landed();
+            }
+            if stored.is_err() {
+                session.lock_state().recovery_pending = true;
+            }
+            stored.map_err(|error| error.to_string())
         })
         .await
-        .map_err(|error| format!("scene recovery write task failed: {error}"))
-        .and_then(|written| written.map_err(|error| error.to_string()));
-        if persisted.is_err() {
+        .unwrap_or_else(|error| {
             self.lock_state().recovery_pending = true;
-        }
-        persisted
+            Err(format!("scene recovery write task failed: {error}"))
+        })
     }
 
     #[cfg(test)]
@@ -871,6 +906,23 @@ impl SceneSession {
             .record_gate
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = Some(gate);
+    }
+
+    /// Hold the IO of this session's next record write or removal inside its
+    /// blocking job, as a document session's.
+    #[cfg(test)]
+    pub(crate) fn test_hold_next_store(&self, gate: crate::doc_sessions::StoreGate) {
+        *self
+            .store_gate
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(gate);
+    }
+
+    /// Mark this session's record as not holding its state, as a record
+    /// write or removal that failed leaves it.
+    #[cfg(test)]
+    pub(crate) fn test_mark_record_pending(&self) {
+        self.lock_state().recovery_pending = true;
     }
 
     /// Hold this session's next write of its file at its gate, after the
@@ -911,6 +963,7 @@ impl SceneSession {
         }
     }
 
+    #[cfg(test)]
     pub(crate) async fn persist_recovery(self: &Arc<Self>, workspace: &Arc<Workspace>) {
         let _io = self.io_lock.lock().await;
         if let Err(error) = self.persist_record(workspace).await {
@@ -1044,12 +1097,14 @@ impl SceneSession {
         editors: &Freezes,
     ) -> Result<HttpReplaceOutcome, SceneError> {
         let mut st = self.lock_state();
+        // Frozen first, as a document session's: a write met by a close
+        // that holds the editors is refused, not judged again.
+        if editors.held() {
+            return Ok(HttpReplaceOutcome::Frozen);
+        }
         // A close took this session: it takes and writes nothing.
         if self.closed.load(Ordering::SeqCst) {
             return Ok(HttpReplaceOutcome::Closed);
-        }
-        if editors.held() {
-            return Ok(HttpReplaceOutcome::Frozen);
         }
         if let Some(disk_mtime_ns) = st.session_state.conflict_disk_mtime_ns() {
             return Ok(HttpReplaceOutcome::Conflicted { disk_mtime_ns });
@@ -1297,14 +1352,34 @@ impl SceneSession {
     /// scene is adopted through replace semantics; a retained removal
     /// becomes `Removed`. Invalid or unreadable input leaves the
     /// conflict intact.
-    pub(crate) fn reload_conflict(&self, editors: &Freezes) -> Resolution {
+    ///
+    /// A reload that resolves records the state it leaves before it lets go
+    /// of `io_lock`, which the reaper must take, as a document session's
+    /// reload does.
+    pub(crate) async fn reload_conflict(
+        self: &Arc<Self>,
+        workspace: &Arc<Workspace>,
+        editors: &Freezes,
+    ) -> Resolution {
+        let _io = self.io_lock.lock().await;
+        let resolution = self.reload_conflict_locked(editors);
+        if resolution == Resolution::Resolved {
+            if let Err(error) = self.persist_record(workspace).await {
+                tracing::warn!(error = %error, path = %self.path, "persist scene recovery failed");
+            }
+        }
+        resolution
+    }
+
+    /// [`Self::reload_conflict`] with `io_lock` held by the caller.
+    fn reload_conflict_locked(&self, editors: &Freezes) -> Resolution {
         let mut st = self.lock_state();
+        if editors.held() {
+            return Resolution::Frozen;
+        }
         // A close took this session: it takes and writes nothing.
         if self.closed.load(Ordering::SeqCst) {
             return Resolution::Closed;
-        }
-        if editors.held() {
-            return Resolution::Frozen;
         }
         let (disk_version, disk_mtime_ns, disk_content) = match &st.session_state {
             SessionState::Conflicted(conflict) => (
@@ -1387,12 +1462,12 @@ impl SceneSession {
         let _io = self.io_lock.lock().await;
         let (conflict, flushed_mtime_ns, flushed_size, verbatim) = {
             let mut st = self.lock_state();
+            if editors.held() {
+                return Resolution::Frozen;
+            }
             // A close took this session: it takes and writes nothing.
             if self.closed.load(Ordering::SeqCst) {
                 return Resolution::Closed;
-            }
-            if editors.held() {
-                return Resolution::Frozen;
             }
             let dirty = SessionState::Dirty {
                 since: Instant::now(),
@@ -1571,6 +1646,12 @@ const LOST_UNWRITTEN_ERROR: &str = "the workspace closed before this drawing rea
      a recovery copy: the drawing is lost on the server, and this page holds the only copy; save \
      a copy to keep it";
 
+/// [`LOST_UNWRITTEN_ERROR`] at the process's exit (a restart, an upgrade, a
+/// quit), where the workspace is not closed.
+const LOST_AT_EXIT_ERROR: &str = "the server shut down before this drawing reached its file or \
+     a recovery copy: the drawing is lost on the server, and this page holds the only copy; save \
+     a copy to keep it";
+
 struct FlushJob {
     text: String,
     expected_mtime_ns: Option<i64>,
@@ -1593,6 +1674,13 @@ impl SceneAttachHandle {
                 StopKind::Close => UNCONFIRMED_AT_CLOSE_ERROR,
             })
         })
+    }
+
+    /// Whether the session's close told this attachment `closed`, which
+    /// stops its board: its socket then closes as at the end of live
+    /// editing, also at the process's exit.
+    pub(crate) fn told_closed(&self) -> bool {
+        self.session.lock_state().told_closed
     }
 
     #[cfg(test)]
@@ -1631,6 +1719,17 @@ impl SceneAttachHandle {
         if self.registry.freezes.held() {
             return Err(PushError::Resetting);
         }
+        // A removed session that takes elements holds what its file lacks,
+        // so it takes them only while no classic write holds the path to
+        // write that file again, as a document session's push.
+        let _publishing = if matches!(st.session_state, SessionState::Removed) {
+            match self.registry.path_locks.try_lock(&self.session.path) {
+                Some(held) => Some(held),
+                None => return Err(PushError::PathWriting),
+            }
+        } else {
+            None
+        };
         let write_budget = st.write_budget;
         let applied = st
             .scene
@@ -1919,42 +2018,64 @@ impl SceneRegistry {
     /// The load every open makes ([`Self::load_recoveries_with`] and
     /// [`GoneFiles::Draft`]).
     #[cfg(test)]
-    pub(crate) fn load_recoveries(&self, workspace: &Arc<Workspace>) {
-        self.load_recoveries_with(workspace, GoneFiles::Draft);
+    pub(crate) async fn load_recoveries(&self, workspace: &Arc<Workspace>) {
+        self.load_recoveries_with(workspace, GoneFiles::Draft).await;
     }
 
     /// Load every drawing record a previous process left, before the
     /// workspace serves a request; the document registry's
     /// [`load_recoveries_with`](crate::doc_sessions::DocRegistry::load_recoveries_with)
     /// rule, for scenes. A record whose drawing this reader cannot read is
-    /// set aside as any record it cannot use. Runs on a thread that may
-    /// block.
-    pub(crate) fn load_recoveries_with(&self, workspace: &Arc<Workspace>, gone: GoneFiles) {
-        let paths = match recovery::list(workspace, RecoveryKind::Scene) {
-            Ok(paths) => paths,
-            Err(error) => {
-                tracing::warn!(%error, "listing scene recovery records failed");
-                Vec::new()
-            }
-        };
+    /// set aside as any record it cannot use. Each path's lock is awaited
+    /// without a thread, and only then is that record's filesystem work a
+    /// job of the blocking pool, as the document registry's load does.
+    pub(crate) async fn load_recoveries_with(&self, workspace: &Arc<Workspace>, gone: GoneFiles) {
+        let listed = Arc::clone(workspace);
+        let paths =
+            match tokio::task::spawn_blocking(move || recovery::list(&listed, RecoveryKind::Scene))
+                .await
+            {
+                Ok(Ok(paths)) => paths,
+                Ok(Err(error)) => {
+                    tracing::warn!(%error, "listing scene recovery records failed");
+                    Vec::new()
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "listing scene recovery records failed");
+                    Vec::new()
+                }
+            };
         let mut notices = Vec::new();
         for path in paths {
             if self.get(&path).is_some() {
                 continue;
             }
-            let _path = self.path_locks.lock_blocking(&path);
+            let _path = self.path_locks.lock(&path).await;
             if self.get(&path).is_some() {
                 continue;
             }
-            if let Some(notice) = self.load_recovery(workspace, &path, gone) {
-                notices.push(notice);
+            let (loading, at) = (Arc::clone(workspace), path.clone());
+            let loaded =
+                match tokio::task::spawn_blocking(move || load_recovery(&loading, &at, gone)).await
+                {
+                    Ok(loaded) => loaded,
+                    Err(error) => {
+                        tracing::warn!(path, %error, "loading a scene recovery record failed");
+                        continue;
+                    }
+                };
+            if let Some(session) = loaded.session {
+                self.lock_sessions().insert(path, Arc::new(session));
             }
+            notices.extend(loaded.notice);
         }
-        notices.extend(
-            recovery::unusable(workspace, RecoveryKind::Scene)
-                .iter()
-                .map(|aside| KeptNotice::of(aside.notice())),
-        );
+        let looked_at = Arc::clone(workspace);
+        if let Ok(unusable) =
+            tokio::task::spawn_blocking(move || recovery::unusable(&looked_at, RecoveryKind::Scene))
+                .await
+        {
+            notices.extend(unusable.iter().map(|aside| KeptNotice::of(aside.notice())));
+        }
         self.keep_notices(notices);
     }
 
@@ -1966,127 +2087,6 @@ impl SceneRegistry {
                 .unwrap_or_else(|error| error.into_inner()),
             notices,
         );
-    }
-
-    /// [`Self::load_recoveries_with`] for one path, under its lock.
-    fn load_recovery(
-        &self,
-        workspace: &Arc<Workspace>,
-        path: &str,
-        gone: GoneFiles,
-    ) -> Option<KeptNotice> {
-        let set_aside = |reason: &str| {
-            if let Err(error) = recovery::set_aside(workspace, RecoveryKind::Scene, path, reason) {
-                tracing::warn!(
-                    path,
-                    %error,
-                    "setting aside an unusable scene recovery record failed; left"
-                );
-            }
-        };
-        let record = match recovery::read(workspace, RecoveryKind::Scene, path) {
-            Ok(recovery::Stored::Record(record)) => record,
-            Ok(recovery::Stored::Skipped) => {
-                sweep_record(workspace, RecoveryKind::Scene, path);
-                return None;
-            }
-            Ok(recovery::Stored::Missing) => return None,
-            Ok(recovery::Stored::Unusable(error)) => {
-                set_aside(&error.to_string());
-                return None;
-            }
-            Ok(recovery::Stored::Unreadable(error)) => {
-                tracing::warn!(
-                    path,
-                    %error,
-                    "a scene recovery record cannot be read; left for a later open"
-                );
-                return None;
-            }
-            Err(error) => {
-                tracing::warn!(path, %error, "reading a scene recovery record failed");
-                return None;
-            }
-        };
-        if matches!(
-            record.lifecycle,
-            RecoveryState::Clean | RecoveryState::Removed
-        ) {
-            sweep_record(workspace, RecoveryKind::Scene, path);
-            return None;
-        }
-        let record = match usable_scene_record(path, record) {
-            Ok(record) => record,
-            Err(reason) => {
-                set_aside(&reason);
-                return None;
-            }
-        };
-        // As the document loader: a draft only for a file confirmed missing
-        // or whose path runs through a file, and none for a load that leaves
-        // such a record where it is.
-        match recovery::classify_recorded_file(workspace, path) {
-            Err(error) => {
-                tracing::warn!(
-                    path,
-                    %error,
-                    "the file of a scene recovery record cannot be checked; record kept"
-                );
-                return None;
-            }
-            Ok(WorkspacePath::Missing) if gone == GoneFiles::Leave => {
-                tracing::info!(
-                    path,
-                    "the file of a scene recovery record is gone; record left for an open \
-                     that keeps it as a draft"
-                );
-                return None;
-            }
-            Ok(WorkspacePath::Missing) => match recovery::keep_as_draft(workspace, &record) {
-                Ok(draft) => return Some(KeptNotice::of(draft)),
-                Err(error) => tracing::warn!(
-                    path,
-                    %error,
-                    "keeping a recovered drawing as a draft failed; loading it in conflict"
-                ),
-            },
-            Ok(_) => {}
-        }
-        let (disk, unreadable_disk, record) = match scene_seed_read(workspace, path, Some(record)) {
-            Ok(seed) => seed,
-            Err(error) => {
-                tracing::warn!(path, %error, "reading a recovered drawing failed; record kept");
-                return None;
-            }
-        };
-        let record = record.expect("the record was read");
-        let session = match SceneSession::from_recovery(path, disk, unreadable_disk, record) {
-            Ok(session) => session,
-            Err(error) => {
-                tracing::warn!(path, %error, "a scene recovery record does not load; kept");
-                return None;
-            }
-        };
-        let settled = match &session.lock_state().session_state {
-            SessionState::Clean => None,
-            SessionState::Conflicted(conflict) => Some(Some(conflict.baseline_version)),
-            _ => Some(None),
-        };
-        let Some(conflict_baseline) = settled else {
-            sweep_record(workspace, RecoveryKind::Scene, path);
-            return None;
-        };
-        session
-            .detached_at
-            .store(now_unix_millis(), Ordering::Relaxed);
-        self.lock_sessions()
-            .insert(path.to_string(), Arc::new(session));
-        conflict_baseline.map(|baseline| KeptNotice {
-            notice: RecoveryNotice::Conflict {
-                path: path.to_string(),
-            },
-            conflict_baseline: Some(baseline),
-        })
     }
 
     /// Register an attachment on `session` and enqueue its snapshot.
@@ -2164,8 +2164,11 @@ impl SceneRegistry {
         sessions.retain(|_, session| {
             let st = session.lock_state();
             let detached_at = session.detached_at.load(Ordering::Relaxed);
+            // Not while its record does not yet say its state, as the
+            // document registry's reaper leaves one.
             let reap = st.attaches.is_empty()
                 && !st.session_state.is_dirty()
+                && !st.recovery_pending
                 && detached_at > 0
                 && now.saturating_sub(detached_at) >= SCENE_DETACH_GRACE.as_millis() as i64;
             if !reap {
@@ -2255,7 +2258,11 @@ impl SceneRegistry {
             let unwritten = st.session_state.is_dirty();
             let unrecorded = unwritten && (!recorded || st.recovery_pending);
             if unrecorded && !keep {
-                st.fan(&flush_error_frame(LOST_UNWRITTEN_ERROR));
+                st.fan(&flush_error_frame(if end == CloseEnd::Exit {
+                    LOST_AT_EXIT_ERROR
+                } else {
+                    LOST_UNWRITTEN_ERROR
+                }));
                 closed.lost.push(session.path.clone());
             } else if unwritten && st.flush_failures == failures_before {
                 let error = if unrecorded {
@@ -2273,8 +2280,14 @@ impl SceneRegistry {
                 closed.unwritten.push(session.path.clone());
             }
             session.closed.store(true, Ordering::SeqCst);
-            if end != CloseEnd::Exit {
+            // A drawing carries no object id: a board that dialled again
+            // after an exit would take the restarted server's scene, which
+            // lacks what this one lost, as current and stop pushing the
+            // elements it holds. So a drawing lost at an exit stops its board
+            // too, which keeps them for a classic save.
+            if end != CloseEnd::Exit || unrecorded {
                 st.fan(&serialize(&ServerFrame::Closed { reason }));
+                st.told_closed = true;
             }
             st.attaches.clear();
             st.cursors.clear();
@@ -2389,6 +2402,141 @@ impl SceneRegistry {
                 reconcile_session(&session, workspace).await;
             }
         }
+    }
+}
+
+/// What the load of one drawing record keeps: the session it became, if
+/// any, and what the person is told of it.
+#[derive(Default)]
+struct LoadedRecovery {
+    session: Option<SceneSession>,
+    notice: Option<KeptNotice>,
+}
+
+impl LoadedRecovery {
+    fn told(notice: KeptNotice) -> Self {
+        Self {
+            session: None,
+            notice: Some(notice),
+        }
+    }
+}
+
+/// [`SceneRegistry::load_recoveries_with`] for one path, under its lock, on
+/// the blocking pool; the session it builds is the caller's to insert.
+fn load_recovery(workspace: &Arc<Workspace>, path: &str, gone: GoneFiles) -> LoadedRecovery {
+    let set_aside = |reason: &str| {
+        if let Err(error) = recovery::set_aside(workspace, RecoveryKind::Scene, path, reason) {
+            tracing::warn!(
+                path,
+                %error,
+                "setting aside an unusable scene recovery record failed; left"
+            );
+        }
+    };
+    let record = match recovery::read(workspace, RecoveryKind::Scene, path) {
+        Ok(recovery::Stored::Record(record)) => record,
+        Ok(recovery::Stored::Skipped) => {
+            sweep_record(workspace, RecoveryKind::Scene, path);
+            return LoadedRecovery::default();
+        }
+        Ok(recovery::Stored::Missing) => return LoadedRecovery::default(),
+        Ok(recovery::Stored::Unusable(error)) => {
+            set_aside(&error.to_string());
+            return LoadedRecovery::default();
+        }
+        Ok(recovery::Stored::Unreadable(error)) => {
+            tracing::warn!(
+                path,
+                %error,
+                "a scene recovery record cannot be read; left for a later open"
+            );
+            return LoadedRecovery::default();
+        }
+        Err(error) => {
+            tracing::warn!(path, %error, "reading a scene recovery record failed");
+            return LoadedRecovery::default();
+        }
+    };
+    if matches!(
+        record.lifecycle,
+        RecoveryState::Clean | RecoveryState::Removed
+    ) {
+        sweep_record(workspace, RecoveryKind::Scene, path);
+        return LoadedRecovery::default();
+    }
+    let record = match usable_scene_record(path, record) {
+        Ok(record) => record,
+        Err(reason) => {
+            set_aside(&reason);
+            return LoadedRecovery::default();
+        }
+    };
+    // As the document loader: a draft only for a file confirmed missing
+    // or whose path runs through a file, and none for a load that leaves
+    // such a record where it is.
+    match recovery::classify_recorded_file(workspace, path) {
+        Err(error) => {
+            tracing::warn!(
+                path,
+                %error,
+                "the file of a scene recovery record cannot be checked; record kept"
+            );
+            return LoadedRecovery::default();
+        }
+        Ok(WorkspacePath::Missing) if gone == GoneFiles::Leave => {
+            tracing::info!(
+                path,
+                "the file of a scene recovery record is gone; record left for an open \
+                 that keeps it as a draft"
+            );
+            return LoadedRecovery::default();
+        }
+        Ok(WorkspacePath::Missing) => match recovery::keep_as_draft(workspace, &record) {
+            Ok(draft) => return LoadedRecovery::told(KeptNotice::of(draft)),
+            Err(error) => tracing::warn!(
+                path,
+                %error,
+                "keeping a recovered drawing as a draft failed; loading it in conflict"
+            ),
+        },
+        Ok(_) => {}
+    }
+    let (disk, unreadable_disk, record) = match scene_seed_read(workspace, path, Some(record)) {
+        Ok(seed) => seed,
+        Err(error) => {
+            tracing::warn!(path, %error, "reading a recovered drawing failed; record kept");
+            return LoadedRecovery::default();
+        }
+    };
+    let record = record.expect("the record was read");
+    let session = match SceneSession::from_recovery(path, disk, unreadable_disk, record) {
+        Ok(session) => session,
+        Err(error) => {
+            tracing::warn!(path, %error, "a scene recovery record does not load; kept");
+            return LoadedRecovery::default();
+        }
+    };
+    let settled = match &session.lock_state().session_state {
+        SessionState::Clean => None,
+        SessionState::Conflicted(conflict) => Some(Some(conflict.baseline_version)),
+        _ => Some(None),
+    };
+    let Some(conflict_baseline) = settled else {
+        sweep_record(workspace, RecoveryKind::Scene, path);
+        return LoadedRecovery::default();
+    };
+    session
+        .detached_at
+        .store(now_unix_millis(), Ordering::Relaxed);
+    LoadedRecovery {
+        session: Some(session),
+        notice: conflict_baseline.map(|baseline| KeptNotice {
+            notice: RecoveryNotice::Conflict {
+                path: path.to_string(),
+            },
+            conflict_baseline: Some(baseline),
+        }),
     }
 }
 
@@ -2773,7 +2921,7 @@ async fn reconcile_session_locked(session: &Arc<SceneSession>, workspace: &Arc<W
 /// its sessions to the flusher.
 pub fn spawn_flusher(
     registry: Arc<SceneRegistry>,
-    workspace_cell: Arc<RwLock<Option<WorkspaceCell>>>,
+    workspace_cell: Arc<crate::state::WorkspaceCellLock>,
     self_writes: Arc<SelfWrites>,
     mut shutdown_rx: watch::Receiver<bool>,
     records_first: Option<Arc<crate::collab_sessions::RecordsFirst>>,
@@ -2849,7 +2997,7 @@ pub fn spawn_flusher(
 /// can be read, so no event's effect is lost to the hold.
 pub fn spawn_reconciler(
     registry: Arc<SceneRegistry>,
-    workspace_cell: Arc<RwLock<Option<WorkspaceCell>>>,
+    workspace_cell: Arc<crate::state::WorkspaceCellLock>,
     mut events: broadcast::Receiver<WatchEvent>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
@@ -3017,7 +3165,9 @@ pub(crate) async fn characterization_http_trace(
     let conflicted_view = view(&session, Some(disk_stat.mtime_ns));
 
     assert_eq!(
-        session.reload_conflict(&Freezes::default()),
+        session
+            .reload_conflict(&workspace, &Freezes::default())
+            .await,
         Resolution::Resolved
     );
     let reloaded_view = view(&session, None);
@@ -3565,7 +3715,9 @@ mod tests {
         assert!(drain(&mut rx).is_empty(), "conflict has no silent winner");
 
         assert_eq!(
-            ha.session().reload_conflict(&Freezes::default()),
+            ha.session()
+                .reload_conflict(&fx.workspace, &Freezes::default())
+                .await,
             Resolution::Resolved
         );
         assert_eq!(
@@ -4426,6 +4578,138 @@ mod tests {
             (reaped_while_writing, session.closed.load(Ordering::Relaxed)),
             (false, true),
             "(reaped while its record write was in flight, reaped once it ended)"
+        );
+    }
+
+    /// Age `session`'s detach past the grace so the next reap pass drops it.
+    fn backdate_detach(session: &Arc<SceneSession>) {
+        session.detached_at.store(
+            now_unix_millis() - SCENE_DETACH_GRACE.as_millis() as i64 - 1_000,
+            Ordering::Relaxed,
+        );
+    }
+
+    /// Whether `rx` hears within ten seconds, waited for off the runtime.
+    async fn heard_within(rx: std::sync::mpsc::Receiver<()>) -> bool {
+        tokio::task::spawn_blocking(move || rx.recv_timeout(Duration::from_secs(10)).is_ok())
+            .await
+            .unwrap()
+    }
+
+    /// The drawing twin: a record write whose caller is dropped while its IO
+    /// runs keeps the session's record lock until that IO has landed, so the
+    /// reaper leaves the session meanwhile and the element pushed to what
+    /// holds the path next keeps its record.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_drawings_record_write_whose_caller_is_dropped_keeps_its_lock_until_it_lands() {
+        let fx = fixture(&[("b.excalidraw", &body(json!([])))]);
+        let (handle, _frames) = attach(&fx, "b.excalidraw", "w1").await;
+        let session = Arc::clone(handle.session());
+        drop(handle);
+        backdate_detach(&session);
+        let (entered_tx, entered) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        let (landed_tx, landed) = std::sync::mpsc::channel();
+        session.test_hold_next_store(crate::doc_sessions::StoreGate {
+            entered: entered_tx,
+            release: release_rx,
+            landed: landed_tx,
+        });
+        let writing = {
+            let session = Arc::clone(&session);
+            let workspace = Arc::clone(&fx.workspace);
+            tokio::spawn(async move { session.persist_record(&workspace).await })
+        };
+        assert!(heard_within(entered).await, "fixture: the removal was held");
+        writing.abort();
+        let _ = writing.await;
+        fx.registry.reap_pass();
+        let reaped_while_in_flight = session.closed.load(Ordering::SeqCst);
+        let (next, _next_frames) = attach(&fx, "b.excalidraw", "w2").await;
+        next.push(vec![elem("kept", 1, 5, "a1")], None, None)
+            .unwrap();
+        let recording = {
+            let session = Arc::clone(next.session());
+            let workspace = Arc::clone(&fx.workspace);
+            tokio::spawn(async move { session.persist_record(&workspace).await })
+        };
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let _ = release.send(());
+        assert!(heard_within(landed).await, "fixture: the removal landed");
+        tokio::time::timeout(Duration::from_secs(10), recording)
+            .await
+            .expect("the pushed element's record write ended")
+            .unwrap()
+            .expect("the pushed element's record");
+        assert_eq!(
+            (
+                reaped_while_in_flight,
+                record_on_disk(&fx, "b.excalidraw", "kept")
+            ),
+            (false, "dirty kept".to_string()),
+            "(reaped while a dropped caller's removal was in flight, the record after it landed)"
+        );
+    }
+
+    /// The drawing twin: a reload that leaves a detached conflicted drawing
+    /// clean removes its record before the reaper can close the session.
+    #[tokio::test]
+    async fn a_drawings_reload_reaped_before_its_record_step_leaves_no_record() {
+        let mut baseline_element = elem("x", 1, 1, "a1");
+        baseline_element["x"] = json!(10);
+        let fx = fixture(&[("b.excalidraw", &body(json!([baseline_element])))]);
+        let (handle, _frames) = attach(&fx, "b.excalidraw", "w1").await;
+        let session = Arc::clone(handle.session());
+        let mut local_element = elem("x", 2, 2, "a1");
+        local_element["x"] = json!(20);
+        handle.push(vec![local_element], None, None).unwrap();
+        let mut disk_element = elem("x", 2, 3, "a1");
+        disk_element["x"] = json!(30);
+        let disk = body(json!([disk_element]));
+        fx.external_write("b.excalidraw", &disk);
+        let stat = fx.workspace.stat("b.excalidraw").unwrap();
+        session.merge_disk(disk, &stat);
+        session.persist_record(&fx.workspace).await.unwrap();
+        assert_eq!(
+            record_on_disk(&fx, "b.excalidraw", "x"),
+            "conflicted x",
+            "fixture: the conflict's record"
+        );
+        drop(handle);
+        backdate_detach(&session);
+        let resolution = session
+            .reload_conflict(&fx.workspace, fx.registry.freezes())
+            .await;
+        fx.registry.reap_pass();
+        session.persist_recovery(&fx.workspace).await;
+        assert_eq!(
+            (
+                resolution == Resolution::Resolved,
+                record_on_disk(&fx, "b.excalidraw", "x")
+            ),
+            (true, "missing".to_string()),
+            "(resolved, the record) after a reload the reaper closed before its record step"
+        );
+    }
+
+    /// The drawing twin: the reaper does not close a clean session whose
+    /// record removal is still due.
+    #[tokio::test]
+    async fn the_reaper_leaves_a_clean_drawing_whose_record_removal_is_due() {
+        let fx = fixture(&[("b.excalidraw", &body(json!([])))]);
+        let (handle, _frames) = attach(&fx, "b.excalidraw", "w1").await;
+        let session = Arc::clone(handle.session());
+        drop(handle);
+        backdate_detach(&session);
+        session.test_mark_record_pending();
+        fx.registry.reap_pass();
+        let reaped_while_due = session.closed.load(Ordering::SeqCst);
+        session.persist_pending_recovery(&fx.workspace).await;
+        fx.registry.reap_pass();
+        assert_eq!(
+            (reaped_while_due, session.closed.load(Ordering::SeqCst)),
+            (false, true),
+            "(reaped while its record removal was due, reaped once it ran)"
         );
     }
 
@@ -6370,7 +6654,7 @@ mod tests {
         let loader = {
             let restarted = Arc::clone(&restarted);
             let workspace = Arc::clone(&fx.workspace);
-            tokio::task::spawn_blocking(move || restarted.load_recoveries(&workspace))
+            tokio::spawn(async move { restarted.load_recoveries(&workspace).await })
         };
         tokio::time::sleep(Duration::from_millis(150)).await;
         assert!(
@@ -6385,11 +6669,7 @@ mod tests {
     // ---- what the open-time load keeps ------------------------------------
 
     async fn load_on_blocking(registry: &Arc<SceneRegistry>, workspace: &Arc<Workspace>) {
-        let registry = Arc::clone(registry);
-        let workspace = Arc::clone(workspace);
-        tokio::task::spawn_blocking(move || registry.load_recoveries(&workspace))
-            .await
-            .unwrap();
+        registry.load_recoveries(workspace).await;
     }
 
     fn scene_record_exists(fx: &Fixture, path: &str) -> bool {

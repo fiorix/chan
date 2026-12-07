@@ -1800,12 +1800,12 @@ pub fn loaded_text_sha256(text: &str) -> [u8; 32] {
     Sha256::digest(text.as_bytes()).into()
 }
 
-/// The refusal for non-UTF-8 bytes bound for the editable text file `rel`.
 /// A write staged by
 /// [`Workspace::stage_atomic_stream`](crate::Workspace::stage_atomic_stream):
 /// its body is in a temporary beside its target, and nothing is published
 /// until [`Workspace::commit_staged`](crate::Workspace::commit_staged) takes
-/// it. Dropping it removes the temporary.
+/// it. Dropping it removes the temporary, which asks the workspace's
+/// filesystem, so a caller on an async runtime drops it where it may block.
 pub struct StagedWrite {
     rel: String,
     stream: fs_ops::StagedStream,
@@ -1819,6 +1819,7 @@ impl std::fmt::Debug for StagedWrite {
     }
 }
 
+/// The refusal for non-UTF-8 bytes bound for the editable text file `rel`.
 fn non_utf8_editable_text(rel: &str) -> ChanError {
     ChanError::NonUtf8EditableText(format!(
         "refusing to write non-UTF-8 bytes to editable text file: {rel}"

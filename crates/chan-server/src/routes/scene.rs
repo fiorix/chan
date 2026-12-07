@@ -394,10 +394,12 @@ async fn scene_ws(
                         }
                     }
                     // Outbox senders gone: registry teardown (`closed`
-                    // was the final frame, but for the process's exit) or
-                    // this attach was evicted.
+                    // was the final frame, but for the process's exit
+                    // over a drawing its close kept) or this attach was
+                    // evicted.
                     None => {
-                        let stopping = shutting_down.is_some() || *shutdown_rx.borrow();
+                        let stopping = (shutting_down.is_some() || *shutdown_rx.borrow())
+                            && !handle.told_closed();
                         let close =
                             super::editor_close_frame(&state, stopping, "scene session closed");
                         let _ = socket.send(Message::Close(Some(close))).await;
@@ -409,16 +411,21 @@ async fn scene_ws(
                 if shutting_down.is_some() =>
             {
                 // The close's frames did not come, as for a document socket.
+                // A drawing whose outcome is not known stops its board at an
+                // exit too: it carries no object id, so a board that dialled
+                // again would take the restarted server's scene as current.
                 let stop = state.tenant_stop.kind();
-                if let Some(frame) = handle.unconfirmed_at_shutdown(stop) {
+                let unconfirmed = handle.unconfirmed_at_shutdown(stop);
+                let stops = stop == chan_library::StopKind::Close || unconfirmed.is_some();
+                if let Some(frame) = unconfirmed {
                     let _ = socket.send(Message::text(frame)).await;
                 }
-                if stop == chan_library::StopKind::Close {
+                if stops {
                     let closed = serde_json::to_string(&ServerFrame::Closed { reason: "shutdown" })
                         .unwrap_or_else(|_| r#"{"type":"closed","reason":"shutdown"}"#.to_string());
                     let _ = socket.send(Message::text(closed)).await;
                 }
-                let close = super::editor_close_frame(&state, true, "scene session closed");
+                let close = super::editor_close_frame(&state, !stops, "scene session closed");
                 let _ = socket.send(Message::Close(Some(close))).await;
                 break;
             }
@@ -447,6 +454,7 @@ fn push_error_reason(e: &PushError) -> &'static str {
         PushError::Scene(SceneError::Invalid(_)) => "bad-scene",
         PushError::Closed => "session-closed",
         PushError::Resetting => "resetting",
+        PushError::PathWriting => "path-busy",
     }
 }
 
@@ -765,6 +773,7 @@ mod tests {
         );
         assert_eq!(push_error_reason(&PushError::Closed), "session-closed");
         assert_eq!(push_error_reason(&PushError::Resetting), "resetting");
+        assert_eq!(push_error_reason(&PushError::PathWriting), "path-busy");
     }
 
     // ---- the socket's message limit, over a real route --------------------

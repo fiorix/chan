@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
-use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, TryLockError};
+use std::sync::{Arc, Mutex};
 
 use chan_workspace::{Library, WatchEvent, WatchHandle, Workspace};
 use tokio::sync::{broadcast, watch};
@@ -27,12 +27,12 @@ pub struct AppState {
     /// lifetime even when `workspace_cell` is swapped during a reset
     /// (the swap reopens against the same root).
     pub workspace_root: PathBuf,
-    /// Live workspace + its watcher, behind an RwLock so /api/storage/
-    /// reset can drop and reopen them without restarting the
-    /// process. Always `Some` outside the brief swap window inside
-    /// reset itself; handlers take a fallible nonblocking snapshot
-    /// so reset contention never parks an async worker.
-    pub workspace_cell: Arc<RwLock<Option<WorkspaceCell>>>,
+    /// Live workspace + its watcher, behind an async RwLock so
+    /// /api/storage/reset can drop and reopen them without restarting the
+    /// process. Always `Some` outside the brief swap window inside reset
+    /// itself; handlers take a fallible nonblocking snapshot so reset
+    /// contention never parks an async worker ([`WorkspaceCellLock`]).
+    pub workspace_cell: Arc<WorkspaceCellLock>,
     pub token: Option<String>,
     /// Canonical URL prefix the SPA prepends to fetch and WebSocket
     /// URLs, injected into the shell as `<meta name="chan-prefix">`.
@@ -261,12 +261,19 @@ pub struct WorkspaceCell {
     pub indexer: Arc<indexer::Indexer>,
 }
 
+/// The lock over a tenant's [`WorkspaceCell`]. Handlers, sockets and the
+/// session tasks look into it without waiting (`try_read`): a held cell
+/// answers busy. A storage reset, a metadata import and a hold on the
+/// editors take its write guard for their whole span and await their work
+/// with it held, and whatever waits for it waits in async code: no thread of
+/// the blocking pool waits for the cell, so a holder whose work needs that
+/// pool always finds a thread.
+pub type WorkspaceCellLock = tokio::sync::RwLock<Option<WorkspaceCell>>;
+
 #[derive(Debug, thiserror::Error)]
 pub enum StateAccessError {
     #[error("workspace cell busy")]
     Busy,
-    #[error("workspace cell lock poisoned")]
-    Poisoned,
     #[error("workspace cell missing outside a reset or import window")]
     Missing,
 }
@@ -274,12 +281,10 @@ pub enum StateAccessError {
 impl AppState {
     fn try_workspace_cell(
         &self,
-    ) -> Result<RwLockReadGuard<'_, Option<WorkspaceCell>>, StateAccessError> {
-        match self.workspace_cell.try_read() {
-            Ok(cell) => Ok(cell),
-            Err(TryLockError::WouldBlock) => Err(StateAccessError::Busy),
-            Err(TryLockError::Poisoned(_)) => Err(StateAccessError::Poisoned),
-        }
+    ) -> Result<tokio::sync::RwLockReadGuard<'_, Option<WorkspaceCell>>, StateAccessError> {
+        self.workspace_cell
+            .try_read()
+            .map_err(|_| StateAccessError::Busy)
     }
 
     /// Snapshot the current workspace Arc without waiting for a reset
@@ -319,7 +324,7 @@ pub(crate) mod test_support {
     use std::collections::HashMap;
     use std::path::PathBuf;
     use std::sync::atomic::AtomicU64;
-    use std::sync::{mpsc, Arc, Barrier, Mutex, OnceLock, RwLock};
+    use std::sync::{mpsc, Arc, Barrier, Mutex, OnceLock};
     use std::time::Duration;
 
     use chan_workspace::Library;
@@ -456,7 +461,7 @@ pub(crate) mod test_support {
             library,
             unserve: chan_library::UnserveScope::Unsupported,
             workspace_root: workspace_root.clone(),
-            workspace_cell: Arc::new(RwLock::new(None)),
+            workspace_cell: Arc::new(tokio::sync::RwLock::new(None)),
             token: None,
             prefix: Arc::from(""),
             settings_disabled: false,
@@ -520,7 +525,7 @@ pub(crate) mod test_support {
             base.events_tx.clone(),
         ));
         AppState {
-            workspace_cell: Arc::new(RwLock::new(Some(super::WorkspaceCell {
+            workspace_cell: Arc::new(tokio::sync::RwLock::new(Some(super::WorkspaceCell {
                 workspace,
                 watch_handle: None,
                 indexer,
@@ -616,26 +621,13 @@ pub(crate) mod test_support {
     }
 
     #[test]
-    fn try_indexer_reports_poisoned_workspace_cell() {
-        let state = make_test_state(false);
-        let workspace_cell = state.workspace_cell.clone();
-        let _ = std::thread::spawn(move || {
-            let _guard = workspace_cell.write().expect("poison setup");
-            panic!("poison workspace cell");
-        })
-        .join();
-
-        assert!(matches!(
-            state.try_indexer(),
-            Err(super::StateAccessError::Poisoned)
-        ));
-    }
-
-    #[test]
     fn try_workspace_does_not_wait_for_a_writer() {
         let state = make_test_state(false);
         let reader_state = state.clone();
-        let writer = state.workspace_cell.write().expect("workspace cell writer");
+        let writer = state
+            .workspace_cell
+            .try_write()
+            .expect("workspace cell writer");
         let ready = Arc::new(Barrier::new(2));
         let reader_ready = ready.clone();
         let (tx, rx) = mpsc::channel();
@@ -663,7 +655,7 @@ pub(crate) mod test_support {
         let (writer_ready_tx, writer_ready_rx) = mpsc::sync_channel(0);
         let (release_tx, release_rx) = mpsc::channel();
         let writer = std::thread::spawn(move || {
-            let _guard = workspace_cell.write().expect("workspace cell writer");
+            let _guard = workspace_cell.blocking_write();
             writer_ready_tx.send(()).expect("signal held write lock");
             let _ = release_rx.recv_timeout(Duration::from_millis(500));
         });
@@ -696,7 +688,10 @@ pub(crate) mod test_support {
     #[test]
     fn try_indexer_reports_busy_cell() {
         let state = make_test_state(false);
-        let _writer = state.workspace_cell.write().expect("workspace cell writer");
+        let _writer = state
+            .workspace_cell
+            .try_write()
+            .expect("workspace cell writer");
 
         assert!(matches!(
             state.try_indexer(),

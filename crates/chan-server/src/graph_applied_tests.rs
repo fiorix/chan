@@ -37,7 +37,7 @@ impl Fixture {
             Arc::new(chan_workspace::NoProgress),
             state.events_tx.clone(),
         ));
-        *state.workspace_cell.write().unwrap() = Some(crate::state::WorkspaceCell {
+        *state.workspace_cell.try_write().unwrap() = Some(crate::state::WorkspaceCell {
             workspace: workspace.clone(),
             watch_handle: None,
             indexer,
@@ -703,7 +703,7 @@ async fn graph_applied_from_built_and_reinstalled_tenants_reaches_every_socket()
         built
             .state
             .workspace_cell
-            .write()
+            .try_write()
             .unwrap()
             .as_mut()
             .unwrap()
@@ -732,7 +732,7 @@ async fn graph_applied_from_built_and_reinstalled_tenants_reaches_every_socket()
         built
             .state
             .workspace_cell
-            .write()
+            .try_write()
             .unwrap()
             .as_mut()
             .unwrap()

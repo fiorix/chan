@@ -8,7 +8,7 @@
 //! handler clones of the old `Arc<Workspace>` drain naturally.
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use axum::extract::State;
 use axum::http::header::RETRY_AFTER;
@@ -21,13 +21,13 @@ use crate::collab_sessions::RecoveryNotice;
 use crate::doc_sessions::recovery::Unsettled;
 use crate::error::{err, err_from, err_state};
 use crate::extract::Json;
-use crate::routes::run_blocking;
 use crate::state::AppState;
 
 use super::metadata::{
-    close_workspace_sessions, held_past_release, install_workspace_cell, lock_still_held,
-    reopen_released, restore_busy_workspace, unsaved_text_refusal, workspace_search_aggression,
-    EditorFreeze, Keep, KeptDraft, Release, WorkspaceCellInstallError, UNSETTLED_WHY,
+    close_workspace_sessions, drained, held_past_release, install_workspace_cell, let_go_of,
+    let_the_cell_go, lock_still_held, on_the_pool, reopen_released, restore_busy_workspace,
+    unsaved_text_refusal, workspace_search_aggression, EditorFreeze, Keep, KeptDraft, Release,
+    WorkspaceCellInstallError, UNSETTLED_WHY,
 };
 
 /// Body of `POST /api/storage/reset`. Two modes mirror the chan-
@@ -90,18 +90,16 @@ pub async fn api_storage_reset(
     if let Err(e) = state.try_workspace() {
         return err_state(&e);
     }
-    // Run the reset on a blocking-thread: the drain spin-wait sleeps
-    // and the chan-workspace wipe walks the filesystem; neither belongs
-    // on the async runtime's worker thread.
-    let state_clone = state.clone();
-    let result = run_blocking("reset", move || perform_reset(&state_clone, mode)).await;
-    match result {
-        Ok(Ok(report)) => Json(ResetResponse {
+    // The reset runs on the runtime, its filesystem work (the wipe, the
+    // reopen, the editors' writes) on the blocking pool: every wait it makes,
+    // for the cell, a path's lock, the editors and the workspace's release,
+    // takes no thread of the pool.
+    match perform_reset(&state, mode).await {
+        Ok(report) => Json(ResetResponse {
             removed_entries: report.removed_entries,
         })
         .into_response(),
-        Ok(Err(e)) => err_from_reset(&e),
-        Err(failed) => failed.into_response(),
+        Err(e) => err_from_reset(&e),
     }
 }
 
@@ -207,14 +205,17 @@ fn err_from_reset(e: &ResetError) -> Response {
 /// reopen that succeeds fills the cell: the refusal is answered over the
 /// workspace reopened once the other process has let go, and a reset that
 /// was done before that process took the lock answers success over it.
-fn perform_reset(
-    state: &AppState,
+async fn perform_reset(
+    state: &Arc<AppState>,
     mode: ResetMode,
 ) -> Result<chan_workspace::ResetReport, ResetError> {
-    perform_reset_with(state, mode, &LiveResetWorkspaceOps)
+    perform_reset_with(state, mode, Arc::new(LiveResetWorkspaceOps)).await
 }
 
-trait ResetWorkspaceOps {
+/// The two calls a reset makes to chan-workspace once it has let its
+/// workspace go, so a test can stand in for either. Each runs on the
+/// blocking pool.
+trait ResetWorkspaceOps: Send + Sync + 'static {
     fn reset_workspace(
         &self,
         state: &AppState,
@@ -240,35 +241,25 @@ impl ResetWorkspaceOps for LiveResetWorkspaceOps {
     }
 }
 
-fn perform_reset_with(
-    state: &AppState,
+async fn perform_reset_with(
+    state: &Arc<AppState>,
     mode: ResetMode,
-    ops: &impl ResetWorkspaceOps,
+    ops: Arc<impl ResetWorkspaceOps>,
 ) -> Result<ResetReport, ResetError> {
     // Snapshot configuration before entering the destructive window. A
     // poisoned config lock is a server fault, but it must not also remove the
     // workspace cell.
     let search_aggression = workspace_search_aggression(state)?;
-    let mut cell_guard = state
-        .workspace_cell
-        .write()
-        .map_err(|_| ResetError::Poisoned("workspace cell lock"))?;
-    let Some(mut cell) = cell_guard.take() else {
+    let mut cell_guard = Arc::clone(&state.workspace_cell).write_owned().await;
+    let Some(cell) = cell_guard.take() else {
         return Err(ResetError::Busy);
     };
-    // Nudge the rebuild to bail at its next per-file check so a long
-    // cold-boot reindex doesn't pin the workspace past the deadline.
-    cell.indexer.cancel();
-    // Stop the watcher first so notify-side state doesn't keep a
-    // Workspace ref alive past our drop.
-    cell.watch_handle.take();
-    // Hold one strong Arc aside so the spin-wait below has something
-    // to count against. Dropping the cell releases the indexer and
-    // (separately) the cell's own workspace clone; whatever strong refs
-    // remain belong to in-flight handlers, MCP tool bodies, or the
-    // detached tokio tasks the dropped Indexer struct left behind.
-    let workspace_strong = cell.workspace.clone();
-    drop(cell);
+    // Stop the watcher and the indexer first so neither keeps a Workspace
+    // ref alive past our drop. The kept strong Arc is what the drain counts
+    // against: whatever strong refs remain belong to in-flight handlers, MCP
+    // tool bodies, or the detached tokio tasks the dropped Indexer struct
+    // left behind.
+    let workspace_strong = let_the_cell_go(cell).await;
     let drain_bound = RESET_DRAIN_DEADLINE;
     #[cfg(all(test, unix))]
     let drain_bound = super::metadata::test_wait_bound(
@@ -276,17 +267,13 @@ fn perform_reset_with(
         super::metadata::RouteWait::Drain,
         drain_bound,
     );
-    let deadline = Instant::now() + drain_bound;
-    while Arc::strong_count(&workspace_strong) > 1 && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(25));
-    }
-    if Arc::strong_count(&workspace_strong) > 1 {
+    if !drained(&workspace_strong, drain_bound).await {
         // Outstanding clones never dropped. Restore the original
         // workspace Arc as the cell with a fresh watcher + indexer; the
         // caller retries the reset. Reusing `workspace_strong` instead
         // of reopening sidesteps chan-workspace's per-workspace flock (which
         // a lingering Arc still holds).
-        restore_busy_workspace(state, &mut cell_guard, workspace_strong, search_aggression);
+        restore_busy_workspace(state, &mut cell_guard, workspace_strong, search_aggression).await;
         return Err(ResetError::Busy);
     }
     // From here to the end no push changes a document or a drawing: what the
@@ -308,9 +295,9 @@ fn perform_reset_with(
     } else {
         Keep::Nothing
     };
-    let unwritten = close_workspace_sessions(state, &workspace_strong, "reset", keep);
+    let unwritten = close_workspace_sessions(state, &workspace_strong, "reset", keep).await;
     if wipes_records && !unwritten.is_empty() {
-        restore_busy_workspace(state, &mut cell_guard, workspace_strong, search_aggression);
+        restore_busy_workspace(state, &mut cell_guard, workspace_strong, search_aggression).await;
         // The reopen kept the text of a refused path whose file is gone as a
         // draft: the refusal says where it is now.
         let drafts = kept_drafts(state, &unwritten.paths);
@@ -321,10 +308,10 @@ fn perform_reset_with(
     // verifies exclusive access.
     let released = Arc::downgrade(&workspace_strong);
     let lock_dir = workspace_strong.paths().lock.clone();
-    drop(workspace_strong);
-    let releasing = match held_past_release(&released, &lock_dir, RESET_DRAIN_DEADLINE) {
+    let_go_of(workspace_strong).await;
+    let releasing = match held_past_release(&released, &lock_dir, RESET_DRAIN_DEADLINE).await {
         Release::Held(workspace) => {
-            install_workspace_cell(state, &mut cell_guard, workspace, search_aggression);
+            install_workspace_cell(state, &mut cell_guard, workspace, search_aggression).await;
             return Err(ResetError::Busy);
         }
         Release::LetGo => false,
@@ -334,7 +321,13 @@ fn perform_reset_with(
     // must run through open_workspace so its lazily-created skeleton is
     // repaired before the operation error is returned. A failed reopen is
     // itself one of the states this route has to recover from.
-    let reset_result = ops.reset_workspace(state, mode);
+    let reset_result = {
+        let (state, ops) = (Arc::clone(state), Arc::clone(&ops));
+        on_the_pool("reset the workspace", move || {
+            ops.reset_workspace(&state, mode)
+        })
+        .await
+    };
     if wipes_records && reset_result.is_ok() {
         // The records and drafts the notices name are gone, whatever the
         // reopen finds: an Everything reset drops the workspace's row, so its
@@ -343,15 +336,18 @@ fn perform_reset_with(
         state.scene_sessions.clear_recovery_notices();
     }
     let reopened = reopen_released(RESET_DRAIN_DEADLINE, &lock_dir, || {
-        ops.open_workspace(state)
+        let (state, ops) = (Arc::clone(state), Arc::clone(&ops));
+        on_the_pool("reopen the workspace", move || ops.open_workspace(&state))
     })
+    .await
     .map_err(ResetError::Core)?;
     install_workspace_cell(
         state,
         &mut cell_guard,
         reopened.workspace,
         search_aggression,
-    );
+    )
+    .await;
 
     match (reset_result, reopened.recovered_from) {
         // The lock this route gave up waiting for was still on its way out
@@ -404,7 +400,9 @@ fn kept_drafts(state: &AppState, paths: &[String]) -> Vec<KeptDraft> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::Cell;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    #[cfg(unix)]
+    use std::time::Instant;
 
     use tempfile::TempDir;
 
@@ -426,33 +424,33 @@ mod tests {
 
     struct FaultingResetWorkspaceOps {
         fail_reset: bool,
-        open_failures_remaining: Cell<usize>,
-        open_calls: Cell<usize>,
+        open_failures_remaining: AtomicUsize,
+        open_calls: AtomicUsize,
     }
 
     impl FaultingResetWorkspaceOps {
-        fn failing_reset() -> Self {
-            Self {
+        fn failing_reset() -> Arc<Self> {
+            Arc::new(Self {
                 fail_reset: true,
-                open_failures_remaining: Cell::new(0),
-                open_calls: Cell::new(0),
-            }
+                open_failures_remaining: AtomicUsize::new(0),
+                open_calls: AtomicUsize::new(0),
+            })
         }
 
-        fn failing_open_once() -> Self {
-            Self {
+        fn failing_open_once() -> Arc<Self> {
+            Arc::new(Self {
                 fail_reset: false,
-                open_failures_remaining: Cell::new(1),
-                open_calls: Cell::new(0),
-            }
+                open_failures_remaining: AtomicUsize::new(1),
+                open_calls: AtomicUsize::new(0),
+            })
         }
 
-        fn failing_open_twice() -> Self {
-            Self {
+        fn failing_open_twice() -> Arc<Self> {
+            Arc::new(Self {
                 fail_reset: false,
-                open_failures_remaining: Cell::new(2),
-                open_calls: Cell::new(0),
-            }
+                open_failures_remaining: AtomicUsize::new(2),
+                open_calls: AtomicUsize::new(0),
+            })
         }
     }
 
@@ -471,10 +469,11 @@ mod tests {
         }
 
         fn open_workspace(&self, state: &AppState) -> chan_workspace::Result<Arc<Workspace>> {
-            self.open_calls.set(self.open_calls.get() + 1);
-            let failures = self.open_failures_remaining.get();
+            self.open_calls.fetch_add(1, Ordering::SeqCst);
+            let failures = self.open_failures_remaining.load(Ordering::SeqCst);
             if failures > 0 {
-                self.open_failures_remaining.set(failures - 1);
+                self.open_failures_remaining
+                    .store(failures - 1, Ordering::SeqCst);
                 return Err(chan_workspace::ChanError::Io(
                     "injected open failure".into(),
                 ));
@@ -563,6 +562,208 @@ mod tests {
                 }),
             )
             .await
+        }
+    }
+
+    /// A runtime whose blocking pool has `threads` threads.
+    fn runtime_with_pool(threads: usize) -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(threads)
+            .enable_all()
+            .build()
+            .expect("runtime")
+    }
+
+    /// A reset and an import with a live document and drawing holding
+    /// unwritten text end on a blocking pool of one thread: no thread of the
+    /// pool waits for the record and file writes their close asks of the
+    /// pool.
+    #[test]
+    fn a_reset_and_an_import_with_live_editors_end_on_a_pool_of_one() {
+        for import in [false, true] {
+            let runtime = runtime_with_pool(1);
+            let test = runtime.block_on(async { reset_test_state() });
+            let state = test.state.clone();
+            let answered = runtime.block_on(async {
+                let workspace = state.try_workspace().unwrap();
+                workspace.write_text("live.md", "original").unwrap();
+                workspace
+                    .write_text(
+                        "board.excalidraw",
+                        r#"{"type":"excalidraw","version":2,"source":"t","elements":[],"appState":{},"files":{}}"#,
+                    )
+                    .unwrap();
+                let archive = import.then(|| {
+                    let dir = tempfile::tempdir().unwrap();
+                    let path = dir.path().join("metadata.tar.zst");
+                    state
+                        .library
+                        .export_metadata_archive(
+                            &state.workspace_root,
+                            &path,
+                            chan_workspace::MetadataExportOptions {
+                                chan_version: "test".into(),
+                            },
+                        )
+                        .unwrap();
+                    std::fs::read(path).unwrap()
+                });
+                let mut doc = state
+                    .doc_sessions
+                    .attach(&workspace, "live.md", "w1", None)
+                    .await
+                    .unwrap();
+                let _doc_frames = doc.take_frames();
+                doc.session().apply_replace("writer", "dirty content").unwrap();
+                let mut canvas = state
+                    .scene_sessions
+                    .attach(&workspace, "board.excalidraw", "w1")
+                    .await
+                    .unwrap();
+                let _canvas_frames = canvas.take_frames();
+                canvas
+                    .push(
+                        vec![serde_json::json!({
+                            "id": "x", "type": "rectangle", "version": 1, "versionNonce": 1,
+                            "index": "a1", "isDeleted": false,
+                        })],
+                        None,
+                        None,
+                    )
+                    .unwrap();
+                drop(workspace);
+                let answer = tokio::time::timeout(
+                    Duration::from_secs(20),
+                    session_operation(state.clone(), archive.as_deref()),
+                )
+                .await
+                .map(|response| response.status());
+                drop((doc, canvas));
+                answer
+            });
+            runtime.shutdown_background();
+            let answered = answered.unwrap_or_else(|_| {
+                panic!(
+                    "the {} with live editors did not end on a blocking pool of one",
+                    if import { "import" } else { "reset" }
+                )
+            });
+            assert!(
+                matches!(answered, StatusCode::OK | StatusCode::CONFLICT),
+                "the {} answered {answered}",
+                if import { "import" } else { "reset" }
+            );
+        }
+    }
+
+    /// A reset that finds the workspace still held fills the cell again and
+    /// loads the records no session holds without a thread of the blocking
+    /// pool waiting for a path's lock: on a pool of one thread, beside an
+    /// attach of a path whose record is not loaded, which holds the path's
+    /// lock while its read waits for a thread, the reset answers busy and
+    /// the attach builds its session from the record. Documents and
+    /// drawings.
+    #[test]
+    fn a_busy_reset_beside_an_attach_of_an_unloaded_record_ends_on_a_pool_of_one() {
+        for drawing in [false, true] {
+            let runtime = runtime_with_pool(1);
+            let test = runtime.block_on(async { reset_test_state() });
+            let state = test.state.clone();
+            let outcome = runtime.block_on(async {
+                let workspace = state.try_workspace().unwrap();
+                let path = if drawing {
+                    workspace
+                        .write_text(
+                            "b.excalidraw",
+                            r#"{"type":"excalidraw","version":2,"source":"t","elements":[],"appState":{},"files":{}}"#,
+                        )
+                        .unwrap();
+                    let before = Arc::new(crate::scene_sessions::SceneRegistry::new());
+                    let mut canvas = before.attach(&workspace, "b.excalidraw", "w0").await.unwrap();
+                    let _frames = canvas.take_frames();
+                    canvas
+                        .push(
+                            vec![serde_json::json!({
+                                "id": "saved-in-record", "type": "rectangle", "version": 1,
+                                "versionNonce": 1, "index": "a1", "isDeleted": false,
+                            })],
+                            None,
+                            None,
+                        )
+                        .unwrap();
+                    before
+                        .flush_pass(&workspace, &crate::self_writes::SelfWrites::new())
+                        .await;
+                    "b.excalidraw"
+                } else {
+                    workspace.write_text("a.md", "base").unwrap();
+                    crate::doc_sessions::leave_dirty_record_in(
+                        &workspace,
+                        "a.md",
+                        serde_json::json!([4, [0, " saved-in-record"]]),
+                    )
+                    .await;
+                    "a.md"
+                };
+                assert!(
+                    state.doc_sessions.get(path).is_none() && state.scene_sessions.get(path).is_none(),
+                    "fixture: no session holds the record"
+                );
+                // The reset takes the pool's thread first and waits for the
+                // workspace's clones to drain: this one outlives its wait.
+                let held = Arc::clone(&workspace);
+                let reset_task = {
+                    let state = state.clone();
+                    tokio::spawn(async move { reset(&state, ResetModeView::Workspace).await.0 })
+                };
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let attach_task = {
+                    let state = state.clone();
+                    tokio::spawn(async move {
+                        if drawing {
+                            state
+                                .scene_sessions
+                                .attach(&workspace, path, "w1")
+                                .await
+                                .map(|handle| handle.session().http_read_view().content)
+                                .map_err(|error| error.to_string())
+                        } else {
+                            state
+                                .doc_sessions
+                                .attach(&workspace, path, "w1", None)
+                                .await
+                                .map(|handle| handle.session().http_read_view().content)
+                                .map_err(|error| error.to_string())
+                        }
+                    })
+                };
+                let outcome = tokio::time::timeout(Duration::from_secs(20), async {
+                    (reset_task.await.unwrap(), attach_task.await.unwrap())
+                })
+                .await;
+                drop(held);
+                outcome
+            });
+            runtime.shutdown_background();
+            let (reset_status, attached) = outcome.unwrap_or_else(|_| {
+                panic!(
+                    "a busy reset beside an attach of an unloaded {} record did not end on a \
+                     blocking pool of one",
+                    if drawing { "drawing" } else { "document" }
+                )
+            });
+            assert_eq!(
+                reset_status,
+                StatusCode::CONFLICT,
+                "fixture: the reset was busy"
+            );
+            assert!(
+                attached
+                    .as_deref()
+                    .is_ok_and(|text| text.contains("saved-in-record")),
+                "the attach answered {attached:?}"
+            );
         }
     }
 
@@ -895,12 +1096,14 @@ mod tests {
         let test = reset_test_state();
         test.state
             .workspace_cell
-            .write()
+            .try_write()
             .expect("workspace cell lock")
             .take()
             .expect("workspace cell");
 
-        let error = perform_reset(&test.state, ResetMode::State).expect_err("reset must be busy");
+        let error = perform_reset(&test.state, ResetMode::State)
+            .await
+            .expect_err("reset must be busy");
 
         assert!(matches!(error, ResetError::Busy));
         let response = err_from_reset(&error);
@@ -920,7 +1123,7 @@ mod tests {
         })
         .join();
 
-        let result = perform_reset(&state, ResetMode::State);
+        let result = perform_reset(&state, ResetMode::State).await;
 
         assert!(matches!(
             result,
@@ -942,7 +1145,7 @@ mod tests {
         })
         .join();
 
-        let result = perform_reset(&state, ResetMode::State);
+        let result = perform_reset(&state, ResetMode::State).await;
 
         assert!(matches!(
             result,
@@ -959,8 +1162,9 @@ mod tests {
         let result = perform_reset_with(
             &test.state,
             ResetMode::State,
-            &FaultingResetWorkspaceOps::failing_reset(),
-        );
+            FaultingResetWorkspaceOps::failing_reset(),
+        )
+        .await;
 
         assert!(matches!(
             result,
@@ -977,15 +1181,15 @@ mod tests {
         let test = reset_test_state();
         let ops = FaultingResetWorkspaceOps::failing_open_once();
 
-        let result = perform_reset_with(&test.state, ResetMode::State, &ops);
+        let result = perform_reset_with(&test.state, ResetMode::State, Arc::clone(&ops)).await;
 
         assert!(matches!(
             result,
             Err(ResetError::Core(chan_workspace::ChanError::Io(message)))
                 if message == "injected open failure"
         ));
-        assert_eq!(ops.open_failures_remaining.get(), 0);
-        assert_eq!(ops.open_calls.get(), 2);
+        assert_eq!(ops.open_failures_remaining.load(Ordering::SeqCst), 0);
+        assert_eq!(ops.open_calls.load(Ordering::SeqCst), 2);
         test.state
             .try_workspace()
             .expect("reopen recovery must reinstall the workspace");
@@ -996,14 +1200,14 @@ mod tests {
         let test = reset_test_state();
         let ops = FaultingResetWorkspaceOps::failing_open_twice();
 
-        let result = perform_reset_with(&test.state, ResetMode::State, &ops);
+        let result = perform_reset_with(&test.state, ResetMode::State, Arc::clone(&ops)).await;
 
         assert!(matches!(
             result,
             Err(ResetError::Core(chan_workspace::ChanError::Io(message)))
                 if message == "injected open failure"
         ));
-        assert_eq!(ops.open_calls.get(), 2);
+        assert_eq!(ops.open_calls.load(Ordering::SeqCst), 2);
         let access_error = test
             .state
             .try_workspace()
@@ -1018,7 +1222,7 @@ mod tests {
         let test = reset_test_state();
         test.state
             .workspace_cell
-            .write()
+            .try_write()
             .expect("workspace cell lock")
             .take()
             .expect("workspace cell");
@@ -1040,7 +1244,7 @@ mod tests {
         let test = reset_test_state();
         inject_test_watch_registration_failure(&test.state.workspace_root);
 
-        let result = perform_reset(&test.state, ResetMode::State);
+        let result = perform_reset(&test.state, ResetMode::State).await;
 
         assert!(result.is_ok());
         test.state
@@ -1049,7 +1253,7 @@ mod tests {
         let cell = test
             .state
             .workspace_cell
-            .read()
+            .try_read()
             .expect("workspace cell lock");
         assert!(cell
             .as_ref()
@@ -1067,7 +1271,7 @@ mod tests {
             .expect("external workspace holder");
         inject_test_watch_registration_failure(&test.state.workspace_root);
 
-        let result = perform_reset(&test.state, ResetMode::State);
+        let result = perform_reset(&test.state, ResetMode::State).await;
 
         assert!(matches!(result, Err(ResetError::Busy)));
         let restored = test
@@ -1079,7 +1283,7 @@ mod tests {
         let cell = test
             .state
             .workspace_cell
-            .read()
+            .try_read()
             .expect("workspace cell lock");
         assert!(cell
             .as_ref()
@@ -1583,35 +1787,35 @@ mod tests {
     /// once the wipe is done.
     #[cfg(unix)]
     struct BesideAnotherProcess {
-        lock: std::cell::RefCell<Option<chan_workspace::lock::WorkspaceLock>>,
+        lock: std::sync::Mutex<Option<chan_workspace::lock::WorkspaceLock>>,
         refuses_the_reset: bool,
         lets_go: LetsGo,
-        open_calls: Cell<usize>,
-        first_open: Cell<Option<Instant>>,
+        open_calls: AtomicUsize,
+        first_open: std::sync::Mutex<Option<Instant>>,
     }
 
     #[cfg(unix)]
     impl BesideAnotherProcess {
-        fn that_refuses_the_reset(lets_go: LetsGo) -> Self {
+        fn that_refuses_the_reset(lets_go: LetsGo) -> Arc<Self> {
             Self::new(true, lets_go)
         }
 
-        fn that_locks_once_the_reset_is_done(lets_go: LetsGo) -> Self {
+        fn that_locks_once_the_reset_is_done(lets_go: LetsGo) -> Arc<Self> {
             Self::new(false, lets_go)
         }
 
-        fn new(refuses_the_reset: bool, lets_go: LetsGo) -> Self {
-            Self {
-                lock: std::cell::RefCell::new(None),
+        fn new(refuses_the_reset: bool, lets_go: LetsGo) -> Arc<Self> {
+            Arc::new(Self {
+                lock: std::sync::Mutex::new(None),
                 refuses_the_reset,
                 lets_go,
-                open_calls: Cell::new(0),
-                first_open: Cell::new(None),
-            }
+                open_calls: AtomicUsize::new(0),
+                first_open: std::sync::Mutex::new(None),
+            })
         }
 
         fn take_the_lock(&self, state: &AppState) {
-            *self.lock.borrow_mut() = Some(another_processes_lock(
+            *self.lock.lock().unwrap() = Some(another_processes_lock(
                 &state.library,
                 &state.workspace_root,
             ));
@@ -1635,16 +1839,17 @@ mod tests {
         }
 
         fn open_workspace(&self, state: &AppState) -> chan_workspace::Result<Arc<Workspace>> {
-            self.open_calls.set(self.open_calls.get() + 1);
-            let first_open = self.first_open.get().unwrap_or_else(Instant::now);
-            self.first_open.set(Some(first_open));
-            let lets_go = self.lets_go.at(
-                self.open_calls.get(),
-                first_open.elapsed(),
-                RESET_DRAIN_DEADLINE,
-            );
+            let open_calls = self.open_calls.fetch_add(1, Ordering::SeqCst) + 1;
+            let first_open = *self
+                .first_open
+                .lock()
+                .unwrap()
+                .get_or_insert_with(Instant::now);
+            let lets_go = self
+                .lets_go
+                .at(open_calls, first_open.elapsed(), RESET_DRAIN_DEADLINE);
             if lets_go {
-                self.lock.borrow_mut().take();
+                self.lock.lock().unwrap().take();
             }
             state.library.open_workspace(&state.workspace_root)
         }
@@ -1656,7 +1861,7 @@ mod tests {
         let test = reset_test_state();
         let ops = BesideAnotherProcess::that_refuses_the_reset(LetsGo::AtOpen(1));
 
-        let result = perform_reset_with(&test.state, ResetMode::State, &ops);
+        let result = perform_reset_with(&test.state, ResetMode::State, Arc::clone(&ops)).await;
 
         assert!(
             matches!(
@@ -1677,7 +1882,7 @@ mod tests {
         let test = reset_test_state();
         let ops = BesideAnotherProcess::that_refuses_the_reset(LetsGo::AtOpen(3));
 
-        let result = perform_reset_with(&test.state, ResetMode::State, &ops);
+        let result = perform_reset_with(&test.state, ResetMode::State, Arc::clone(&ops)).await;
 
         assert!(
             matches!(
@@ -1700,7 +1905,7 @@ mod tests {
         let test = reset_test_state();
         let ops = BesideAnotherProcess::that_locks_once_the_reset_is_done(LetsGo::AtOpen(2));
 
-        let result = perform_reset_with(&test.state, ResetMode::State, &ops);
+        let result = perform_reset_with(&test.state, ResetMode::State, Arc::clone(&ops)).await;
 
         assert!(
             result.is_ok(),
@@ -1718,7 +1923,7 @@ mod tests {
         let test = reset_test_state();
         let ops = BesideAnotherProcess::that_locks_once_the_reset_is_done(LetsGo::AtOpen(3));
 
-        let result = perform_reset_with(&test.state, ResetMode::State, &ops);
+        let result = perform_reset_with(&test.state, ResetMode::State, Arc::clone(&ops)).await;
 
         assert!(
             result.is_ok(),
@@ -1736,13 +1941,14 @@ mod tests {
         let test = reset_test_state();
         let ops = BesideAnotherProcess::that_refuses_the_reset(LetsGo::PastTheBound);
 
-        let result = perform_reset_with(&test.state, ResetMode::State, &ops);
+        let result = perform_reset_with(&test.state, ResetMode::State, Arc::clone(&ops)).await;
 
         // Timed from the route's first ask for its workspace: the waits it
         // makes before its reopen are no part of the reopen's bound.
         let took = ops
             .first_open
-            .get()
+            .lock()
+            .unwrap()
             .expect("the reset asked for its workspace")
             .elapsed();
         assert!(
@@ -2137,14 +2343,8 @@ mod tests {
         }
         let test = reset_test_state();
         let state = test.state.clone();
-        let refused = {
-            let state = state.clone();
-            run_blocking("reset", move || {
-                perform_reset_with(&state, ResetMode::Everything, &BesideALateRecord)
-            })
-            .await
-            .unwrap_or_else(|_| panic!("the reset task did not return"))
-        };
+        let refused =
+            perform_reset_with(&state, ResetMode::Everything, Arc::new(BesideALateRecord)).await;
         let error = refused.expect_err("the guard at the wipe refuses over the late record");
         let response = err_from_reset(&error);
         let status = response.status();
@@ -2843,9 +3043,10 @@ mod tests {
 
     /// A removal's hold on the editors, taken as a removal takes it, which
     /// keeps them frozen until it drops.
-    fn removal_hold(state: &Arc<AppState>) -> Box<dyn std::any::Any + Send> {
+    async fn removal_hold(state: &Arc<AppState>) -> Box<dyn std::any::Any + Send> {
         Box::new(
             crate::routes::hold_editors(Arc::clone(state))
+                .await
                 .expect("a hold on the editors")
                 .0,
         )
@@ -2888,14 +3089,14 @@ mod tests {
             )
         };
 
-        let first = removal_hold(&state);
-        let second = removal_hold(&state);
+        let first = removal_hold(&state).await;
+        let second = removal_hold(&state).await;
         drop(first);
         refused(push(&doc), "after one of two removals' holds ended");
         drop(second);
         assert!(push(&doc).is_ok(), "a push with no holder left was refused");
 
-        let hold = removal_hold(&state);
+        let hold = removal_hold(&state).await;
         let reset = EditorFreeze::new(&state);
         drop(hold);
         refused(push(&doc), "after a removal's hold ended inside a reset");
@@ -2903,7 +3104,7 @@ mod tests {
         assert!(push(&doc).is_ok(), "a push with no holder left was refused");
 
         let reset = EditorFreeze::new(&state);
-        let hold = removal_hold(&state);
+        let hold = removal_hold(&state).await;
         drop(reset);
         refused(push(&doc), "after a reset ended inside a removal's hold");
         drop(hold);
@@ -3078,11 +3279,11 @@ mod tests {
             frozen,
             || {
                 let state = state.clone();
-                tokio::task::spawn_blocking(move || {
-                    let mut cell = state.workspace_cell.write().unwrap();
+                tokio::spawn(async move {
+                    let mut cell = Arc::clone(&state.workspace_cell).write_owned().await;
                     let workspace = cell.take().expect("a filled cell").workspace;
                     let aggression = workspace_search_aggression(&state).unwrap();
-                    restore_busy_workspace(&state, &mut cell, workspace, aggression);
+                    restore_busy_workspace(&state, &mut cell, workspace, aggression).await;
                 })
             },
         )

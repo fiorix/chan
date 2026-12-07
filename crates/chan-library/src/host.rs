@@ -730,15 +730,15 @@ impl HostedWorkspaceRuntime {
         keys
     }
 
-    /// Tear the tenant down and await its blocking hop with no bound; the
-    /// lock check inside the hop has the budget from its dispatch. The
+    /// Tear the tenant down and await its teardown task with no bound; the
+    /// lock check inside the task has the budget from its dispatch. The
     /// teardown of a runtime that was never published, or lost its
     /// publication, and of a terminal tenant.
     async fn shutdown(self) {
         self.teardown(None, None).await;
     }
 
-    /// Tear the tenant down, awaiting its blocking hop for at most `budget`
+    /// Tear the tenant down, awaiting its teardown task for at most `budget`
     /// from its dispatch and leaving it to run past that: a drain's
     /// teardown.
     async fn shutdown_with_budget(self, budget: Duration) {
@@ -747,17 +747,19 @@ impl HostedWorkspaceRuntime {
 
     /// Cancel the reindex, give the tenant's tasks their grace, drop the
     /// keepalive, then clear the cell and check that the workspace was let
-    /// go, in one blocking hop. Answers whether the workspace was let go by
-    /// the time this stopped waiting: with a `budget`, the hop is awaited
-    /// that long from its dispatch and then left running.
+    /// go, in one task of its own. Answers whether the workspace was let go
+    /// by the time this stopped waiting: with a `budget`, the task is
+    /// awaited that long from its dispatch and then left running.
     ///
-    /// A close hands the hop its `hold`. Such a hop does not end at its
+    /// A close hands the task its `hold`. Such a task does not end at its
     /// deadline with the workspace still held: it keeps looking until the
     /// workspace is let go, and only then drops the hold. Without a hold
-    /// the hop ends at its deadline whatever it reads. A teardown dropped
-    /// before the hop is dispatched drops the hold with it, and the
+    /// the task ends at its deadline whatever it reads. A teardown dropped
+    /// before the task is dispatched drops the hold with it, and the
     /// runtime's `Drop` clears the cell on a thread that holds no permit.
-    /// A panicked blocking hop logs its error and counts as let go.
+    /// A panicked task logs its error and counts as let go. The task's
+    /// waits, for the cell and for the release, take no thread of the
+    /// blocking pool; the cell's own teardown is a job of the pool.
     async fn teardown(mut self, budget: Option<Duration>, hold: Option<TeardownHold>) -> bool {
         // A blocking index pass keeps its workspace handle until the next
         // cancel check. Signal it before stopping the tenant tasks. A cell
@@ -776,26 +778,29 @@ impl HostedWorkspaceRuntime {
         let root = self.root.clone();
         self.clear_started = true;
         // Clear joins both recovery and watcher threads, either of which can
-        // be waiting on a filesystem that has stopped answering.
-        let wait = tokio::task::spawn_blocking(move || {
-            let Some((weak, lock_dir)) = cell.clear() else {
+        // be waiting on a filesystem that has stopped answering: that is a
+        // job of the blocking pool. The waits for the cell and for the
+        // workspace's release take no thread of it, since the owner they
+        // wait for may be a job queued for the pool.
+        let wait = tokio::spawn(async move {
+            let Some((weak, lock_dir)) = cell.clear().await else {
                 return true;
             };
-            if wait_for_workspace_release(&root, &weak, &lock_dir, deadline) {
+            if wait_for_workspace_release(&root, &weak, &lock_dir, deadline).await {
                 return true;
             }
             // The close has answered that the workspace is still releasing.
-            // The hold, dropped as this closure ends, keeps that answer
-            // until the workspace is let go.
+            // The hold, dropped as this task ends, keeps that answer until
+            // the workspace is let go.
             if let Some(hold) = &hold {
-                wait_for_late_release(&weak, &lock_dir, hold);
+                wait_for_late_release(&weak, &lock_dir, hold).await;
             }
             false
         });
-        // The hop measures its deadline in real time on its blocking thread.
-        // This wait runs for the same budget on the runtime's clock, from
-        // the same moment, so a clock that a test has paused and advanced
-        // does not end it before the hop has had its time.
+        // The task measures its deadline in real time. This wait runs for
+        // the same budget on the runtime's clock, from the same moment, so a
+        // clock that a test has paused and advanced does not end it before
+        // the task has had its time.
         let result = match budget {
             Some(budget) => match tokio::time::timeout(budget, wait).await {
                 Ok(result) => result,
@@ -860,8 +865,10 @@ impl Drop for HostedWorkspaceRuntime {
         if self.clear_started {
             return;
         }
-        // Cancellation can precede the blocking hop, or the host can drop
-        // without a shutdown. Neither path may join a stuck root inline.
+        // Cancellation can precede the teardown task, or the host can drop
+        // without a shutdown. Neither path may join a stuck root inline: the
+        // clear runs on a thread of its own, under a runtime of that thread's,
+        // whose blocking pool takes the cell's teardown.
         self.artifacts.cell.cancel_reindex();
         self.artifacts.tasks.cancel_and_abort();
         let cell = Arc::clone(&self.artifacts.cell);
@@ -870,7 +877,12 @@ impl Drop for HostedWorkspaceRuntime {
             .name("chan-workspace-teardown".into())
             .spawn(move || {
                 drop(keepalive);
-                let _ = cell.clear();
+                match tokio::runtime::Builder::new_current_thread().build() {
+                    Ok(runtime) => drop(runtime.block_on(cell.clear())),
+                    Err(error) => {
+                        tracing::warn!(%error, "could not start the workspace teardown's runtime")
+                    }
+                }
             })
         {
             tracing::warn!(%error, "could not start workspace teardown thread");
@@ -6052,7 +6064,7 @@ impl WorkspaceHost {
         Ok(())
     }
 
-    /// How long a teardown's blocking hop is awaited from its dispatch
+    /// How long a teardown's task is awaited from its dispatch
     /// (`WORKSPACE_SHUTDOWN_RELEASE_TIMEOUT`).
     fn shutdown_release_budget(&self) -> Duration {
         #[cfg(any(test, feature = "test-util"))]
@@ -6074,8 +6086,8 @@ impl WorkspaceHost {
 
     /// The hold a removal or a turn-off keeps on the editors of the mount
     /// `of` names at `prefix`, before it closes it
-    /// ([`WorkspaceCellHandle::hold_editors`]), taken on the blocking pool
-    /// within the close's hop budget, beside the identity of that mount.
+    /// ([`WorkspaceCellHandle::hold_editors`]), awaited within the close's
+    /// hop budget, beside the identity of that mount.
     /// Without `force`, live terminals are looked at first and refuse the
     /// close with nothing frozen. With `refuse`, the text the hold found in
     /// neither its file nor its record is [`Error::UnwrittenText`], with
@@ -6084,14 +6096,14 @@ impl WorkspaceHost {
     /// holding the editors through its close. A mount gone from its prefix
     /// is [`HeldEditors::NotFound`]. While another hold of the tenant is in
     /// flight the close answers [`Error::EditorsStillWriting`] at once, with
-    /// nothing frozen and no thread of the blocking pool taken. A hold that
-    /// does not answer within the budget, as on a root that stopped
-    /// answering or behind another operation that holds the workspace's
-    /// cell (a reset, an import), is [`Error::EditorsStillWriting`] too,
-    /// with nothing closed: a hold that waited for the cell gives its share
-    /// of the freeze and its thread back when its own wait ends, and one
-    /// whose writes wait keeps the editors frozen until they end and lets go
-    /// of its own share only then.
+    /// nothing frozen. A hold that does not answer within the budget, as on
+    /// a root that stopped answering or behind another operation that holds
+    /// the workspace's cell (a reset, an import), is
+    /// [`Error::EditorsStillWriting`] too, with nothing closed: a hold that
+    /// waited for the cell gives its share of the freeze back when its own
+    /// wait ends, and one whose writes wait keeps the editors frozen until
+    /// they end and lets go of its own share only then. No thread of the
+    /// blocking pool waits for any of it.
     async fn hold_editors(
         &self,
         prefix: &str,
@@ -6124,10 +6136,15 @@ impl WorkspaceHost {
             };
             (hold, identity)
         };
-        let held = tokio::time::timeout(self.removal_hop_budget(), self.off_runtime(pending)).await;
+        // A task of its own: a hold whose writes outlast the budget still
+        // ends, and lets go of its freeze and its claim then.
+        let held = tokio::time::timeout(self.removal_hop_budget(), tokio::spawn(pending)).await;
         match held {
             Err(_) => Err(Error::EditorsStillWriting),
-            Ok(Err(error)) | Ok(Ok(Err(error))) => Err(error),
+            Ok(Err(error)) => Err(Error::from(std::io::Error::other(format!(
+                "the hold on the editors failed: {error}"
+            )))),
+            Ok(Ok(Err(error))) => Err(error),
             Ok(Ok(Ok((_hold, paths)))) if refuse && !paths.is_empty() => {
                 Err(Error::UnwrittenText { paths })
             }
@@ -6358,6 +6375,17 @@ impl WorkspaceHost {
         for runtime in workspaces.values() {
             runtime.artifacts.cell.cancel_reindex();
         }
+    }
+
+    /// Whether a tenant is mounted at `prefix` now, answered from the
+    /// tenant map alone.
+    pub fn is_prefix_mounted(&self, prefix: &str) -> bool {
+        let Ok(prefix) = sanitize_prefix(prefix) else {
+            return false;
+        };
+        self.workspaces
+            .read()
+            .is_ok_and(|workspaces| workspaces.contains_key(&prefix))
     }
 
     /// Snapshot the mounted prefixes.
@@ -7595,7 +7623,7 @@ fn duplicate_prefix_error(prefix: &str) -> Error {
 /// wedged reindex cannot hang a teardown. Answers whether the workspace was
 /// let go by the deadline; a close that reads it still held answers that
 /// the workspace is still releasing.
-fn wait_for_workspace_release(
+async fn wait_for_workspace_release(
     root: &Path,
     weak: &Weak<Workspace>,
     lock_dir: &Path,
@@ -7608,21 +7636,31 @@ fn wait_for_workspace_release(
     // races the in-flight Drop and trips `WorkspaceLocked` with no live
     // competitor (the on→off→on wedge). `lock::is_free` try-acquires the flock
     // (and releases it), proving the prior holder's Drop completed.
-    while weak.strong_count() > 0 || !chan_workspace::lock::is_free(lock_dir) {
+    while weak.strong_count() > 0 || !lock_is_free(lock_dir).await {
         if Instant::now() >= deadline {
             tracing::warn!(root = %root.display(), "workspace writer lock still held at the teardown deadline");
             return false;
         }
-        std::thread::sleep(Duration::from_millis(2));
+        tokio::time::sleep(Duration::from_millis(2)).await;
     }
     true
 }
 
-/// Block until the workspace a close tore down is let go, however long that
-/// takes. The close has answered that the workspace is still releasing, and
-/// the hop that calls this keeps the root's teardown permit until it
-/// returns, so its thread lasts as long as the last owner's drop and one
-/// look more.
+/// Whether the writer lock in `lock_dir` is free, asked on the blocking
+/// pool: the look takes and lets go of the lock's file. A look that did not
+/// return reads as held.
+async fn lock_is_free(lock_dir: &Path) -> bool {
+    let lock_dir = lock_dir.to_path_buf();
+    tokio::task::spawn_blocking(move || chan_workspace::lock::is_free(&lock_dir))
+        .await
+        .unwrap_or(false)
+}
+
+/// Wait until the workspace a close tore down is let go, however long that
+/// takes, without a thread of the blocking pool between looks. The close has
+/// answered that the workspace is still releasing, and the teardown that
+/// calls this keeps the root's teardown permit until it returns, so the
+/// wait lasts as long as the last owner's drop and one look more.
 ///
 /// Let go is the two facts [`wait_for_workspace_release`] checks, no strong
 /// reference and a free writer lock, or no strong reference and a lock that
@@ -7630,19 +7668,33 @@ fn wait_for_workspace_release(
 /// An open by this host waits for the teardown to return before it asks
 /// for the lock, so a later mount of this host does not take it between
 /// two looks.
-fn wait_for_late_release(weak: &Weak<Workspace>, lock_dir: &Path, hold: &TeardownHold) {
+async fn wait_for_late_release(weak: &Weak<Workspace>, lock_dir: &Path, hold: &TeardownHold) {
     loop {
         #[cfg(test)]
-        if let Some(probe) = hold.before_look.lock().unwrap().take() {
-            probe();
-        }
-        if weak.strong_count() == 0
-            && (chan_workspace::lock::is_free(lock_dir) || lock_is_anothers(lock_dir))
         {
+            let probe = hold.before_look.lock().unwrap().take();
+            if let Some(probe) = probe {
+                // A test's probe may wait on a channel: on the blocking pool,
+                // not on the worker the teardown task runs on.
+                let _ = tokio::task::spawn_blocking(probe).await;
+            }
+        }
+        if weak.strong_count() == 0 && released_or_anothers(lock_dir).await {
             return;
         }
-        std::thread::sleep(hold.late_poll);
+        tokio::time::sleep(hold.late_poll).await;
     }
+}
+
+/// Whether the writer lock in `lock_dir` is free or another process's,
+/// asked on the blocking pool.
+async fn released_or_anothers(lock_dir: &Path) -> bool {
+    let lock_dir = lock_dir.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        chan_workspace::lock::is_free(&lock_dir) || lock_is_anothers(&lock_dir)
+    })
+    .await
+    .unwrap_or(false)
 }
 
 /// Whether a writer lock that does not read free belongs to another
@@ -9169,13 +9221,23 @@ mod tests {
             self.0.lock().ok()?.clone()
         }
         fn cancel_reindex(&self) {}
-        fn clear(&self) -> Option<(Weak<Workspace>, PathBuf)> {
-            let ws = self.0.lock().ok()?.take()?;
-            let lock_dir = ws.paths().lock.clone();
-            let weak = Arc::downgrade(&ws);
-            drop(ws);
-            Some((weak, lock_dir))
+        fn clear(&self) -> crate::tenant::ClearCell {
+            Box::pin(let_go_of_on_the_pool(
+                self.0.lock().ok().and_then(|mut ws| ws.take()),
+            ))
         }
+    }
+
+    /// What a fake cell's clear answers for the workspace it held: the
+    /// workspace's drop, which joins its workers, runs on the blocking pool.
+    async fn let_go_of_on_the_pool(
+        ws: Option<Arc<Workspace>>,
+    ) -> Option<(Weak<Workspace>, PathBuf)> {
+        let ws = ws?;
+        let lock_dir = ws.paths().lock.clone();
+        let weak = Arc::downgrade(&ws);
+        let _ = tokio::task::spawn_blocking(move || drop(ws)).await;
+        Some((weak, lock_dir))
     }
 
     struct FakeTerminalCell;
@@ -9184,8 +9246,8 @@ mod tests {
             None
         }
         fn cancel_reindex(&self) {}
-        fn clear(&self) -> Option<(Weak<Workspace>, PathBuf)> {
-            None
+        fn clear(&self) -> crate::tenant::ClearCell {
+            Box::pin(std::future::ready(None))
         }
     }
 
@@ -12674,7 +12736,8 @@ mod tests {
             &workspace,
             &lock_dir,
             Instant::now() + Duration::from_secs(10),
-        );
+        )
+        .await;
         assert!(
             chan_workspace::lock::is_free(&lock_dir),
             "the abandoned open's workspace kept its writer lock"
@@ -12776,7 +12839,8 @@ mod tests {
             &workspace,
             &lock_dir,
             Instant::now() + Duration::from_secs(10),
-        );
+        )
+        .await;
         assert!(
             chan_workspace::lock::is_free(&lock_dir),
             "the abandoned open's workspace kept its writer lock"
@@ -14023,7 +14087,7 @@ mod tests {
     struct HeldClearCell {
         release: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
         entered: std::sync::mpsc::Sender<()>,
-        clears: std::sync::atomic::AtomicUsize,
+        clears: Arc<std::sync::atomic::AtomicUsize>,
     }
 
     impl WorkspaceCellHandle for HeldClearCell {
@@ -14033,15 +14097,23 @@ mod tests {
 
         fn cancel_reindex(&self) {}
 
-        fn clear(&self) -> Option<(Weak<Workspace>, PathBuf)> {
+        fn clear(&self) -> crate::tenant::ClearCell {
             let release = self.release.lock().unwrap().take();
-            let _ = self.entered.send(());
-            if let Some(release) = release {
-                let _ = release.recv();
-            }
-            self.clears
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            None
+            let entered = self.entered.clone();
+            let clears = Arc::clone(&self.clears);
+            // A teardown that stalls in the filesystem stalls a job of the
+            // blocking pool.
+            Box::pin(async move {
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = entered.send(());
+                    if let Some(release) = release {
+                        let _ = release.recv();
+                    }
+                })
+                .await;
+                clears.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                None
+            })
         }
     }
 
@@ -20338,23 +20410,24 @@ mod tests {
             self.workspace.lock().ok()?.clone()
         }
         fn cancel_reindex(&self) {}
-        fn clear(&self) -> Option<(Weak<Workspace>, PathBuf)> {
+        fn clear(&self) -> crate::tenant::ClearCell {
             *self.seen.held_at_clear.lock().unwrap() =
                 Some(self.seen.held.load(std::sync::atomic::Ordering::SeqCst) > 0);
-            let ws = self.workspace.lock().ok()?.take()?;
-            let lock_dir = ws.paths().lock.clone();
-            let weak = Arc::downgrade(&ws);
-            drop(ws);
-            Some((weak, lock_dir))
+            Box::pin(let_go_of_on_the_pool(
+                self.workspace.lock().ok().and_then(|mut ws| ws.take()),
+            ))
         }
         fn hold_editors(&self) -> Option<crate::tenant::PendingHold> {
             let gate = self.gate.lock().unwrap().take();
             let seen = Arc::clone(&self.seen);
             let unrecorded = self.unrecorded.clone();
-            Some(Box::new(move || {
+            Some(Box::pin(async move {
                 if let Some(gate) = gate {
-                    let _ = gate.entered.send(());
-                    let _ = gate.release.recv_timeout(Duration::from_secs(20));
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = gate.entered.send(());
+                        let _ = gate.release.recv_timeout(Duration::from_secs(20));
+                    })
+                    .await;
                 }
                 seen.taken.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 seen.held.fetch_add(1, std::sync::atomic::Ordering::SeqCst);

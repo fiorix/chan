@@ -2,7 +2,7 @@
 //! background task beside a workspace cell whose write guard is held, the way
 //! a storage reset or a metadata import holds it for its whole swap.
 
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chan_workspace::Workspace;
@@ -11,7 +11,7 @@ use tokio::sync::broadcast;
 use crate::indexer::Indexer;
 use crate::state::WorkspaceCell;
 
-pub(crate) type Cell = Arc<RwLock<Option<WorkspaceCell>>>;
+pub(crate) type Cell = Arc<crate::state::WorkspaceCellLock>;
 
 /// How long a pin waits for what must happen. Nothing the pin does after
 /// the wait is what makes it happen, so a green run ends the wait by that
@@ -89,7 +89,7 @@ pub(crate) fn cell_of(workspace: &Arc<Workspace>) -> Cell {
         Arc::new(chan_workspace::NoProgress),
         tokio::sync::broadcast::channel(1).0,
     ));
-    Arc::new(RwLock::new(Some(WorkspaceCell {
+    Arc::new(tokio::sync::RwLock::new(Some(WorkspaceCell {
         workspace: workspace.clone(),
         watch_handle: None,
         indexer,
@@ -98,7 +98,7 @@ pub(crate) fn cell_of(workspace: &Arc<Workspace>) -> Cell {
 
 /// Run `beside` while this thread holds the cell's write guard.
 pub(crate) fn while_held<T>(cell: &Cell, beside: impl FnOnce() -> T) -> T {
-    let held = cell.write().expect("workspace cell");
+    let held = cell.try_write().expect("workspace cell");
     let out = beside();
     drop(held);
     out
@@ -118,7 +118,7 @@ pub(crate) fn hold(cell: &Cell) -> Hold {
     let (holding, held) = std::sync::mpsc::channel();
     let cell = cell.clone();
     let holder = std::thread::spawn(move || {
-        let _guard = cell.write().expect("workspace cell");
+        let _guard = cell.blocking_write();
         holding.send(()).expect("the test waits for the hold");
         // Ends when the hold is dropped, which closes the channel.
         let _ = told.recv();
@@ -171,8 +171,8 @@ pub(crate) fn within(bound: Duration, mut done: impl FnMut() -> bool) -> bool {
 /// back by that while.
 pub(crate) fn worker_stays_free<K>(start: impl FnOnce(Cell) -> K) -> bool {
     let runtime = one_worker();
-    let cell: Cell = Arc::new(RwLock::new(None));
-    let held = cell.write().expect("workspace cell");
+    let cell: Cell = Arc::new(tokio::sync::RwLock::new(None));
+    let held = cell.try_write().expect("workspace cell");
     let kept = {
         let _inside = runtime.enter();
         start(cell.clone())

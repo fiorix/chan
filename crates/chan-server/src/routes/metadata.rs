@@ -100,15 +100,12 @@ pub async fn api_metadata_import(
         return err(StatusCode::BAD_REQUEST, "empty metadata archive".into());
     }
 
-    let state_clone = state.clone();
-    let result = run_blocking("import metadata", move || {
-        perform_metadata_import(&state_clone, bytes, rescan, force_scm)
-    })
-    .await;
-    match result {
-        Ok(Ok(report)) => Json(report).into_response(),
-        Ok(Err(e)) => err_from_metadata_import(&e),
-        Err(failed) => failed.into_response(),
+    // The import runs on the runtime, its filesystem work on the blocking
+    // pool: every wait it makes, for the cell, a path's lock, the editors'
+    // writes and the workspace's release, takes no thread of the pool.
+    match perform_metadata_import(&state, bytes, rescan, force_scm).await {
+        Ok(report) => Json(report).into_response(),
+        Err(e) => err_from_metadata_import(&e),
     }
 }
 
@@ -643,8 +640,8 @@ fn parse_bool_field(value: &str) -> bool {
     matches!(value.as_str(), "true" | "1" | "yes" | "on")
 }
 
-fn perform_metadata_import(
-    state: &AppState,
+async fn perform_metadata_import(
+    state: &Arc<AppState>,
     archive_bytes: Vec<u8>,
     rescan: bool,
     force_scm: bool,
@@ -653,13 +650,15 @@ fn perform_metadata_import(
         state,
         archive_bytes,
         MetadataImportOptions { rescan, force_scm },
-        &LiveImportWorkspaceOps,
+        Arc::new(LiveImportWorkspaceOps),
     )
+    .await
 }
 
 /// The two calls an import makes to chan-workspace once it has let its
-/// workspace go, so a test can stand in for either.
-trait ImportWorkspaceOps {
+/// workspace go, so a test can stand in for either. Each runs on the
+/// blocking pool.
+trait ImportWorkspaceOps: Send + Sync + 'static {
     fn import_archive(
         &self,
         state: &AppState,
@@ -689,19 +688,22 @@ impl ImportWorkspaceOps for LiveImportWorkspaceOps {
     }
 }
 
-fn perform_metadata_import_with(
-    state: &AppState,
+async fn perform_metadata_import_with(
+    state: &Arc<AppState>,
     archive_bytes: Vec<u8>,
     options: MetadataImportOptions,
-    ops: &impl ImportWorkspaceOps,
+    ops: Arc<impl ImportWorkspaceOps>,
 ) -> Result<MetadataImportReport, MetadataImportError> {
-    let archive = tempfile::Builder::new()
-        .prefix("chan-metadata-import-")
-        .suffix(".tar.zst")
-        .tempfile()
-        .map_err(|e| MetadataImportError::Core(e.into()))?;
-    std::fs::write(archive.path(), archive_bytes)
-        .map_err(|e| MetadataImportError::Core(e.into()))?;
+    let archive = on_the_pool("write the metadata archive", move || {
+        let archive = tempfile::Builder::new()
+            .prefix("chan-metadata-import-")
+            .suffix(".tar.zst")
+            .tempfile()?;
+        std::fs::write(archive.path(), archive_bytes)?;
+        Ok(crate::routes::DropOnPool::new(archive))
+    })
+    .await
+    .map_err(MetadataImportError::Core)?;
 
     let search_aggression = workspace_search_aggression(state)?;
     // Hold the cell's write guard across the whole import, the same shape
@@ -711,17 +713,11 @@ fn perform_metadata_import_with(
     // would instead read as Missing, a permanent-looking 500 for a window
     // that clears in seconds. Missing is what a reopen that fails leaves
     // behind: its error returns below with the slot still empty.
-    let mut cell_guard = state
-        .workspace_cell
-        .write()
-        .map_err(|_| MetadataImportError::Poisoned("workspace cell lock"))?;
-    let Some(mut cell) = cell_guard.take() else {
+    let mut cell_guard = Arc::clone(&state.workspace_cell).write_owned().await;
+    let Some(cell) = cell_guard.take() else {
         return Err(MetadataImportError::Busy);
     };
-    cell.indexer.cancel();
-    cell.watch_handle.take();
-    let workspace_strong = cell.workspace.clone();
-    drop(cell);
+    let workspace_strong = let_the_cell_go(cell).await;
 
     let drain_bound = IMPORT_DRAIN_DEADLINE;
     #[cfg(all(test, unix))]
@@ -730,46 +726,56 @@ fn perform_metadata_import_with(
         RouteWait::Drain,
         drain_bound,
     );
-    let deadline = Instant::now() + drain_bound;
-    while Arc::strong_count(&workspace_strong) > 1 && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(25));
-    }
-    if Arc::strong_count(&workspace_strong) > 1 {
-        restore_busy_workspace(state, &mut cell_guard, workspace_strong, search_aggression);
+    if !drained(&workspace_strong, drain_bound).await {
+        restore_busy_workspace(state, &mut cell_guard, workspace_strong, search_aggression).await;
         return Err(MetadataImportError::Busy);
     }
     // As a reset: no push changes a document or a drawing from here on, and
     // text the closing flush cannot write closes nothing and refuses the
     // import, the sessions, their records and the terminals as they were.
     let _frozen = EditorFreeze::new(state);
-    let unwritten = close_workspace_sessions(state, &workspace_strong, "import", Keep::Unwritten);
+    let unwritten =
+        close_workspace_sessions(state, &workspace_strong, "import", Keep::Unwritten).await;
     if !unwritten.paths.is_empty() {
-        restore_busy_workspace(state, &mut cell_guard, workspace_strong, search_aggression);
+        restore_busy_workspace(state, &mut cell_guard, workspace_strong, search_aggression).await;
         return Err(MetadataImportError::Unwritten(unwritten));
     }
     let released = Arc::downgrade(&workspace_strong);
     let lock_dir = workspace_strong.paths().lock.clone();
-    drop(workspace_strong);
-    let releasing = match held_past_release(&released, &lock_dir, IMPORT_DRAIN_DEADLINE) {
+    let_go_of(workspace_strong).await;
+    let releasing = match held_past_release(&released, &lock_dir, IMPORT_DRAIN_DEADLINE).await {
         Release::Held(workspace) => {
-            install_workspace_cell(state, &mut cell_guard, workspace, search_aggression);
+            install_workspace_cell(state, &mut cell_guard, workspace, search_aggression).await;
             return Err(MetadataImportError::Busy);
         }
         Release::LetGo => false,
         Release::LockNotFreed => true,
     };
 
-    let import_result = ops.import_archive(state, archive.path(), options);
+    let import_result = {
+        let (state, ops, archive) = (
+            Arc::clone(state),
+            Arc::clone(&ops),
+            archive.path().to_path_buf(),
+        );
+        on_the_pool("import the metadata archive", move || {
+            ops.import_archive(&state, &archive, options)
+        })
+        .await
+    };
     let reopened = reopen_released(IMPORT_DRAIN_DEADLINE, &lock_dir, || {
-        ops.open_workspace(state)
+        let (state, ops) = (Arc::clone(state), Arc::clone(&ops));
+        on_the_pool("reopen the workspace", move || ops.open_workspace(&state))
     })
+    .await
     .map_err(MetadataImportError::Core)?;
     install_workspace_cell(
         state,
         &mut cell_guard,
         reopened.workspace,
         search_aggression,
-    );
+    )
+    .await;
 
     match (import_result, reopened.recovered_from) {
         // The lock this route gave up waiting for was still on its way out
@@ -782,6 +788,50 @@ fn perform_metadata_import_with(
         (Err(error), _) | (Ok(_), Some(error)) => Err(MetadataImportError::Core(error)),
         (Ok(report), None) => Ok(report),
     }
+}
+
+/// Run `work`, filesystem work that waits on no path lock, freeze, cell or
+/// job another holder keeps, on the blocking pool. A job that panicked, or
+/// that a stopping runtime cancelled before it ran, is an I/O error naming
+/// `what`.
+pub(super) async fn on_the_pool<T: Send + 'static>(
+    what: &'static str,
+    work: impl FnOnce() -> chan_workspace::Result<T> + Send + 'static,
+) -> chan_workspace::Result<T> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|error| chan_workspace::ChanError::Io(format!("{what}: {error}")))?
+}
+
+/// Take a route's cell apart for its swap: the indexer told to stop, the
+/// watcher and the cell's own clones let go on the blocking pool (the
+/// watcher's drop joins its thread, which may be in the filesystem), and
+/// one strong reference kept for the drain to count against.
+pub(super) async fn let_the_cell_go(cell: WorkspaceCell) -> Arc<Workspace> {
+    // Nudge the rebuild to bail at its next per-file check so a long
+    // cold-boot reindex doesn't pin the workspace past the deadline.
+    cell.indexer.cancel();
+    let workspace = cell.workspace.clone();
+    let _ = tokio::task::spawn_blocking(move || drop(cell)).await;
+    workspace
+}
+
+/// Whether every other strong reference to `workspace` (in-flight handlers
+/// and MCP tool bodies, the dropped indexer's detached tasks) went within
+/// `bound`, looked at again every 25 ms without a thread.
+pub(super) async fn drained(workspace: &Arc<Workspace>, bound: Duration) -> bool {
+    let deadline = Instant::now() + bound;
+    while Arc::strong_count(workspace) > 1 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    Arc::strong_count(workspace) == 1
+}
+
+/// Drop a route's reference to the workspace it let go on the blocking pool:
+/// when it is the last, the workspace's drop joins its workers and releases
+/// its writer lock there.
+pub(super) async fn let_go_of(workspace: Arc<Workspace>) {
+    let _ = tokio::task::spawn_blocking(move || drop(workspace)).await;
 }
 
 /// How often a route looks again for the workspace it let go.
@@ -934,8 +984,10 @@ const REOPEN_POLL: Duration = Duration::from_millis(25);
 /// way on its last owner's thread, and it releases the lock last, after it
 /// has joined the recovery worker and closed the index.
 ///
-/// What the wait ended on is the caller's to act on: see [`Release`].
-pub(super) fn held_past_release(
+/// What the wait ended on is the caller's to act on: see [`Release`]. It
+/// waits without a thread: the owner it waits for may be a job queued for
+/// the blocking pool. Each look at the lock asks the filesystem on the pool.
+pub(super) async fn held_past_release(
     released: &Weak<Workspace>,
     lock_dir: &Path,
     bound: Duration,
@@ -956,20 +1008,33 @@ pub(super) fn held_past_release(
             }
             break;
         }
-        std::thread::sleep(RELEASE_POLL);
+        tokio::time::sleep(RELEASE_POLL).await;
     }
     let lock_deadline = Instant::now() + lock_bound;
-    while !chan_workspace::lock::is_free(lock_dir) {
+    while !lock_is_free(lock_dir).await {
         #[cfg(all(test, unix))]
-        if let Some(hook) = TEST_LOCK_WAIT_HOOKS.lock().unwrap().remove(lock_dir) {
-            hook();
+        {
+            let hook = TEST_LOCK_WAIT_HOOKS.lock().unwrap().remove(lock_dir);
+            if let Some(hook) = hook {
+                hook();
+            }
         }
         if Instant::now() >= lock_deadline {
             return Release::LockNotFreed;
         }
-        std::thread::sleep(RELEASE_POLL);
+        tokio::time::sleep(RELEASE_POLL).await;
     }
     Release::LetGo
+}
+
+/// Whether the writer lock in `lock_dir` is free, asked on the blocking
+/// pool: the look takes and lets go of the lock's file. A look that did not
+/// return reads as held.
+async fn lock_is_free(lock_dir: &Path) -> bool {
+    let lock_dir = lock_dir.to_path_buf();
+    tokio::task::spawn_blocking(move || chan_workspace::lock::is_free(&lock_dir))
+        .await
+        .unwrap_or(false)
 }
 
 /// What [`held_past_release`] ended on.
@@ -1025,18 +1090,23 @@ pub(super) struct Reopened {
 /// caller's answer when the retry recovers.
 ///
 /// `lock_dir` is the lock directory of the workspace the route let go, by
-/// which a test observes the reopen's refusal over that lock.
-pub(super) fn reopen_released(
+/// which a test observes the reopen's refusal over that lock. Each reopen is
+/// `open`'s job on the blocking pool; the waits between them take no thread.
+pub(super) async fn reopen_released<F, Opened>(
     bound: Duration,
     #[cfg_attr(not(all(test, unix)), allow(unused_variables))] lock_dir: &Path,
-    mut open: impl FnMut() -> chan_workspace::Result<Arc<Workspace>>,
-) -> chan_workspace::Result<Reopened> {
+    mut open: F,
+) -> chan_workspace::Result<Reopened>
+where
+    F: FnMut() -> Opened,
+    Opened: std::future::Future<Output = chan_workspace::Result<Arc<Workspace>>>,
+{
     #[cfg(all(test, unix))]
     let bound = test_wait_bound(lock_dir, RouteWait::Reopen, bound);
     let deadline = Instant::now() + bound;
     let mut recovered_from = None;
     loop {
-        match open() {
+        match open().await {
             Ok(workspace) => {
                 return Ok(Reopened {
                     workspace,
@@ -1054,7 +1124,7 @@ pub(super) fn reopen_released(
                 if Instant::now() >= deadline {
                     return Err(error);
                 }
-                std::thread::sleep(REOPEN_POLL);
+                tokio::time::sleep(REOPEN_POLL).await;
             }
             Err(error) => {
                 if recovered_from.is_some() {
@@ -1202,8 +1272,9 @@ pub(super) enum Keep {
 }
 
 /// Run only after the old workspace has drained, while its cell write guard
-/// still excludes new handlers. These callers run on the blocking pool; the
-/// flush futures use the retained workspace directly and never read the cell.
+/// still excludes new handlers. The flush futures use the retained workspace
+/// directly and never read the cell; their record and file writes are leaf
+/// jobs of the blocking pool, which no caller holds a thread of meanwhile.
 /// The sessions stay closed when the caller then answers busy, whether
 /// [`held_past_release`] found the workspace still held or chan-workspace
 /// refused the operation over a lock still held.
@@ -1213,7 +1284,7 @@ pub(super) enum Keep {
 /// stays in its registry and every terminal open, and the paths of that text
 /// are returned for the caller to refuse on. Past that, the paths returned
 /// are those whose text the close could not write.
-pub(super) fn close_workspace_sessions(
+pub(super) async fn close_workspace_sessions(
     state: &AppState,
     workspace: &Arc<Workspace>,
     reason: &'static str,
@@ -1227,44 +1298,63 @@ pub(super) fn close_workspace_sessions(
             .remove(workspace.root());
         if let Some(gate) = gate {
             gate.entered.send(()).unwrap();
-            gate.release
-                .recv_timeout(TEST_SESSION_CLOSE_GATE_GUARD)
-                .expect("session-close test gate was not released");
+            tokio::task::spawn_blocking(move || {
+                gate.release.recv_timeout(TEST_SESSION_CLOSE_GATE_GUARD)
+            })
+            .await
+            .unwrap()
+            .expect("session-close test gate was not released");
         }
     }
     if keep == Keep::UnwrittenAndRecords {
         // A record the opens left (a file they could not look at, one left
         // since) becomes a session the flush below writes, if it can.
-        load_editor_recoveries_with(state, workspace, GoneFiles::Leave);
+        load_editor_recoveries_with(state, workspace, GoneFiles::Leave).await;
     }
-    futures::executor::block_on(record_every_session(state, workspace));
+    record_every_session(state, workspace).await;
     if keep != Keep::Nothing {
         let mut unwritten = Unsettled {
-            paths: flush_workspace_sessions(state, workspace),
+            paths: flush_workspace_sessions(state, workspace).await,
             ..Unsettled::default()
         };
         if keep == Keep::UnwrittenAndRecords {
-            unwritten.extend(unsettled_records(workspace));
-            unwritten.drafts =
-                chan_workspace::sidecar_store::drafts_holding_text(&workspace.paths().drafts);
+            let looked_at = Arc::clone(workspace);
+            let (records, drafts) = tokio::task::spawn_blocking(move || {
+                (
+                    unsettled_records(&looked_at),
+                    chan_workspace::sidecar_store::drafts_holding_text(&looked_at.paths().drafts),
+                )
+            })
+            .await
+            .unwrap_or_else(|error| {
+                // A look that did not return read nothing: the whole store
+                // refuses, as one that cannot be opened does.
+                tracing::warn!(%error, "looking at the record store and the drafts failed");
+                let unread = Unsettled {
+                    paths: vec!["./".to_string()],
+                    ..Unsettled::default()
+                };
+                (unread, Vec::new())
+            });
+            unwritten.extend(records);
+            unwritten.drafts = drafts;
         }
         if !unwritten.is_empty() {
             return unwritten;
         }
     }
-    let (documents, drawings) = futures::executor::block_on(async {
-        (
-            state
-                .doc_sessions
-                .close_all(reason, Some(workspace), &state.self_writes)
-                .await,
-            state
-                .scene_sessions
-                .close_all(reason, Some(workspace), &state.self_writes)
-                .await,
-        )
-    });
-    state.terminal_sessions.close_all(CloseReason::Workspace);
+    let (documents, drawings) = (
+        state
+            .doc_sessions
+            .close_all(reason, Some(workspace), &state.self_writes)
+            .await,
+        state
+            .scene_sessions
+            .close_all(reason, Some(workspace), &state.self_writes)
+            .await,
+    );
+    let terminals = Arc::clone(&state.terminal_sessions);
+    let _ = tokio::task::spawn_blocking(move || terminals.close_all(CloseReason::Workspace)).await;
     let kept: Vec<&String> = documents.kept.iter().chain(&drawings.kept).collect();
     if !kept.is_empty() {
         tracing::warn!(
@@ -1286,14 +1376,14 @@ pub(super) fn close_workspace_sessions(
 }
 
 /// How long a hold on the editors waits for the workspace's cell, which a
-/// reset or an import holds for its whole swap, before it gives its thread
-/// of the blocking pool and its share of the freeze back: the close's hop
-/// budget, by which the close has answered anyway.
+/// reset or an import holds for its whole swap, before it gives its share
+/// of the freeze back: the close's hop budget, by which the close has
+/// answered anyway.
 const HOLD_CELL_WAIT: std::time::Duration = chan_library::host::REMOVAL_HOP_TIMEOUT;
 
 /// A tenant's one hold on its editors in flight
 /// ([`AppState::editor_hold_in_flight`]), claimed without waiting and let go
-/// as it drops, once the hold's blocking work has ended.
+/// as it drops, once the hold's work has ended.
 pub(crate) struct HoldClaim(Arc<AppState>);
 
 impl HoldClaim {
@@ -1320,28 +1410,6 @@ impl Drop for HoldClaim {
     }
 }
 
-/// The cell's write guard, taken by looking again every `CELL_RETRY` until
-/// `wait` has passed, so a thread that waits for it is given back to the
-/// blocking pool at that bound rather than when the holder lets go. `None`
-/// when another holder kept it for the whole wait.
-fn write_cell_within(
-    cell: &std::sync::RwLock<Option<WorkspaceCell>>,
-    wait: std::time::Duration,
-) -> Option<std::sync::RwLockWriteGuard<'_, Option<WorkspaceCell>>> {
-    let give_up = std::time::Instant::now() + wait;
-    loop {
-        match cell.try_write() {
-            Ok(guard) => return Some(guard),
-            Err(std::sync::TryLockError::Poisoned(poisoned)) => return Some(poisoned.into_inner()),
-            Err(std::sync::TryLockError::WouldBlock) => {}
-        }
-        if std::time::Instant::now() >= give_up {
-            return None;
-        }
-        std::thread::sleep(crate::doc_sessions::CELL_RETRY);
-    }
-}
-
 /// The tenant's side of a hold on a mounted workspace's editors before a
 /// removal or a turn-off closes it
 /// (`chan_library::WorkspaceCellHandle::hold_editors`): freeze them, then,
@@ -1353,36 +1421,41 @@ fn write_cell_within(
 /// its file nor its record. The cell is waited for within
 /// [`HOLD_CELL_WAIT`]: one another operation (a reset, an import) holds past
 /// it answers `EditorsStillWriting`, with this hold's share of the freeze let
-/// go and its thread given back. Once the cell is taken, the freeze and the
-/// cell's guard last as long as the writes do: on a root that stopped
-/// answering, until it answers. Blocking.
-pub(crate) fn hold_editors(
+/// go. Once the cell is taken, the freeze and the cell's guard last as long
+/// as the writes do: on a root that stopped answering, until it answers.
+///
+/// Every wait here, for the cell and for each session's locks and writes,
+/// is made without a thread of the blocking pool; each write is a leaf job
+/// of the pool. So however many tenants hold at once, the writes they ask
+/// of the pool find its threads.
+pub(crate) async fn hold_editors(
     state: Arc<AppState>,
 ) -> Result<(EditorFreeze, Vec<String>), chan_library::Error> {
     let freeze = EditorFreeze::new(&state);
-    let unrecorded = {
-        let Some(cell) = write_cell_within(&state.workspace_cell, HOLD_CELL_WAIT) else {
-            return Err(chan_library::Error::EditorsStillWriting);
-        };
-        let workspace = cell.as_ref().map(|cell| Arc::clone(&cell.workspace));
-        futures::executor::block_on(async {
-            if let Some(workspace) = &workspace {
-                record_every_session(&state, workspace).await;
-            }
-            let mut unrecorded = state
-                .doc_sessions
-                .flush_and_record_all(workspace.as_ref(), &state.self_writes)
-                .await;
-            unrecorded.extend(
-                state
-                    .scene_sessions
-                    .flush_and_record_all(workspace.as_ref(), &state.self_writes)
-                    .await,
-            );
-            unrecorded.sort();
-            unrecorded
-        })
+    let Ok(cell) = tokio::time::timeout(
+        HOLD_CELL_WAIT,
+        Arc::clone(&state.workspace_cell).write_owned(),
+    )
+    .await
+    else {
+        return Err(chan_library::Error::EditorsStillWriting);
     };
+    let workspace = cell.as_ref().map(|cell| Arc::clone(&cell.workspace));
+    if let Some(workspace) = &workspace {
+        record_every_session(&state, workspace).await;
+    }
+    let mut unrecorded = state
+        .doc_sessions
+        .flush_and_record_all(workspace.as_ref(), &state.self_writes)
+        .await;
+    unrecorded.extend(
+        state
+            .scene_sessions
+            .flush_and_record_all(workspace.as_ref(), &state.self_writes)
+            .await,
+    );
+    unrecorded.sort();
+    drop(cell);
     Ok((freeze, unrecorded))
 }
 
@@ -1406,21 +1479,19 @@ fn unsettled_records(workspace: &Workspace) -> Unsettled {
 }
 
 /// Flush every document and drawing session of `workspace`, closing none,
-/// and return the paths whose text is still not on disk. Blocking.
-fn flush_workspace_sessions(state: &AppState, workspace: &Arc<Workspace>) -> Vec<String> {
-    futures::executor::block_on(async {
-        let mut unwritten = state
-            .doc_sessions
+/// and return the paths whose text is still not on disk.
+async fn flush_workspace_sessions(state: &AppState, workspace: &Arc<Workspace>) -> Vec<String> {
+    let mut unwritten = state
+        .doc_sessions
+        .flush_all(workspace, &state.self_writes)
+        .await;
+    unwritten.extend(
+        state
+            .scene_sessions
             .flush_all(workspace, &state.self_writes)
-            .await;
-        unwritten.extend(
-            state
-                .scene_sessions
-                .flush_all(workspace, &state.self_writes)
-                .await,
-        );
-        unwritten
-    })
+            .await,
+    );
+    unwritten
 }
 
 /// Fill the cell again with the workspace a route's first wait found another
@@ -1439,15 +1510,16 @@ fn flush_workspace_sessions(state: &AppState, workspace: &Arc<Workspace>) -> Vec
 /// can read at their next look, with their whole grace ahead of them. The
 /// signal's value is all that is read: the task owner sends it before every
 /// abort it makes, so a tenant whose signal reads false has aborted nothing.
-pub(super) fn restore_busy_workspace(
+pub(super) async fn restore_busy_workspace(
     state: &AppState,
     cell_slot: &mut Option<WorkspaceCell>,
     workspace: Arc<Workspace>,
     search_aggression: SearchAggression,
 ) {
-    install_workspace_cell(state, cell_slot, workspace.clone(), search_aggression);
-    if *state.shutdown_rx.borrow() {
-        futures::executor::block_on(close_editors_at_shutdown(state, &workspace));
+    install_workspace_cell(state, cell_slot, workspace.clone(), search_aggression).await;
+    let stopped = *state.shutdown_rx.borrow();
+    if stopped {
+        close_editors_at_shutdown(state, &workspace).await;
     }
 }
 
@@ -1492,24 +1564,37 @@ pub(super) fn workspace_search_aggression(
 /// this one closed) left for `workspace`, documents and drawings, into the
 /// tenant's registries. Called before the workspace serves a request: at
 /// startup and at every fill of the cell, which its write guard keeps from
-/// handlers until it returns. Blocking.
-pub(crate) fn load_editor_recoveries(state: &AppState, workspace: &Arc<Workspace>) {
-    load_editor_recoveries_with(state, workspace, GoneFiles::Draft);
+/// handlers until it returns. Each path's lock is awaited without a thread,
+/// and only then is that record's filesystem work a job of the blocking
+/// pool, so an attach that holds a path while its own read waits for a
+/// thread of the pool always gets one.
+pub(crate) async fn load_editor_recoveries(state: &AppState, workspace: &Arc<Workspace>) {
+    load_editor_recoveries_with(state, workspace, GoneFiles::Draft).await;
 }
 
 /// [`load_editor_recoveries`], doing `gone` with a record whose file is gone.
-fn load_editor_recoveries_with(state: &AppState, workspace: &Arc<Workspace>, gone: GoneFiles) {
-    state.doc_sessions.load_recoveries_with(workspace, gone);
-    state.scene_sessions.load_recoveries_with(workspace, gone);
+async fn load_editor_recoveries_with(
+    state: &AppState,
+    workspace: &Arc<Workspace>,
+    gone: GoneFiles,
+) {
+    state
+        .doc_sessions
+        .load_recoveries_with(workspace, gone)
+        .await;
+    state
+        .scene_sessions
+        .load_recoveries_with(workspace, gone)
+        .await;
 }
 
-pub(super) fn install_workspace_cell(
+pub(super) async fn install_workspace_cell(
     state: &AppState,
     cell_slot: &mut Option<WorkspaceCell>,
     workspace: Arc<Workspace>,
     search_aggression: SearchAggression,
 ) {
-    load_editor_recoveries(state, &workspace);
+    load_editor_recoveries(state, &workspace).await;
     #[cfg(test)]
     {
         let hook = TEST_CELL_FILL_HOOKS
@@ -1529,26 +1614,37 @@ pub(super) fn install_workspace_cell(
     );
     // A watcher is an accelerator, not workspace authority. Boot already
     // serves without one when the host exhausts its watch limit; a cell swap
-    // must preserve the same degraded-but-serving contract.
-    let watch_handle = match register_workspace_watch(&workspace, bridge) {
-        Ok(handle) => Some(handle),
-        Err(error) => {
-            tracing::warn!(
-                %error,
-                path = %workspace.root().display(),
-                "filesystem watcher registration failed after workspace swap"
-            );
-            None
-        }
-    };
-    let indexer = Arc::new(Indexer::spawn(
-        workspace.clone(),
-        state.index_events_tx.subscribe(),
-        true,
-        search_aggression,
-        make_progress_broadcast(&state.events_tx),
-        state.events_tx.clone(),
-    ));
+    // must preserve the same degraded-but-serving contract. Registering it
+    // walks the workspace, and starting the indexer reads its index: both
+    // are the blocking pool's.
+    let index_events = state.index_events_tx.subscribe();
+    let progress = make_progress_broadcast(&state.events_tx);
+    let events_tx = state.events_tx.clone();
+    let started = Arc::clone(&workspace);
+    let (watch_handle, indexer) = tokio::task::spawn_blocking(move || {
+        let watch_handle = match register_workspace_watch(&started, bridge) {
+            Ok(handle) => Some(handle),
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    path = %started.root().display(),
+                    "filesystem watcher registration failed after workspace swap"
+                );
+                None
+            }
+        };
+        let indexer = Arc::new(Indexer::spawn(
+            Arc::clone(&started),
+            index_events,
+            true,
+            search_aggression,
+            progress,
+            events_tx,
+        ));
+        (watch_handle, indexer)
+    })
+    .await
+    .expect("starting the workspace's watcher and indexer");
     *cell_slot = Some(WorkspaceCell {
         workspace,
         watch_handle,
@@ -1569,11 +1665,12 @@ fn register_workspace_watch(
     workspace.watch(bridge)
 }
 
+/// Roots whose next watcher registration fails, process-wide: the
+/// registration runs on a thread of the blocking pool, not the test's.
 #[cfg(test)]
-thread_local! {
-    static TEST_WATCH_REGISTRATION_FAILURES: std::cell::RefCell<std::collections::HashSet<std::path::PathBuf>> =
-        std::cell::RefCell::new(std::collections::HashSet::new());
-}
+static TEST_WATCH_REGISTRATION_FAILURES: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashSet<std::path::PathBuf>>,
+> = std::sync::LazyLock::new(Default::default);
 
 /// What a test runs inside one fill of the workspace cell of a root.
 #[cfg(test)]
@@ -1607,9 +1704,10 @@ fn watch_failure_key(root: &Path) -> std::path::PathBuf {
 
 #[cfg(test)]
 pub(super) fn inject_test_watch_registration_failure(root: &Path) {
-    TEST_WATCH_REGISTRATION_FAILURES.with(|roots| {
-        roots.borrow_mut().insert(watch_failure_key(root));
-    });
+    TEST_WATCH_REGISTRATION_FAILURES
+        .lock()
+        .unwrap()
+        .insert(watch_failure_key(root));
 }
 
 /// Run `hook` inside the next fill of the workspace cell of `root`.
@@ -1624,7 +1722,9 @@ pub(crate) fn on_test_cell_fill(root: &Path, hook: impl FnOnce() + Send + 'stati
 #[cfg(test)]
 fn take_test_watch_registration_failure(root: &Path) -> bool {
     TEST_WATCH_REGISTRATION_FAILURES
-        .with(|roots| roots.borrow_mut().remove(&watch_failure_key(root)))
+        .lock()
+        .unwrap()
+        .remove(&watch_failure_key(root))
 }
 
 fn safe_filename_fragment(value: &str) -> String {
@@ -1792,8 +1892,8 @@ mod tests {
         (dir, lock_dir, held)
     }
 
-    #[test]
-    fn the_wait_for_a_released_workspace_ends_only_once_its_lock_is_free() {
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_wait_for_a_released_workspace_ends_only_once_its_lock_is_free() {
         use std::sync::atomic::{AtomicBool, Ordering};
         let (_dir, lock_dir, held) = a_held_lock();
         let freed = Arc::new(AtomicBool::new(false));
@@ -1806,7 +1906,7 @@ mod tests {
             }
         });
 
-        let release = held_past_release(&Weak::new(), &lock_dir, Duration::from_secs(30));
+        let release = held_past_release(&Weak::new(), &lock_dir, Duration::from_secs(30)).await;
 
         assert!(
             freed.load(Ordering::SeqCst),
@@ -1826,7 +1926,11 @@ mod tests {
         let (ended, wait_ended) = std::sync::mpsc::channel();
         let started = Instant::now();
         let waiter = std::thread::spawn(move || {
-            let release = held_past_release(&Weak::new(), &lock_dir, bound);
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let release = runtime.block_on(held_past_release(&Weak::new(), &lock_dir, bound));
             let gave_up_on_the_lock = matches!(release, Release::LockNotFreed);
             let _ = ended.send((started.elapsed(), gave_up_on_the_lock));
         });
@@ -1926,35 +2030,35 @@ mod tests {
     /// workspace, which that lock refuses; an import with no rescan is done.
     #[cfg(unix)]
     struct BesideAnotherProcess {
-        lock: std::cell::RefCell<Option<chan_workspace::lock::WorkspaceLock>>,
+        lock: std::sync::Mutex<Option<chan_workspace::lock::WorkspaceLock>>,
         rescans: bool,
         lets_go: LetsGo,
-        open_calls: std::cell::Cell<usize>,
-        first_open: std::cell::Cell<Option<Instant>>,
+        open_calls: std::sync::atomic::AtomicUsize,
+        first_open: std::sync::Mutex<Option<Instant>>,
     }
 
     #[cfg(unix)]
     impl BesideAnotherProcess {
-        fn that_refuses_the_rescan(lets_go: LetsGo) -> Self {
+        fn that_refuses_the_rescan(lets_go: LetsGo) -> Arc<Self> {
             Self::new(true, lets_go)
         }
 
-        fn that_locks_once_the_import_is_done(lets_go: LetsGo) -> Self {
+        fn that_locks_once_the_import_is_done(lets_go: LetsGo) -> Arc<Self> {
             Self::new(false, lets_go)
         }
 
-        fn new(rescans: bool, lets_go: LetsGo) -> Self {
-            Self {
-                lock: std::cell::RefCell::new(None),
+        fn new(rescans: bool, lets_go: LetsGo) -> Arc<Self> {
+            Arc::new(Self {
+                lock: std::sync::Mutex::new(None),
                 rescans,
                 lets_go,
-                open_calls: std::cell::Cell::new(0),
-                first_open: std::cell::Cell::new(None),
-            }
+                open_calls: std::sync::atomic::AtomicUsize::new(0),
+                first_open: std::sync::Mutex::new(None),
+            })
         }
 
-        fn import(
-            &self,
+        async fn import(
+            self: &Arc<Self>,
             state: &Arc<AppState>,
             archive: &[u8],
         ) -> Result<MetadataImportReport, MetadataImportError> {
@@ -1965,8 +2069,9 @@ mod tests {
                     rescan: self.rescans,
                     force_scm: false,
                 },
-                self,
+                Arc::clone(self),
             )
+            .await
         }
     }
 
@@ -1986,7 +2091,7 @@ mod tests {
                     ..options
                 },
             )?;
-            *self.lock.borrow_mut() = Some(another_processes_lock(
+            *self.lock.lock().unwrap() = Some(another_processes_lock(
                 &state.library,
                 &state.workspace_root,
             ));
@@ -2001,34 +2106,33 @@ mod tests {
         }
 
         fn open_workspace(&self, state: &AppState) -> chan_workspace::Result<Arc<Workspace>> {
-            self.open_calls.set(self.open_calls.get() + 1);
-            let first_open = self.first_open.get().unwrap_or_else(Instant::now);
-            self.first_open.set(Some(first_open));
-            let lets_go = self.lets_go.at(
-                self.open_calls.get(),
-                first_open.elapsed(),
-                IMPORT_DRAIN_DEADLINE,
-            );
+            let open_calls = self
+                .open_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                + 1;
+            let first_open = *self
+                .first_open
+                .lock()
+                .unwrap()
+                .get_or_insert_with(Instant::now);
+            let lets_go = self
+                .lets_go
+                .at(open_calls, first_open.elapsed(), IMPORT_DRAIN_DEADLINE);
             if lets_go {
-                self.lock.borrow_mut().take();
+                self.lock.lock().unwrap().take();
             }
             state.library.open_workspace(&state.workspace_root)
         }
     }
 
-    /// The import of `archive`, on a thread that may block, as the route
-    /// runs it: its answer's status and body.
+    /// The import of `archive`, as the route runs it: its answer's status
+    /// and body.
     #[cfg(unix)]
     async fn import(
         state: Arc<AppState>,
         archive: Vec<u8>,
     ) -> (axum::http::StatusCode, serde_json::Value) {
-        let response = match tokio::task::spawn_blocking(move || {
-            perform_metadata_import(&state, archive, false, false)
-        })
-        .await
-        .unwrap()
-        {
+        let response = match perform_metadata_import(&state, archive, false, false).await {
             Ok(report) => Json(report).into_response(),
             Err(error) => err_from_metadata_import(&error),
         };
@@ -2195,7 +2299,7 @@ mod tests {
         let test = import_test_state();
         let ops = BesideAnotherProcess::that_refuses_the_rescan(LetsGo::AtOpen(1));
 
-        let result = ops.import(&test.state, &test.archive);
+        let result = ops.import(&test.state, &test.archive).await;
 
         assert!(
             matches!(
@@ -2219,7 +2323,7 @@ mod tests {
         let test = import_test_state();
         let ops = BesideAnotherProcess::that_refuses_the_rescan(LetsGo::AtOpen(3));
 
-        let result = ops.import(&test.state, &test.archive);
+        let result = ops.import(&test.state, &test.archive).await;
 
         assert!(
             matches!(
@@ -2244,7 +2348,7 @@ mod tests {
         let test = import_test_state();
         let ops = BesideAnotherProcess::that_locks_once_the_import_is_done(LetsGo::AtOpen(2));
 
-        let result = ops.import(&test.state, &test.archive);
+        let result = ops.import(&test.state, &test.archive).await;
 
         assert!(
             result.is_ok(),
@@ -2262,7 +2366,7 @@ mod tests {
         let test = import_test_state();
         let ops = BesideAnotherProcess::that_locks_once_the_import_is_done(LetsGo::AtOpen(3));
 
-        let result = ops.import(&test.state, &test.archive);
+        let result = ops.import(&test.state, &test.archive).await;
 
         assert!(
             result.is_ok(),
@@ -2280,13 +2384,14 @@ mod tests {
         let test = import_test_state();
         let ops = BesideAnotherProcess::that_refuses_the_rescan(LetsGo::PastTheBound);
 
-        let result = ops.import(&test.state, &test.archive);
+        let result = ops.import(&test.state, &test.archive).await;
 
         // Timed from the route's first ask for its workspace: the waits it
         // makes before its reopen are no part of the reopen's bound.
         let took = ops
             .first_open
-            .get()
+            .lock()
+            .unwrap()
             .expect("the import asked for its workspace")
             .elapsed();
         assert!(

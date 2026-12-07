@@ -2101,15 +2101,18 @@ impl DevserverState {
                 }
             }
             // The close took down the mount it held, or found it gone. If
-            // another mount serves the root now, a newer on intent owns the
-            // row, or the row is another root's, the off is not recorded
-            // over it: the row stays as it is, and the caller retries, which
-            // closes what serves then. Looked at under the records' lock,
-            // where an on intent begins and an attempt that publishes a
-            // mount settles its record, with the turn-off.
+            // another mount serves the row's prefix now, a newer on intent
+            // owns the row, or the row is another root's, the off is not
+            // recorded over it: the row stays as it is, and the caller
+            // retries, which closes what serves then. The prefix, not the
+            // root: a mount elsewhere that goes by the same root is no
+            // replacement of this row's, and a retry would never close it.
+            // Looked at under the records' lock, where an on intent begins
+            // and an attempt that publishes a mount settles its record, with
+            // the turn-off.
             let replaced = {
                 let mut workspaces = self.workspaces.lock().unwrap_or_else(|e| e.into_inner());
-                let replaced = self.host.is_canonical_root_mounted(&root)
+                let replaced = self.host.is_prefix_mounted(prefix)
                     || workspaces.get(prefix).is_some_and(|record| {
                         record.root != root
                             || (record.generation != generation
@@ -3552,6 +3555,10 @@ async fn run_devserver_body(
     // wildcard, so only tenant content is reachable through the gateway. The
     // run loop reconnects with backoff and is cancelled by the shutdown signal.
     let tunnel_url = config.tunnel.as_ref().map(|t| t.tunnel_url.clone());
+    // The tunnel stops after the tenants' shutdown, not at the signal: the
+    // pages it carries hear from their editor sockets what became of their
+    // text (and when to dial again) over it, as local pages do.
+    let (tunnel_stop, tunnel_stopped) = tokio::sync::watch::channel(false);
     let tunnel_task = config.tunnel.map(|tunnel| {
         let assertion = TunnelAssertion {
             key: chan_tunnel_proto::gateway_assertion::derive_assertion_key(&tunnel.token),
@@ -3561,8 +3568,9 @@ async fn run_devserver_body(
         };
         // Mark every tunnel request as tunnel-origin, carrying the verified
         // gateway caller; a request without a verifiable assertion is refused.
-        let tunnel_app = tunnel_app(app.clone(), assertion);
-        spawn_devserver_tunnel(tunnel, tunnel_app, &signal_tx)
+        let tunnel_app =
+            refusing_once_stopping(tunnel_app(app.clone(), assertion), signal_tx.subscribe());
+        spawn_devserver_tunnel(tunnel, tunnel_app, tunnel_stopped)
     });
 
     let serve_signal = signal_tx.clone();
@@ -3653,10 +3661,6 @@ async fn run_devserver_body(
     };
     let (serve_join, ()) = tokio::join!(serve_arm.join(watchdog_pings), late_apply);
     let cancel_join = serve_tasks.finish().await;
-    let tunnel_join = match tunnel_task {
-        Some(task) => Some(task.await),
-        None => None,
-    };
     // Graceful shutdown: seal parking (no further parks, one final
     // manifest write), then detach the parked sessions so tenant
     // teardown kills only the rest. Systemd decides what the store does
@@ -3671,6 +3675,11 @@ async fn run_devserver_body(
         parker.stop().await;
     }
     let hosted_shutdown = shut_down_hosted(&state, discovery).await;
+    let _ = tunnel_stop.send(true);
+    let tunnel_join = match tunnel_task {
+        Some(task) => Some(task.await),
+        None => None,
+    };
     state.startup.stop();
     state.startup.stopped();
     restore
@@ -3816,10 +3825,12 @@ const DEVSERVER_TUNNEL_NAME: &str = "devserver";
 /// public slug, so the proxy forwards the public path unchanged). With a
 /// WireGuard configuration the tunnel is started first and the dial loop runs
 /// through it.
+/// Dial the gateway and serve `app` over the tunnel until `stop` reads true,
+/// which the devserver sends once its tenants are shut down.
 fn spawn_devserver_tunnel(
     tunnel: DevserverTunnel,
     app: Router,
-    signal_tx: &Arc<tokio::sync::watch::Sender<bool>>,
+    stop: tokio::sync::watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
     let DevserverTunnel {
         tunnel_url,
@@ -3827,7 +3838,7 @@ fn spawn_devserver_tunnel(
         name,
         wireguard,
     } = tunnel;
-    let mut shutdown_rx = signal_tx.subscribe();
+    let mut shutdown_rx = stop;
     tokio::spawn(async move {
         let url = match url::Url::parse(&tunnel_url) {
             Ok(url) => url,
@@ -4172,6 +4183,38 @@ fn tunnel_app(app: Router, assertion: TunnelAssertion) -> Router {
     #[cfg(test)]
     let app = crate::refusal_check::check(app);
     app
+}
+
+/// The tunnel's app once the devserver is told to stop: a new request is
+/// refused (503 with `Retry-After`), as the local listener's graceful drain
+/// stops accepting at the signal, while requests in flight and the editor
+/// sockets already open keep their substreams until the tenants' shutdown
+/// has told their pages what became of their text.
+fn refusing_once_stopping(app: Router, stopping: tokio::sync::watch::Receiver<bool>) -> Router {
+    app.layer(middleware::from_fn_with_state(
+        stopping,
+        refuse_once_stopping,
+    ))
+}
+
+async fn refuse_once_stopping(
+    State(stopping): State<tokio::sync::watch::Receiver<bool>>,
+    req: HttpRequest<Body>,
+    next: Next,
+) -> Response {
+    let stopped = *stopping.borrow();
+    if stopped {
+        let mut response = crate::error::err(
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            "the devserver is shutting down; retry once it is back".into(),
+        );
+        response.headers_mut().insert(
+            axum::http::header::RETRY_AFTER,
+            axum::http::HeaderValue::from_static("1"),
+        );
+        return response;
+    }
+    next.run(req).await
 }
 
 /// Middleware that stamps every request entering the tunnel-only app clone with
@@ -6180,7 +6223,7 @@ mod tests {
         let registry = Arc::new(crate::doc_sessions::DocRegistry::new());
         let loader = {
             let (registry, workspace) = (Arc::clone(&registry), Arc::clone(&workspace));
-            tokio::task::spawn_blocking(move || registry.load_recoveries(&workspace))
+            tokio::spawn(async move { registry.load_recoveries(&workspace).await })
         };
         loader.await.expect("load");
         assert_eq!(
@@ -6522,17 +6565,13 @@ mod tests {
     /// A removal's hold on the editors, taken as a removal takes it, which
     /// keeps them frozen until it drops.
     async fn editors_held(state: &Arc<crate::state::AppState>) -> Box<dyn std::any::Any + Send> {
-        let state = Arc::clone(state);
         let hold = within(
             "a hold on the editors",
-            tokio::task::spawn_blocking(move || {
-                crate::routes::hold_editors(state)
-                    .expect("a hold on the editors")
-                    .0
-            }),
+            crate::routes::hold_editors(Arc::clone(state)),
         )
         .await
-        .expect("the hold's thread");
+        .expect("a hold on the editors")
+        .0;
         Box::new(hold)
     }
 
@@ -8014,7 +8053,9 @@ mod tests {
             let told = if discard {
                 told_lost_then_closed_then_the_close(&heard)
             } else {
+                // A process that stops is not a workspace that closed.
                 told_lost_then_the_close_to_dial_again(&heard)
+                    && !heard.iter().any(|said| said.contains("workspace closed"))
             };
             assert!(
                 told,
@@ -8030,7 +8071,11 @@ mod tests {
 
     /// The drawing twin: a page whose drawing reached neither its file nor
     /// its record hears that it is lost on the server before its socket
-    /// closes at a shutdown, and is not told its live editing ended.
+    /// closes at a shutdown, in words that say the server stopped, then
+    /// `closed`: a drawing carries no object id, so a board that dialled
+    /// again would take the restarted server's older scene as current and
+    /// stop pushing what it holds; it stops instead, keeping its elements
+    /// for a classic save.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_page_hears_its_lost_drawing_before_its_socket_closes() {
@@ -8086,7 +8131,8 @@ mod tests {
             return;
         }
         assert!(
-            told_lost_then_the_close_to_dial_again(&heard),
+            told_lost_then_closed_then_the_close(&heard)
+                && !heard.iter().any(|said| said.contains("workspace closed")),
             "the page heard {heard:?} from a shutdown over a drawing in neither file nor record"
         );
     }
@@ -8196,7 +8242,8 @@ mod tests {
     /// A socket whose session's close has not reached it by the end of its
     /// grace, here because the shutdown's close waits for a held cell, tells
     /// its page that the server could not say its text is kept, then closes
-    /// as the server shuts down, for a document and for a drawing.
+    /// as the server shuts down, for a document and for a drawing; the
+    /// drawing's page also hears `closed`, which stops its board.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_socket_whose_close_does_not_come_within_its_grace_says_its_text_may_be_lost() {
         for (kind, path) in [("doc", "note.md"), ("scene", "board.excalidraw")] {
@@ -8227,8 +8274,15 @@ mod tests {
             let warned = heard
                 .iter()
                 .position(|said| said.contains("may be lost") && said.contains("server shut down"));
+            // A drawing, which carries no object id, stops rather than dial
+            // again into a scene that may lack what it holds.
+            let after: &[&str] = if kind == "doc" {
+                &["close 1001"]
+            } else {
+                &["closed", "close 1000"]
+            };
             assert!(
-                matches!(warned, Some(at) if heard.get(at + 1).map(String::as_str) == Some("close 1001")),
+                matches!(warned, Some(at) if heard[at + 1..] == *after),
                 "the {kind} page heard {heard:?} from a socket whose close did not come within its \
                  grace"
             );
@@ -8509,6 +8563,191 @@ mod tests {
             (vec![(true, true), (true, true)], true, false),
             "(each other close: (still writing, answered at once), the first close completed, \
              still mounted)"
+        );
+    }
+
+    /// Mount `count` workspaces, each on a host of its own, with a document
+    /// holding text its file lacks: what `count` turn-offs at once hold.
+    async fn mounted_with_unwritten_text(
+        count: usize,
+    ) -> Vec<(
+        tempfile::TempDir,
+        tempfile::TempDir,
+        Arc<WorkspaceHost>,
+        Arc<crate::state::AppState>,
+    )> {
+        let mut mounted = Vec::new();
+        for _ in 0..count {
+            let config = tempfile::tempdir().expect("config");
+            let root = tempfile::tempdir().expect("workspace");
+            seed_note_and_board(root.path());
+            let (host, state) = mounted_with_state(config.path(), root.path(), "/held").await;
+            let workspace = state.try_workspace().expect("live workspace");
+            let mut page = state
+                .doc_sessions
+                .attach(&workspace, "note.md", "w1", None)
+                .await
+                .expect("attach");
+            let _frames = page.take_frames();
+            page.push(0, None, doc_edit(5, " unwritten")).expect("push");
+            drop(page);
+            mounted.push((config, root, host, state));
+        }
+        mounted
+    }
+
+    /// A turn-off's hold on the editors takes no thread of the blocking pool
+    /// to wait for the record and file writes it asks of the pool: on a pool
+    /// of two whose other thread another job keeps, the turn-off of a
+    /// workspace whose document holds text its file lacks completes, and the
+    /// file then holds the text, while that job still keeps its thread.
+    #[test]
+    fn a_turn_off_completes_while_another_job_keeps_a_thread_of_a_pool_of_two() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(2)
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let _env = chan_home_env_read();
+        let outcome = runtime.block_on(async {
+            let mounted = mounted_with_unwritten_text(1).await;
+            let (_config, root, host, _state) = &mounted[0];
+            let (release, kept) = std::sync::mpsc::channel::<()>();
+            let keeper = tokio::task::spawn_blocking(move || {
+                let _ = kept.recv_timeout(Duration::from_secs(60));
+            });
+            let off = tokio::time::timeout(
+                Duration::from_secs(15),
+                host.close_workspace("/held", false),
+            )
+            .await;
+            let completed = matches!(off, Ok(Ok(WorkspaceLifecycleOutcome::Completed)));
+            let keeper_still_kept = !keeper.is_finished();
+            let _ = release.send(());
+            let note = std::fs::read_to_string(root.path().join("note.md")).unwrap_or_default();
+            (completed, keeper_still_kept, note)
+        });
+        runtime.shutdown_background();
+        assert_eq!(
+            outcome,
+            (true, true, "hello unwritten".to_string()),
+            "(the turn-off completed, the other job still kept its thread, the file)"
+        );
+    }
+
+    /// More turn-offs at once than the blocking pool has threads, each over
+    /// a document holding text its file lacks, all complete: no hold keeps a
+    /// thread of the pool while it waits for the writes it asks of the pool,
+    /// so the writes of every hold find a thread.
+    #[test]
+    fn more_turn_offs_at_once_than_the_pool_has_threads_all_complete() {
+        const POOL: usize = 2;
+        const TENANTS: usize = 4;
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(POOL)
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let _env = chan_home_env_read();
+        let outcome = runtime.block_on(async {
+            let mounted = mounted_with_unwritten_text(TENANTS).await;
+            let offs: Vec<_> = mounted
+                .iter()
+                .map(|(_, _, host, _)| {
+                    let host = Arc::clone(host);
+                    tokio::spawn(async move { host.close_workspace("/held", false).await })
+                })
+                .collect();
+            let mut answers = Vec::new();
+            for off in offs {
+                let answer = tokio::time::timeout(Duration::from_secs(20), off).await;
+                answers.push(matches!(
+                    answer,
+                    Ok(Ok(Ok(WorkspaceLifecycleOutcome::Completed)))
+                ));
+            }
+            let notes: Vec<String> = mounted
+                .iter()
+                .map(|(_, root, _, _)| {
+                    std::fs::read_to_string(root.path().join("note.md")).unwrap_or_default()
+                })
+                .collect();
+            (answers, notes)
+        });
+        runtime.shutdown_background();
+        assert_eq!(
+            outcome,
+            (
+                vec![true; TENANTS],
+                vec!["hello unwritten".to_string(); TENANTS]
+            ),
+            "(each turn-off completed, each file) for {TENANTS} turn-offs at once on a pool of \
+             {POOL}"
+        );
+    }
+
+    /// The tunnel's router at the devserver's stop: a request before it is
+    /// served, and one after it is refused 503 with `Retry-After`, as the
+    /// local listener's drain stops accepting, while the tunnel itself stays
+    /// up for the sockets already open.
+    #[tokio::test]
+    async fn the_tunnels_router_refuses_new_requests_once_stopping() {
+        use tower::ServiceExt;
+        let (stop, stopping) = tokio::sync::watch::channel(false);
+        let app = refusing_once_stopping(
+            Router::new().route("/probe", get(|| async { "served" })),
+            stopping,
+        );
+        let ask = || {
+            app.clone().oneshot(
+                axum::http::Request::builder()
+                    .uri("/probe")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+        };
+        let before = ask().await.unwrap();
+        stop.send(true).unwrap();
+        let after = ask().await.unwrap();
+        assert_eq!(
+            (
+                before.status(),
+                after.status(),
+                after.headers().get(header::RETRY_AFTER).is_some()
+            ),
+            (StatusCode::OK, StatusCode::SERVICE_UNAVAILABLE, true)
+        );
+    }
+
+    /// The devserver stops its tunnel only after it has shut its tenants
+    /// down, so the pages the tunnel carries hear what became of their text
+    /// over it; the tunnel answers to its own stop, not to the signal.
+    #[test]
+    fn the_tunnel_stops_after_the_tenants_are_shut_down() {
+        let source = include_str!("devserver.rs");
+        let body = source
+            .split_once("async fn run_devserver_body(")
+            .expect("devserver body")
+            .1
+            .split_once("\nfn spawn_devserver_tunnel(")
+            .expect("tunnel spawn")
+            .0;
+        let shut = body
+            .find("shut_down_hosted(&state, discovery).await")
+            .expect("the tenants' shutdown");
+        let stopped = body
+            .find("tunnel_stop.send(true)")
+            .expect("the tunnel's stop");
+        let joined = body.find("task.await").expect("the tunnel's join");
+        assert!(
+            shut < stopped && stopped < joined,
+            "the tunnel stops after the tenants' shutdown"
+        );
+        assert!(
+            body.contains("spawn_devserver_tunnel(tunnel, tunnel_app, tunnel_stopped)"),
+            "the tunnel answers to its own stop"
         );
     }
 
@@ -23900,7 +24139,7 @@ mod tests {
             let registry = Arc::new(crate::doc_sessions::DocRegistry::new());
             let loader = {
                 let (registry, workspace) = (Arc::clone(&registry), Arc::clone(&workspace));
-                tokio::task::spawn_blocking(move || registry.load_recoveries(&workspace))
+                tokio::spawn(async move { registry.load_recoveries(&workspace).await })
             };
             loader.await.unwrap();
             assert!(registry.get("a.md").is_some(), "the open loads the record");

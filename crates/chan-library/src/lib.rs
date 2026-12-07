@@ -70,7 +70,7 @@ pub use prefix::{
 pub use root_locks::{KeyedLockGuard, KeyedLocks};
 pub use serve_config::{sanitize_prefix, ServeConfig, ServeHandle};
 pub use tenant::{
-    terminal_tenant_root, BrowserWindowTarget, EditorHold, HostControl, MissingPath,
+    terminal_tenant_root, BrowserWindowTarget, ClearCell, EditorHold, HostControl, MissingPath,
     OpenOutsideAck, PageTelling, PendingHold, StandaloneEditors, StandaloneFiles,
     StandaloneOpenFrame, StopKind, TenantArtifacts, TenantBuilder, TenantStop, TenantTaskOwner,
     TerminalTenantOptions, UnserveMode, UnserveScope, WorkspaceCellHandle, EDITOR_PAGES_EXIT_BOUND,

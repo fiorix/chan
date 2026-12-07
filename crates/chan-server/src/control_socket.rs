@@ -7,14 +7,14 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock, RwLock, TryLockError};
+use std::sync::{Arc, OnceLock};
 
 use base64::Engine;
 use chan_workspace::{Position, TeamConfig, Workspace};
 use portable_pty::PtySize;
 use serde::Serialize;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, RwLock};
 use tokio::task::{JoinHandle, JoinSet};
 
 use crate::desktop_window_ops::DesktopWindowOp;
@@ -1829,23 +1829,19 @@ where
             } else {
                 ServeKind::Devserver
             };
-            // Read on the blocking pool, waiting for a held cell there: the
-            // CLI finds the process that serves a workspace by the root and
-            // key answered here, so a busy answer, or one with no workspace,
-            // would hide this process for as long as a reset or an import
-            // lasts.
-            let cell = Arc::clone(workspace_cell);
-            let workspace_identity = tokio::task::spawn_blocking(move || {
-                let guard = cell.read().ok()?;
-                let workspace = &guard.as_ref()?.workspace;
-                Some((
-                    workspace.canonical_root().to_path_buf(),
-                    workspace.metadata_key().to_string(),
-                ))
-            })
-            .await
-            .ok()
-            .flatten();
+            // Waits for a held cell, without a thread: the CLI finds the
+            // process that serves a workspace by the root and key answered
+            // here, so a busy answer, or one with no workspace, would hide
+            // this process for as long as a reset or an import lasts.
+            let workspace_identity = {
+                let guard = workspace_cell.read().await;
+                guard.as_ref().map(|cell| {
+                    (
+                        cell.workspace.canonical_root().to_path_buf(),
+                        cell.workspace.metadata_key().to_string(),
+                    )
+                })
+            };
             let identity = Identity {
                 kind,
                 version: env!("CARGO_PKG_VERSION").to_string(),
@@ -2161,9 +2157,11 @@ async fn handle_unserve(
                 let Some(hold) = cell.hold_editors() else {
                     return still_writing();
                 };
+                // The hold runs as a task of its own, so one that outlives
+                // the bound still ends, letting its freeze and claim go.
                 let held = tokio::time::timeout(
                     chan_library::host::REMOVAL_HOP_TIMEOUT,
-                    tokio::task::spawn_blocking(hold),
+                    tokio::spawn(hold),
                 )
                 .await;
                 let (hold, unrecorded) = match held {
@@ -4666,10 +4664,8 @@ fn workspace_search_json(
 fn try_workspace_from_cell(
     workspace_cell: &RwLock<Option<WorkspaceCell>>,
 ) -> Result<Arc<Workspace>, StateAccessError> {
-    let cell = match workspace_cell.try_read() {
-        Ok(cell) => cell,
-        Err(TryLockError::WouldBlock) => return Err(StateAccessError::Busy),
-        Err(TryLockError::Poisoned(_)) => return Err(StateAccessError::Poisoned),
+    let Ok(cell) = workspace_cell.try_read() else {
+        return Err(StateAccessError::Busy);
     };
     // Every caller reaches here only on a workspace tenant: the
     // workspace-only commands are refused upstream by
@@ -4691,7 +4687,6 @@ fn workspace_from_cell(
 ) -> Result<Arc<Workspace>, String> {
     try_workspace_from_cell(workspace_cell).map_err(|error| match error {
         StateAccessError::Busy => crate::error::WORKSPACE_BUSY.to_string(),
-        StateAccessError::Poisoned => "workspace cell lock poisoned".to_string(),
         StateAccessError::Missing => "workspace cell unavailable".to_string(),
     })
 }
@@ -8391,36 +8386,6 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn handle_request_reports_poisoned_workspace_cell() {
-        let workspace_cell: Arc<RwLock<Option<WorkspaceCell>>> = Arc::new(RwLock::new(None));
-        let poisoned = workspace_cell.clone();
-        let _ = std::thread::spawn(move || {
-            let _guard = poisoned.write().expect("poison setup");
-            panic!("poison workspace cell");
-        })
-        .join();
-        let ctx = test_ctx(workspace_cell.clone(), ControlTenant::Workspace);
-
-        let response = handle_request(
-            ControlRequest::OpenPath {
-                focus: false,
-                window_id: "window-a".to_string(),
-                path: PathBuf::from("/tmp/note.md"),
-                destination: None,
-            },
-            &ctx,
-        )
-        .await;
-
-        match response {
-            ControlResponse::Error { message } => {
-                assert_eq!(message, "workspace cell lock poisoned");
-            }
-            other => panic!("unexpected non-error response: {other:?}"),
-        }
-    }
-
     /// How long a [`HeldCell`] keeps the write guard when nobody lets it go.
     /// A reader that waits for the cell on the runtime's only worker parks
     /// the test itself, so the hold has to end on its own for such a run to
@@ -8445,7 +8410,7 @@ mod tests {
             let (ready, held) = std::sync::mpsc::sync_channel(0);
             let (release, released) = std::sync::mpsc::channel();
             let writer = std::thread::spawn(move || {
-                let _guard = cell.write().expect("workspace cell writer");
+                let _guard = cell.blocking_write();
                 ready.send(()).expect("signal the held write guard");
                 let _ = released.recv_timeout(HELD_AT_MOST);
             });
@@ -8553,15 +8518,16 @@ mod tests {
         }
     }
 
-    /// Identify beside a held cell waits for it off the runtime's worker,
-    /// and answers the workspace's root and metadata key once the cell is
-    /// let go, so the CLI still finds the process that serves a workspace.
+    /// Identify beside a held cell waits for it without parking the
+    /// runtime's worker, and answers the workspace's root and metadata key
+    /// once the cell is let go, so the CLI still finds the process that
+    /// serves a workspace.
     #[tokio::test(flavor = "current_thread")]
     async fn identify_beside_a_held_workspace_cell_waits_off_the_worker_and_answers_the_workspace()
     {
         let (_cfg, _root, cell) = bound_empty_cell();
         let (root, key) = {
-            let cell = cell.read().unwrap();
+            let cell = cell.try_read().unwrap();
             let workspace = &cell.as_ref().expect("a bound cell").workspace;
             (
                 workspace.canonical_root().to_string_lossy().into_owned(),
@@ -14746,7 +14712,7 @@ position = { row = 0, col = 1 }
         use crate::routes::team_config::write_team_config;
         let (cfg, root, cell) = bound_empty_cell();
         let workspace = cell
-            .read()
+            .try_read()
             .expect("cell lock")
             .as_ref()
             .expect("bound cell")
@@ -14881,7 +14847,7 @@ position = { row = 0, col = 1 }
         };
         let (_cfg, root, cell) = bound_empty_cell();
         let workspace = cell
-            .read()
+            .try_read()
             .expect("cell lock")
             .as_ref()
             .expect("bound cell")

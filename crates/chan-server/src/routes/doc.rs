@@ -469,6 +469,7 @@ fn push_error_reason(e: &PushError) -> &'static str {
         PushError::Closed => "session-closed",
         PushError::WrongEpoch => "wrong-epoch",
         PushError::Resetting => "resetting",
+        PushError::PathWriting => "path-busy",
     }
 }
 
@@ -1036,6 +1037,7 @@ mod tests {
         // The reason a refused push names on the wire.
         assert_eq!(push_error_reason(&PushError::WrongEpoch), "wrong-epoch");
         assert_eq!(push_error_reason(&PushError::Resetting), "resetting");
+        assert_eq!(push_error_reason(&PushError::PathWriting), "path-busy");
     }
 
     #[test]

@@ -199,7 +199,7 @@ use self_writes::SelfWrites;
 
 use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
-use std::sync::{Arc, Mutex, RwLock, TryLockError, Weak};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use axum::extract::DefaultBodyLimit;
@@ -490,7 +490,7 @@ struct AppArtifacts {
     /// Live workspace cell so the serve loop can cancel the current
     /// indexer on shutdown without keeping stale indexer handles
     /// alive across storage reset or metadata import swaps.
-    workspace_cell: Arc<RwLock<Option<WorkspaceCell>>>,
+    workspace_cell: Arc<crate::state::WorkspaceCellLock>,
     /// Bounded owner for the terminal/session/document/scene background
     /// tasks. Hosted and standalone teardown both await it before the
     /// workspace cell and route state can drop.
@@ -981,8 +981,8 @@ async fn build_tenant_app(build: TenantBuild, config: &ServeConfig) -> Result<Ap
             // Clone the workspace handle for the watcher registration before the cell
             // takes ownership of the original below.
             let watch_workspace = workspace.clone();
-            let state_for_bridge: Arc<RwLock<Option<WorkspaceCell>>> =
-                Arc::new(RwLock::new(Some(WorkspaceCell {
+            let state_for_bridge: Arc<crate::state::WorkspaceCellLock> =
+                Arc::new(tokio::sync::RwLock::new(Some(WorkspaceCell {
                     workspace,
                     // Filled by the registration step immediately below.
                     watch_handle: None,
@@ -1008,10 +1008,8 @@ async fn build_tenant_app(build: TenantBuild, config: &ServeConfig) -> Result<Ap
                         t_watch_registered_ms = watch_t0.elapsed().as_millis() as u64,
                         "boot: filesystem watcher registered"
                     );
-                    if let Ok(mut cell) = watch_cell.write() {
-                        if let Some(cell) = cell.as_mut() {
-                            cell.watch_handle = Some(handle);
-                        }
+                    if let Some(cell) = watch_cell.write().await.as_mut() {
+                        cell.watch_handle = Some(handle);
                     }
                 }
                 Ok(Err(e)) => {
@@ -1027,21 +1025,20 @@ async fn build_tenant_app(build: TenantBuild, config: &ServeConfig) -> Result<Ap
                 }
             }
             let bridge_workspace_cell = state_for_bridge.clone();
+            // A tool waits for a cell a reset or an import holds, in async
+            // code, before its body takes a thread of the blocking pool.
             let bridge = mcp_bridge::start(socket_path.clone(), move || {
-                let cell = match bridge_workspace_cell.read() {
-                    Ok(cell) => cell,
-                    Err(_) => {
+                let cell = Arc::clone(&bridge_workspace_cell);
+                async move {
+                    let cell = cell.read().await;
+                    let Some(cell) = cell.as_ref() else {
                         tracing::warn!(
-                            "mcp bridge cannot snapshot workspace: workspace_cell poisoned"
+                            "mcp bridge cannot snapshot workspace: workspace_cell missing"
                         );
                         return None;
-                    }
-                };
-                let Some(cell) = cell.as_ref() else {
-                    tracing::warn!("mcp bridge cannot snapshot workspace: workspace_cell missing");
-                    return None;
-                };
-                Some(cell.workspace.clone())
+                    };
+                    Some(cell.workspace.clone())
+                }
             });
             let (mcp_socket_path, mcp_bridge) = match bridge {
                 Ok(handle) => {
@@ -1077,7 +1074,7 @@ async fn build_tenant_app(build: TenantBuild, config: &ServeConfig) -> Result<Ap
                     TenantKind::Terminal { cwd, .. } => cwd.as_deref(),
                     TenantKind::Workspace { .. } => None,
                 }),
-                Arc::new(RwLock::new(None)),
+                Arc::new(tokio::sync::RwLock::new(None)),
                 None,
                 None,
             )
@@ -1317,14 +1314,7 @@ async fn build_tenant_app(build: TenantBuild, config: &ServeConfig) -> Result<Ap
         // (or a draft) before the tenant serves a request, so no path whose
         // text the file lacks reads as free.
         if let Ok(workspace) = state.try_workspace() {
-            let loader = state.clone();
-            if let Err(error) = tokio::task::spawn_blocking(move || {
-                routes::load_editor_recoveries(&loader, &workspace)
-            })
-            .await
-            {
-                tracing::warn!(%error, "loading editor recovery records failed");
-            }
+            routes::load_editor_recoveries(&state, &workspace).await;
         }
         // The shutdown's first step, shared by both flushers: the records
         // of both kinds before either kind's files.
@@ -2078,7 +2068,7 @@ fn into_tenant_artifacts(a: AppArtifacts) -> chan_library::TenantArtifacts {
 /// It reaches the tenant's editors through `state`, weakly: the host keeps
 /// the app state alive through the tenant's keepalive, not through this.
 struct CellHandle {
-    cell: Arc<RwLock<Option<WorkspaceCell>>>,
+    cell: Arc<crate::state::WorkspaceCellLock>,
     state: Weak<AppState>,
 }
 
@@ -2105,36 +2095,48 @@ impl chan_library::WorkspaceCellHandle for CellHandle {
     /// bound.
     fn hold_editors(&self) -> Option<chan_library::PendingHold> {
         let Some(state) = self.state.upgrade() else {
-            return Some(Box::new(|| {
+            return Some(Box::pin(async {
                 Ok((Box::new(()) as chan_library::EditorHold, Vec::new()))
             }));
         };
         let claim = crate::routes::HoldClaim::take(&state)?;
-        Some(Box::new(move || {
+        Some(Box::pin(async move {
             let _claim = claim;
-            let (freeze, unrecorded) = crate::routes::hold_editors(state)?;
+            let (freeze, unrecorded) = crate::routes::hold_editors(state).await?;
             Ok((Box::new(freeze) as chan_library::EditorHold, unrecorded))
         }))
     }
 
-    fn clear(&self) -> Option<(Weak<Workspace>, PathBuf)> {
-        let cell = self.cell.write().ok()?.take()?;
-        let WorkspaceCell {
-            workspace,
-            watch_handle,
-            indexer,
-        } = cell;
-        // Hosted shutdown stops tenant tasks and drops socket owners before clearing this cell. Release its strong workspace owners so the subsequent lock-release check can complete.
-        indexer.cancel();
-        workspace.stop_open_recovery();
-        drop(watch_handle);
-        drop(indexer);
-        // Capture the lock dir before dropping the workspace: the flock-free
-        // wait needs it, and the workspace is gone by then.
-        let lock_dir = workspace.paths().lock.clone();
-        let weak = Arc::downgrade(&workspace);
-        drop(workspace);
-        Some((weak, lock_dir))
+    /// Waits for a held cell without a thread; the teardown of what the
+    /// cell held, which joins the recovery worker and the watcher, is a job
+    /// of the blocking pool.
+    fn clear(&self) -> chan_library::ClearCell {
+        let cell = Arc::clone(&self.cell);
+        Box::pin(async move {
+            let cell = cell.write().await.take()?;
+            tokio::task::spawn_blocking(move || {
+                let WorkspaceCell {
+                    workspace,
+                    watch_handle,
+                    indexer,
+                } = cell;
+                // Hosted shutdown stops tenant tasks and drops socket owners
+                // before clearing this cell. Release its strong workspace
+                // owners so the subsequent lock-release check can complete.
+                indexer.cancel();
+                workspace.stop_open_recovery();
+                drop(watch_handle);
+                drop(indexer);
+                // Capture the lock dir before dropping the workspace: the
+                // flock-free wait needs it, and the workspace is gone by then.
+                let lock_dir = workspace.paths().lock.clone();
+                let weak = Arc::downgrade(&workspace);
+                drop(workspace);
+                (weak, lock_dir)
+            })
+            .await
+            .ok()
+        })
     }
 }
 
@@ -2297,20 +2299,16 @@ const STANDALONE_LANE_RELEASE_BOUND: Duration = Duration::from_secs(2);
 /// listener's graceful drain has a `SHUTDOWN_GRACE` deadline after the
 /// signal (`signal`). This task is dropped when the runtime stops.
 async fn cancel_reindex_at_shutdown(
-    workspace_cell: Arc<RwLock<Option<WorkspaceCell>>>,
+    workspace_cell: Arc<crate::state::WorkspaceCellLock>,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let _ = shutdown.changed().await;
     loop {
-        match workspace_cell.try_read() {
-            Ok(cell) => {
-                if let Some(cell) = cell.as_ref() {
-                    cell.indexer.cancel();
-                }
-                return;
+        if let Ok(cell) = workspace_cell.try_read() {
+            if let Some(cell) = cell.as_ref() {
+                cell.indexer.cancel();
             }
-            Err(TryLockError::Poisoned(_)) => return,
-            Err(TryLockError::WouldBlock) => {}
+            return;
         }
         tokio::time::sleep(doc_sessions::CELL_RETRY).await;
     }
@@ -2634,13 +2632,13 @@ mod reindex_cancel_at_shutdown_tests {
     /// thread answers whether the test let the guard go: false when the hold
     /// ran out by itself, which only an unbounded wait for the cell reaches.
     fn hold_until_let_go(
-        cell: &Arc<RwLock<Option<WorkspaceCell>>>,
+        cell: &Arc<crate::state::WorkspaceCellLock>,
     ) -> (mpsc::Sender<()>, std::thread::JoinHandle<bool>) {
         let writer_cell = Arc::clone(cell);
         let (ready, held) = mpsc::sync_channel(0);
         let (release, released) = mpsc::channel::<()>();
         let writer = std::thread::spawn(move || {
-            let _guard = writer_cell.write().expect("workspace cell writer");
+            let _guard = writer_cell.blocking_write();
             ready.send(()).expect("signal the held write guard");
             !matches!(
                 released.recv_timeout(HANG_GUARD),
@@ -2654,7 +2652,7 @@ mod reindex_cancel_at_shutdown_tests {
     /// A cell over an empty workspace with a live indexer, and that indexer.
     fn bound_cell() -> (
         [tempfile::TempDir; 2],
-        Arc<RwLock<Option<WorkspaceCell>>>,
+        Arc<crate::state::WorkspaceCellLock>,
         Arc<indexer::Indexer>,
     ) {
         let cfg = tempfile::tempdir().expect("config dir");
@@ -2676,7 +2674,7 @@ mod reindex_cancel_at_shutdown_tests {
             Arc::new(chan_workspace::NoProgress),
             tokio::sync::broadcast::channel(1).0,
         ));
-        let cell = Arc::new(RwLock::new(Some(WorkspaceCell {
+        let cell = Arc::new(tokio::sync::RwLock::new(Some(WorkspaceCell {
             workspace,
             watch_handle: None,
             indexer: Arc::clone(&indexer),
@@ -2726,7 +2724,7 @@ mod reindex_cancel_at_shutdown_tests {
     /// The stop's side task over `cell`, its signal already fired, and the
     /// sender that keeps the signal's channel open.
     fn the_stop_over(
-        cell: &Arc<RwLock<Option<WorkspaceCell>>>,
+        cell: &Arc<crate::state::WorkspaceCellLock>,
     ) -> (watch::Sender<bool>, tokio::task::JoinHandle<()>) {
         let (shutdown, signal) = watch::channel(false);
         shutdown.send(true).expect("signal the stop");
@@ -3493,9 +3491,19 @@ mod tenant_builder_tests {
             dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"))
         );
         assert_ne!(terminal_app.state.token, workspace_app.state.token);
-        assert!(workspace_app.state.workspace_cell.read().unwrap().is_some());
-        assert!(terminal_app.state.workspace_cell.read().unwrap().is_none());
-        assert!(files_app.state.workspace_cell.read().unwrap().is_none());
+        assert!(workspace_app
+            .state
+            .workspace_cell
+            .try_read()
+            .unwrap()
+            .is_some());
+        assert!(terminal_app
+            .state
+            .workspace_cell
+            .try_read()
+            .unwrap()
+            .is_none());
+        assert!(files_app.state.workspace_cell.try_read().unwrap().is_none());
         // Only the durable terminal carries its session store and the Files
         // surface, and the surface follows the platform gate the builder
         // applies.

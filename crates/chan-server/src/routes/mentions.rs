@@ -131,7 +131,7 @@ mod tests {
         let (writer_ready_tx, writer_ready_rx) = std::sync::mpsc::sync_channel(0);
         let (release_writer_tx, release_writer_rx) = std::sync::mpsc::channel();
         let writer = std::thread::spawn(move || {
-            let _guard = workspace_cell.write().expect("workspace cell writer");
+            let _guard = workspace_cell.blocking_write();
             writer_ready_tx.send(()).expect("signal workspace writer");
             release_writer_rx.recv().expect("release workspace writer");
         });

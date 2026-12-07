@@ -102,15 +102,19 @@ fn media_kind_for_path(rel: &str) -> Option<MediaKind> {
 // instead of `std::result::Result<T, ErrorData>` and break the trait
 // bound. Use fully qualified `crate::error::Result` where needed.
 
-type WorkspaceResolver = dyn Fn() -> Option<Arc<Workspace>> + Send + Sync;
+/// What a tool resolves its workspace through, in async code, as it runs.
+type WorkspaceResolver = dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<Arc<Workspace>>> + Send>>
+    + Send
+    + Sync;
 
-/// MCP server handle. Tool bodies resolve the workspace on the blocking
-/// pool, preserving chan-workspace's path sandbox,
-/// special-file refusal, and editable-text gate.
+/// MCP server handle. Each tool resolves the workspace as it runs, then
+/// runs its body on the blocking pool, preserving chan-workspace's path
+/// sandbox, special-file refusal, and editable-text gate.
 ///
 /// `new` retains an owner for standalone hosting. A tenant resolver reads
 /// its live cell so workspace swaps serialize with tool admission and
-/// unmount can clear the owner independently of queued requests and I/O.
+/// unmount can clear the owner independently of idle sessions; it waits for
+/// a swap in async code, so no thread of the blocking pool waits for it.
 #[derive(Clone)]
 pub struct Server {
     workspace_for: Arc<WorkspaceResolver>,
@@ -129,15 +133,29 @@ impl Server {
         Self::from_resolver(move || Some(workspace.clone()))
     }
 
-    /// Resolve the current tenant workspace inside each blocking tool body.
-    /// The resolver must clone through the tenant cell and return `None`
-    /// after unmount. Queued requests do not acquire a workspace snapshot.
+    /// Resolve the current tenant workspace as each tool runs, through a
+    /// resolver that answers at once. It must clone through the tenant cell
+    /// without waiting for it and return `None` after unmount.
     pub fn from_resolver<F>(workspace_for: F) -> Self
     where
         F: Fn() -> Option<Arc<Workspace>> + Send + Sync + 'static,
     {
+        Self::from_async_resolver(move || std::future::ready(workspace_for()))
+    }
+
+    /// Resolve the current tenant workspace as each tool runs, before its
+    /// body takes a thread of the blocking pool: the resolver may wait, in
+    /// async code, for a swap of the tenant's cell to install its
+    /// replacement. It must return `None` after unmount. A request waiting
+    /// in the resolver holds no workspace; one queued for a thread of the
+    /// pool holds the workspace it resolved, as a running body does.
+    pub fn from_async_resolver<F, Resolved>(workspace_for: F) -> Self
+    where
+        F: Fn() -> Resolved + Send + Sync + 'static,
+        Resolved: std::future::Future<Output = Option<Arc<Workspace>>> + Send + 'static,
+    {
         Self {
-            workspace_for: Arc::new(workspace_for),
+            workspace_for: Arc::new(move || Box::pin(workspace_for())),
             max_media_bytes: DEFAULT_MCP_MEDIA_MAX_BYTES,
         }
     }
@@ -652,12 +670,16 @@ async fn run_tool(
     let _cancel_on_drop = CancelToolOnDrop(Arc::clone(&cancel));
     let body_ct = ct.clone();
     let body_cancel = Arc::clone(&cancel);
+    if ct.is_cancelled() {
+        return Err(ErrorData::internal_error("request cancelled", None));
+    }
+    let workspace = tokio::select! {
+        biased;
+        () = ct.cancelled() => return Err(ErrorData::internal_error("request cancelled", None)),
+        workspace = workspace_for() => workspace,
+    }
+    .ok_or_else(|| ErrorData::internal_error("workspace is closed", None))?;
     let mut body = tokio::task::spawn_blocking(move || {
-        if body_ct.is_cancelled() {
-            return Err(ErrorData::internal_error("request cancelled", None));
-        }
-        let workspace = workspace_for()
-            .ok_or_else(|| ErrorData::internal_error("workspace is closed", None))?;
         if body_ct.is_cancelled() {
             return Err(ErrorData::internal_error("request cancelled", None));
         }
@@ -717,12 +739,16 @@ async fn read_media_content(
     context: RequestContext<RoleServer>,
 ) -> std::result::Result<Content, ErrorData> {
     let ct = context.ct;
+    if ct.is_cancelled() {
+        return Err(ErrorData::internal_error("request cancelled", None));
+    }
+    let workspace = tokio::select! {
+        biased;
+        () = ct.cancelled() => return Err(ErrorData::internal_error("request cancelled", None)),
+        workspace = workspace_for() => workspace,
+    }
+    .ok_or_else(|| ErrorData::internal_error("workspace is closed", None))?;
     tokio::task::spawn_blocking(move || {
-        if ct.is_cancelled() {
-            return Err(ErrorData::internal_error("request cancelled", None));
-        }
-        let workspace = workspace_for()
-            .ok_or_else(|| ErrorData::internal_error("workspace is closed", None))?;
         if ct.is_cancelled() {
             return Err(ErrorData::internal_error("request cancelled", None));
         }
@@ -1028,17 +1054,18 @@ mod tests {
             workspace.write_text("generation.md", "original").unwrap();
             workspace.stop_open_recovery();
             let weak = Arc::downgrade(&workspace);
-            let cell = Arc::new(std::sync::RwLock::new(Some(workspace)));
+            let cell = Arc::new(tokio::sync::RwLock::new(Some(workspace)));
             let resolving_cell = cell.clone();
             let (entered, entry) = tokio::sync::oneshot::channel();
             let probe = Arc::new(std::sync::Mutex::new(None));
             let resolving_probe = probe.clone();
-            let server = Server::from_resolver(move || {
+            let server = Server::from_async_resolver(move || {
                 if let Some(entered) = resolving_probe.lock().unwrap().take() {
                     let entered: tokio::sync::oneshot::Sender<()> = entered;
                     entered.send(()).unwrap();
                 }
-                resolving_cell.read().unwrap().clone()
+                let cell = Arc::clone(&resolving_cell);
+                async move { cell.read().await.clone() }
             });
             *probe.lock().unwrap() = Some(entered);
             let (client, peer) = tokio::io::duplex(4096);
@@ -1051,7 +1078,7 @@ mod tests {
             let (release, released) = std::sync::mpsc::channel();
             let swapping_root = root.path().to_path_buf();
             let swapping = tokio::task::spawn_blocking(move || {
-                let mut guard = cell.write().unwrap();
+                let mut guard = cell.blocking_write();
                 locked.send(()).unwrap();
                 released.recv_timeout(Duration::from_secs(3)).unwrap();
                 drop(guard.take());
@@ -1529,7 +1556,7 @@ mod tests {
     #[tokio::test]
     async fn list_files_omits_an_in_flight_atomic_write_temporary() {
         let (_cfg, root, server) = fixture();
-        let workspace = (server.workspace_for)().unwrap();
+        let workspace = (server.workspace_for)().await.unwrap();
         std::fs::create_dir(root.path().join("notes")).unwrap();
         std::fs::write(root.path().join(".chan-note"), "user").unwrap();
         std::fs::write(root.path().join("notes/.hidden"), "user").unwrap();
@@ -1601,7 +1628,7 @@ mod tests {
     #[tokio::test]
     async fn resolve_path_keeps_sidecar_drafts_out_of_user_root() {
         let (_cfg, root, server) = fixture();
-        let workspace = (server.workspace_for)().unwrap();
+        let workspace = (server.workspace_for)().await.unwrap();
         workspace.create_draft_dir("untitled-1").unwrap();
         let id = workspace.draft_id("untitled-1").unwrap();
         workspace
@@ -2157,7 +2184,7 @@ mod tests {
             let request = tokio::spawn(run_tool(
                 "list_files",
                 serde_json::json!({}),
-                Arc::new(move || resolver.upgrade()),
+                Arc::new(move || Box::pin(std::future::ready(resolver.upgrade()))),
                 context,
             ));
             let cancel = hold.entered().await;
