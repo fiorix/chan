@@ -35,6 +35,7 @@ import {
   overwriteConflictedTab,
   paneMode,
   registerLiveSessionKind,
+  registerPaneModeCarry,
   rekeyTabsForRename,
   reloadTabFromDisk,
   saveTab,
@@ -851,6 +852,46 @@ describe("text typed into Hybrid Nav's shown copy while a load reads", () => {
     return node.tabs.find((t) => t.id === TAB) as FileTab;
   }
   const CLEAN = { content: "important", saved: "important", unresolvedLiveSave: false, saveError: null, externalChange: false };
+
+  test("a released session keeps text typed while a Reload reads across Escape", async () => {
+    resetLayout([heldTab(CLEAN)]);
+    enterPaneMode();
+    let released = false;
+    onRelease = () => { released = true; };
+    const releaseCarry = registerPaneModeCarry(() => released ? new Map([[TAB, null]]) : new Map());
+    try {
+      nextRead = "hold";
+      const reloading = reloadTabFromDisk(TAB);
+      await settle();
+      shownCopy().content = "important plus mine";
+      held!.meta(file!);
+      held!.finish(file!, 0);
+      await reloading;
+      expect(released).toBe(true);
+      cancelPaneMode();
+      expect(readTab(TAB)!.content).toBe("important plus mine");
+    } finally {
+      releaseCarry();
+    }
+  });
+
+  // A guard: text typed into the shown copy before the read began is the
+  // text the Reload was asked over, so the install goes through.
+  test("typed into the shown copy before a Reload whose read meets nothing typed while it runs: the install takes the file's text on the layout's copy and says nothing", async () => {
+    resetLayout([heldTab(CLEAN)]);
+    enterPaneMode();
+    shownCopy().content = "important plus mine";
+    nextRead = "hold";
+    const reloading = reloadTabFromDisk(TAB);
+    await settle();
+    held!.meta(file!);
+    held!.finish(file!, 0);
+    await reloading;
+
+    const t = readTab(TAB)!;
+    expect({ content: t.content, saved: t.saved, token: t.savedMtimeNs, notes })
+      .toEqual({ content: "theirs to", saved: "theirs to", token: "150", notes: [] });
+  });
 
   test("committed before the read completes: the install keeps the typed text on the base it descends from, raises the changed-on-disk banner and says so", async () => {
     resetLayout([heldTab(CLEAN)]);

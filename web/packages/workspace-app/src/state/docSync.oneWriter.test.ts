@@ -31,8 +31,9 @@ import {
 import {
   activeLayout, cancelPaneMode, clearRecentlyClosedTabsForTest, closeTab, commitPaneMode, conflictDialog,
   dismissConflict, DOC_SAVE_SENTENCES, enterPaneMode, forceReloadFromDisk, isDirty, isDocSavePaused, isDocUnflushed,
-  liveFileTabById, overwriteConflictedTab, overwriteDiskConflict, registerPendingEditFlush, rekeyTabsForRename,
-  saveMissingTabHere, saveTab, scheduleAutosave, type FileTab, type Tab,
+  liveFileTabById, overwriteConflictedTab, overwriteDiskConflict, refreshTabFromDisk, registerPendingEditFlush,
+  rekeyTabsForRename, saveMissingTabHere, saveTab, scheduleAutosave, scheduleMissingFileCheck,
+  type FileTab, type Tab,
 } from "./tabs.svelte";
 import { confirmState, resolveConfirm } from "./confirm.svelte";
 import * as notifications from "./notify.svelte";
@@ -8554,5 +8555,59 @@ describe("Hybrid Nav over a tab whose session has ended, with text typed into th
     expect({ asked, reads: read.mock.calls.length, tab: writer().content, editor: text(f.view) }).toEqual({
       asked: true, reads: 0, tab: "helloZ", editor: "helloZ",
     });
+  });
+});
+
+describe("Hybrid Nav's shown copy wherever the tab's text is judged", () => {
+  /// The writer alone in the mode, its socket lost past the reconnect grace,
+  /// so its session is degraded and still the tab's writer, and Z typed into
+  /// the shown copy, which the layout's copy lacks.
+  async function typedWhileDegraded(f: Fixture) {
+    releaseDocSession("observer", { immediate: true });
+    enterPaneMode();
+    f.authority.lose(f.socket); f.socket.drop();
+    await vi.advanceTimersByTimeAsync(500);
+    last().drop();
+    await vi.advanceTimersByTimeAsync(1000);
+    last().drop();
+    append(f.view, "Z"); await micro();
+    expect({ state: writer().doc?.state, owns: docSessionFor("writer")?.ownsSaves() ?? false, draft: drafted().content,
+      layout: writer().content, saved: writer().saved })
+      .toEqual({ state: "degraded", owns: true, draft: "helloZ", layout: "hello", saved: "hello" });
+  }
+  /// Another program replaced the file, and the files route reads it.
+  function replacedOnDisk(f: Fixture, content: string) {
+    f.authority.disk = content;
+    const mtime = f.authority.touch();
+    return vi.spyOn(api, "readStream").mockResolvedValue({ path: "notes/a.md", content, mtime: Number(mtime) / 1e9,
+      mtime_ns: mtime, writable: true } as Awaited<ReturnType<typeof api.readStream>>);
+  }
+
+  test("Z typed into the shown copy while the session is degraded, then a refresh from disk after another program replaced the file, then Escape: the refresh reads nothing, and the tab and its editor keep Z", async () => {
+    const f = await setup();
+    await typedWhileDegraded(f);
+    const read = replacedOnDisk(f, "theirs");
+    const ended = await refreshTabFromDisk("writer");
+    await micro();
+    cancelPaneMode();
+    handedTheShownCopy(f.view); await micro();
+    expect({ ended, reads: read.mock.calls.length, tab: writer().content, editor: text(f.view), unsaved: isDirty(writer()) })
+      .toEqual({ ended: "unsaved", reads: 0, tab: "helloZ", editor: "helloZ", unsaved: true });
+  });
+
+  test("Z typed into the shown copy while the session is degraded, then a watcher's missing-file check that finds the file another program replaced, then Escape: the check only asks whether the file is there, and the tab and its editor keep Z", async () => {
+    const f = await setup();
+    await typedWhileDegraded(f);
+    const read = replacedOnDisk(f, "theirs");
+    const probe = vi.spyOn(api, "read").mockResolvedValue({ path: "notes/a.md", content: "theirs", mtime: 2,
+      mtime_ns: f.authority.mtimeNs, writable: true } as Awaited<ReturnType<typeof api.read>>);
+    scheduleMissingFileCheck("writer", "notes/a.md");
+    await vi.advanceTimersByTimeAsync(200);
+    await micro();
+    cancelPaneMode();
+    handedTheShownCopy(f.view); await micro();
+    expect({ loads: read.mock.calls.length, probes: probe.mock.calls.length, missing: writer().fileMissing ?? null,
+      tab: writer().content, editor: text(f.view) })
+      .toEqual({ loads: 0, probes: 1, missing: null, tab: "helloZ", editor: "helloZ" });
   });
 });

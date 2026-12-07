@@ -310,11 +310,13 @@ describe("a watcher reload that lands during Hybrid Nav", () => {
   }
 
   test("does not let the draft's buffer overwrite the new file", async () => {
-    // The check resolves through the live tree, so a clean tab reloads while
-    // the mode is up and the live tab adopts the writer's bytes and version.
-    // The draft keeps the buffer the user is typing into; if the commit hands
-    // that buffer the reloaded version, the next save is accepted and the
-    // writer's bytes are gone with nothing said.
+    // The check runs while the mode is up, over text typed into the draft,
+    // which the live tree lacks. It reloads nothing under that text, as it
+    // reloads nothing under a dirty tab outside the mode: had the live tab
+    // adopted the writer's bytes and version, a cancel would drop the typed
+    // text. The commit keeps the draft's buffer on the base it was typed
+    // over, so the next save meets the writer's bytes as the write conflict,
+    // which asks, and nothing is overwritten.
     const seed = reloadSeed();
     resetLayout([seed]);
     armReload();
@@ -333,7 +335,7 @@ describe("a watcher reload that lands during Hybrid Nav", () => {
     expect(write).toHaveBeenCalled();
     expect(write.mock.calls[0]?.[2]).toBe("1000000001");
     expect(conflictDialog.open).toBe(true);
-    expect(readTab(seed.id)?.externalChange, "and the banner says why").toBe(true);
+    expect(readTab(seed.id)?.externalChange ?? false, "no buffer moved under the typed text").toBe(false);
   });
 
   test("adopts the reload when nothing was typed into the draft", async () => {

@@ -3798,6 +3798,17 @@ export function holdsUnsavedText(t: FileTab): boolean {
   return t.content !== t.saved || t.unresolvedLiveSave === true;
 }
 
+/// Whether the copy of `t` Hybrid Nav shows holds text past the base the
+/// layout's copy names, or the unsaved mark. While the mode is up the person
+/// types into that copy alone: the layout's copy keeps the text the mode was
+/// entered with, and a session that ended in the mode no longer reports
+/// what was typed. Outside the mode the shown copy is `t` itself, which
+/// `holdsUnsavedText` answers for.
+function shownCopyHoldsUnsavedText(t: FileTab): boolean {
+  const seen = shownFileTabById(t.id);
+  return seen !== null && seen !== t && (seen.content !== t.saved || seen.unresolvedLiveSave === true);
+}
+
 /// How a load ended: it installed the file's text, found the file gone,
 /// failed another way with the tab left as it was, found the tab's text
 /// edited while it read and installed nothing, or was ended by a newer load
@@ -3898,7 +3909,8 @@ async function loadTabContent(
   // complete then leaves it and says so, where a tab with none shows the
   // error in place of the editor.
   let kept = false;
-  // The text the tab held when the load began.
+  // The text the person saw in the tab when the load began: the shown copy's
+  // while Hybrid Nav is up, which is the one typed into.
   let began: string | undefined;
   // What the status line calls this load.
   const verb = reopen ? "Re-open" : "Reload";
@@ -3937,7 +3949,7 @@ async function loadTabContent(
         carryReleaseMarksToShownCopy(tabId);
       }
       kept = holdsBuffer(start);
-      began = start.content;
+      began = (shownFileTabById(tabId) ?? start).content;
       start.loading = true;
       start.loadProgress = { loadedBytes: 0, totalBytes: null };
       start.error = null;
@@ -3972,15 +3984,19 @@ async function loadTabContent(
     }))]);
     const t = live();
     if (!t) return "ended";
-    if (began !== undefined && t.content !== began && t.content !== t.saved) {
+    // The text the person sees now: the shown copy's while the mode is up,
+    // the tab's own once a commit made the shown copy the tab.
+    const seen = shownFileTabById(tabId) ?? t;
+    if (began !== undefined && seen.content !== began && seen.content !== t.saved) {
       // Text past the tab's base reached it while the read ran: typed into
-      // Hybrid Nav's shown copy, which the commit made the tab's. It descends
-      // from that base, not from the read, so nothing is installed: the tab
-      // keeps its text and base, the banner says the file changed where the
-      // read found other text, and the next save meets that file as a write
-      // or a conflict. A re-open read another file than the tab's, which
-      // says nothing of the tab's own. A save asked for during the read
-      // ("file is still loading") left nothing to say once it ends.
+      // Hybrid Nav's shown copy, which the mode's end keeps or a commit made
+      // the tab's. It descends from that base, not from the read, so nothing
+      // is installed: the tab keeps its text and base, the banner says the
+      // file changed where the read found other text, and the next save
+      // meets that file as a write or a conflict. A re-open read another
+      // file than the tab's, which says nothing of the tab's own. A save
+      // asked for during the read ("file is still loading") left nothing to
+      // say once it ends.
       if (!reopen && r.content !== t.saved) t.externalChange = true;
       t.error = null;
       notify(`${verb} of ${path} was not applied: the tab was edited while it read. The tab keeps its text.`);
@@ -9993,9 +10009,10 @@ async function resolveMissingFileCheck(
   const found = findFileTabById(tabId);
   if (!found) return;
   const tab = found.tab;
-  if (tab.content !== tab.saved || tab.unresolvedLiveSave === true) {
-    // Buffer is dirty. Don't clobber the user's in-flight
-    // typing; just probe existence and clear / set fileMissing.
+  if (holdsUnsavedText(tab) || shownCopyHoldsUnsavedText(tab)) {
+    // Buffer is dirty, on the tab or on the copy Hybrid Nav shows. Don't
+    // clobber the user's in-flight typing; just probe existence and clear /
+    // set fileMissing.
     try {
       await api.read(path);
       tab.fileMissing = null;
@@ -10173,7 +10190,8 @@ export function endMissingFileReopen(tabId: string): boolean {
 
 /// Refresh a non-dirty tab's content from disk. Used by user-initiated
 /// flows that intend to adopt the new disk content (e.g. file replace).
-/// If the buffer is dirty, it is left alone. Not used for watcher events;
+/// If the buffer is dirty, it is left alone, and so is a tab whose copy
+/// Hybrid Nav shows holds text past its base. Not used for watcher events;
 /// watcher events must not silently reload an open doc (see `flagExternalChange`).
 ///
 /// Answers how the load ended, "unsaved" where the tab holds unsaved text
@@ -10185,7 +10203,7 @@ export async function refreshTabFromDisk(tabId: string): Promise<RefreshEnd | nu
   flushTabEdits([before.tab]);
   const found = findFileTabById(tabId);
   if (!found) return null;
-  if (holdsUnsavedText(found.tab)) return "unsaved";
+  if (holdsUnsavedText(found.tab) || shownCopyHoldsUnsavedText(found.tab)) return "unsaved";
   return loadTabContent(found.tab.id, found.tab.path);
 }
 
@@ -10249,9 +10267,7 @@ export async function forceReloadFromDisk(tabId: string): Promise<void> {
   // While Hybrid Nav is up the person sees, and types into, the draft's copy,
   // whose text the layout's copy may lack and which a session that ended no
   // longer reports; the load replaces the layout's.
-  const seen = shownFileTabById(t.id) ?? t;
-  if (t.content !== t.saved || seen.content !== t.saved || t.unresolvedLiveSave === true || t.diskConflicted ||
-      isDocUnflushed(t.id)) {
+  if (holdsUnsavedText(t) || shownCopyHoldsUnsavedText(t) || t.diskConflicted || isDocUnflushed(t.id)) {
     const ok = await uiConfirm({
       title: "Reload from disk?",
       message: isDocAttached(t) || t.diskConflicted
