@@ -134,6 +134,17 @@ class Authority {
   /// it names no file time, says it again to every attach after its answer,
   /// and takes no write.
   gone = false;
+  /// A file is at the path again after the session let its file go (Save
+  /// here's write, another program's), and the watcher has not told the
+  /// session of it yet.
+  back = false;
+  /// chan-server looks at the disk under the path's lock before it attaches a
+  /// page to a session that let its file go, and folds a file back at the
+  /// path into it first (`file_is_back`, then `reconcile_session`, in
+  /// `DocRegistry::attach`). `false` is the server before that rule, which
+  /// attached the page to the session as it was: a snapshot of the text it let
+  /// go, naming no file time, then `removed`.
+  foldsAtAttach = true;
   /// The file's time, which every write of the file moves: the token a
   /// write over the files route names and the disk path compares.
   mtimeNs = "1000000000";
@@ -165,6 +176,30 @@ class Authority {
     if (this.unflushed()) throw new Error("a session that holds unwritten text does not send removed");
     socket.inbound.push({ type: "removed" });
   }
+  /// Another program deleted the file, and the session, holding nothing
+  /// unwritten, lets it go (chan-server's `mark_removed`): it keeps its text,
+  /// names no file time from here and says `removed` to every attachment.
+  deleted() {
+    if (this.unflushed()) throw new Error("a session that holds unwritten text meets a deletion as a disk conflict");
+    this.gone = true;
+    this.broadcast({ type: "removed" });
+  }
+  /// A file back at the path of a session that let its file go folds in as
+  /// the reconciler folds it: the file's text as one `$disk` update to every
+  /// attachment, written, with the file's time.
+  private foldBack() {
+    this.gone = false;
+    this.back = false;
+    const disk = this.disk;
+    if (disk !== this.text.toString()) {
+      const changes = replace(this.text.toString(), disk);
+      this.text = Text.of(disk.split("\n"));
+      this.log.push({ clientID: "$disk", changes });
+      this.broadcast(this.versioned({ type: "updates", version: this.version, updates: [{ clientID: "$disk", changes }] }));
+      this.version += 1;
+    }
+    this.dirty = false;
+  }
   private unflushed() { return !this.gone && (this.dirty || this.disk !== this.text.toString()); }
   private versioned(frame: Frame): Frame { return this.names ? { ...frame, epoch: this.epoch } : frame; }
   snapshot(): Frame {
@@ -191,8 +226,10 @@ class Authority {
   /// The attach's answer: incremental inside the log for a resume that
   /// names this object, opening with an `updates` frame; a snapshot otherwise,
   /// a resume that names no object included. A server that names no object
-  /// reads none a resume names, and answers by number.
+  /// reads none a resume names, and answers by number. A session that let its
+  /// file go first takes in a file back at the path (`foldsAtAttach`).
   answer(socket: Socket) {
+    if (this.gone && this.back && this.foldsAtAttach) this.foldBack();
     const raw = socket.query("version");
     const named = this.names ? socket.query("epoch") : null;
     const version = raw === null ? null : Number(raw);
@@ -386,6 +423,7 @@ class Authority {
         disk_conflicted: false });
     }
     this.disk = content;
+    if (this.gone) this.back = true;
     return { mtime: Number(this.touch()) / 1e9, mtime_ns: this.mtimeNs };
   }
   /// The resolve route's "reload", as chan-server's `reload_from_disk` makes
@@ -434,6 +472,7 @@ class Authority {
     if (answer === "404") throw new ApiError(404, "io error: not found: notes/a.md");
     if (answer === "recreated") {
       this.disk = recreated;
+      this.back = true;
       const mtimeNs = this.touch();
       return { path: "notes/a.md", content: recreated, mtime: Number(mtimeNs) / 1e9, mtime_ns: mtimeNs,
         authority_version: null, authority_epoch: null, disk_conflicted: false, writable: true };
@@ -9133,6 +9172,75 @@ describe("a resolution answered by the file another program put at the path", ()
       unsaved: isDirty(writer()), session: docSessionFor("writer") !== undefined, dials: sockets.length - before }).toEqual({
       tab: "theirs", saved: "theirs", mtime: f.authority.mtimeNs, version: null, epoch: null, missing: false,
       unsaved: false, session: false, dials: 0,
+    });
+  });
+});
+
+describe("a session that let its file go, met by a tab whose text a file at the path holds", () => {
+  /// The ways the page puts a file at the path while the server's session
+  /// still holds the text it let go, each leaving the writer clean with that
+  /// file's text and time and no session: Save here's create-only write of
+  /// text typed while the tab had no session, over a file another program
+  /// deleted; and a disk conflict's Reload answered by a file another program
+  /// put back after deleting the one the session held unwritten text for.
+  const WAYS: [name: string, put: (f: Fixture) => Promise<string>][] = [
+    ["Save here's write", async (f) => {
+      releaseDocSession("writer", { immediate: true });
+      unmount(f);
+      writer().content = "helloZ";
+      f.authority.deleted();
+      await f.observerSocket.drain();
+      vi.spyOn(api, "read").mockRejectedValue(new ApiError(404, "not found: notes/a.md"));
+      scheduleMissingFileCheck("writer", "notes/a.md");
+      await vi.advanceTimersByTimeAsync(200);
+      expect(writer().fileMissing).not.toBeNull();
+      await saveMissingTabHere("writer");
+      return "helloZ";
+    }],
+    ["a Reload answered by the file another program put back", async (f) => {
+      await confirmed(f, "Y");
+      f.authority.conflict(true);
+      await f.socket.drain(); await f.observerSocket.drain();
+      vi.spyOn(api, "resolveSessionConflict").mockImplementation(() =>
+        f.authority.resolveReloadGone("recreated", "theirs") as ReturnType<typeof api.resolveSessionConflict>);
+      const reloading = forceReloadFromDisk("writer");
+      await micro();
+      if (confirmState.open) resolveConfirm(true);
+      await reloading;
+      await micro();
+      unmount(f);
+      return "theirs";
+    }],
+  ];
+  const CASES = WAYS.flatMap(([name, put]) => ([
+    ["the server's answer, the file folded in with its time", true],
+    ["the answer of a server that attached the page as the session was, its let-go text with no file time and then removed", false],
+  ] as const).map(([answer, folds]) => [name, answer, put, folds] as const));
+
+  test.each(CASES)("%s, then the session taken again, met by %s: the tab keeps its text and its saved text, and nothing is sent", async (_way, _answer, put, folds) => {
+    const f = await twoWindows();
+    const kept = await put(f);
+    const placed = { tab: writer().content, saved: writer().saved, missing: writer().fileMissing !== null,
+      token: writer().savedMtimeNs === f.authority.mtimeNs, disk: f.authority.disk };
+    f.authority.foldsAtAttach = folds;
+    // FileEditorTab's effect takes a session for a tab no longer missing its
+    // file, and releases it at once for one that is.
+    const session = acquireDocSession(writer())!;
+    const socket = last();
+    const view = mount(writer(), session);
+    await micro();
+    f.authority.attach(socket);
+    const answer = socket.inbound.map(frame => frame.type);
+    await socket.drain();
+    if (writer().fileMissing !== null) releaseDocSession("writer", { immediate: true });
+    await vi.advanceTimersByTimeAsync(SETTLE_MS);
+    expect({ placed, answer, tab: writer().content, editor: text(view), saved: writer().saved, unsaved: isDirty(writer()),
+      token: writer().savedMtimeNs ?? null, missing: writer().fileMissing !== null, attached: writer().doc?.state === "attached",
+      pushes: socket.pushes().length, disk: f.authority.disk }).toEqual({
+      placed: { tab: kept, saved: kept, missing: false, token: true, disk: kept },
+      answer: folds ? ["hello", "snapshot"] : ["hello", "snapshot", "removed"],
+      tab: kept, editor: kept, saved: kept, unsaved: false, token: folds ? f.authority.mtimeNs : null, missing: !folds,
+      attached: folds, pushes: 0, disk: kept,
     });
   });
 });

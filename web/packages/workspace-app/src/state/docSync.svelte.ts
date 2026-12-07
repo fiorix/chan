@@ -986,6 +986,14 @@ export class DocSession {
     return shown === this.shadowText.toString();
   }
 
+  /// Whether the server object this session last heard holds no file: it
+  /// says it is clean, with no conflict, and names no file time, as a
+  /// chan-server session does once its file went, which says `removed` after
+  /// the answer that says so.
+  private holdsNoFile(): boolean {
+    return this.haveSnapshot && this.shadowMtimeNs === null && !this.serverDirty && !this.shadowConflicted;
+  }
+
   /// End the unsaved mark where the server's last word says the tab's text
   /// is written: no edit of the tab's is left unsent either.
   private endMarkWhereWritten(): void {
@@ -1442,7 +1450,16 @@ export class DocSession {
     this.cursorTimer = null;
   }
 
-  private rejudgeFirstAttach(discardViewInput = false): "adopt" | "pending" | "hold" {
+  /// The first attach's judgment: hold the tab's text and ask, adopt the
+  /// server's text, attach the tab's text as edits to push, or wait, where a
+  /// clean tab meets a server object that holds no file (`holdsNoFile`). That
+  /// object's text is the one it let go when its file went, which no file and
+  /// no record holds, and its answer goes on to say `removed`. The tab's text
+  /// is the one its base names, which a file held when the tab named it (Save
+  /// here's write, a load's or a resolution's install), so the tab keeps its
+  /// text and saved text and the session attaches nothing; the `removed` that
+  /// follows marks it missing, and a later snapshot is judged afresh.
+  private rejudgeFirstAttach(discardViewInput = false): "adopt" | "pending" | "hold" | "wait" {
     if (!discardViewInput) {
       try {
         flushTabEdits([this.tab]);
@@ -1469,6 +1486,7 @@ export class DocSession {
       if (enteringHold) showFirstAttachConflict(this.tab);
       return "hold";
     }
+    if (buffer === base && buffer !== authority && this.holdsNoFile()) return "wait";
     this.firstAttachUnknownPush = false;
     this.savedTextInDoubt = false;
     this.endFirstAttachChoice();
@@ -1524,7 +1542,7 @@ export class DocSession {
     let judged = false;
     if (!this.collabInstalled && this.firstAttachBase !== null) {
       const decision = this.rejudgeFirstAttach(discardViewInput);
-      if (decision === "hold") return;
+      if (decision === "hold" || decision === "wait") return;
       if (decision === "adopt") pendingOverride = null;
       judged = true;
     }
