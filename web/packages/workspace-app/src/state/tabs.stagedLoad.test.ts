@@ -2,17 +2,19 @@
 //
 // A load reads the file into a buffer of its own and installs the text, the
 // saved text and the file's tokens in one step, only once the read is whole.
-// A read that fails, ends early, brings other than the bytes its meta
-// announced or is cut off below the page installs nothing: the tab keeps the
-// text it showed, its saved text, its unsaved mark and its tokens, and the
-// status line says the reload failed. A first open,
-// which has no text to keep, shows its progress and then the error, never a
-// part of the file.
+// A read that fails, ends early, brings fewer bytes than its meta announced
+// or is cut off below the page installs nothing: the tab keeps the text it
+// showed, its saved text, its unsaved mark and its tokens, and the status
+// line says the reload failed. One that brings more (a file appended to while
+// it was read, a pseudo-file whose size reads 0) installs what arrived under
+// the time its meta named. A first open, which has no text to keep, shows its
+// progress and then the error, never a part of the file.
 //
 // The fetch below answers as the files route does, over the real stream
 // reader: a read streams its meta, its chunks and `done` as NDJSON, and a
-// write is judged by the base hash it names (only where a test gives the page
-// WebCrypto), else by the time it names. A read a test holds is answered line
+// write is judged by the time it names. The page has no WebCrypto here, so a
+// write names no base hash, unless a test gives WebCrypto back: the fetch
+// then judges the hash the write names. A read a test holds is answered line
 // by line by the test.
 
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
@@ -42,7 +44,7 @@ import { confirmState, resolveConfirm } from "./confirm.svelte";
 import { fileTab, readTab, resetLayout } from "../__tests__/tabs";
 
 // Node's WebCrypto and hash, typed here: the package declares no types for
-// Node's modules, and jsdom's `crypto` has no `subtle`.
+// Node's modules.
 const { createHash, webcrypto } = await vi.importActual<{
   createHash(algorithm: string): { update(text: string, encoding: string): { digest(encoding: string): string } };
   webcrypto: Crypto;
@@ -217,6 +219,9 @@ beforeEach(() => {
   bases = [];
   held = null;
   nextRead = "serve";
+  // No WebCrypto: a write names no base hash and is judged by its time. Ids
+  // still draw on the page's random values.
+  vi.stubGlobal("crypto", { getRandomValues: webcrypto.getRandomValues.bind(webcrypto) });
   window.history.replaceState(null, "", "/?t=token&w=w-ws");
   setNotifyHandler((msg) => notes.push(msg));
   serve();
@@ -241,13 +246,9 @@ describe("a Reload whose read does not complete leaves the tab as it was", () =>
     ["the server reports an error in the stream", (r: HeldRead) => r.send({ type: "error", error: "read failed" })],
     ["the stream ends with no done", (r: HeldRead) => r.close()],
     ["the connection drops", (r: HeldRead) => r.drop()],
-    // The file shrank or grew under the server's read after it said its
-    // size: a `done` after fewer or more bytes is not a whole read.
+    // The file shrank under the server's read after it said its size: a
+    // `done` after fewer bytes is not a whole read.
     ["the stream says done short of the size its meta announced", (r: HeldRead) => r.send({ type: "done" })],
-    ["the stream says done past the size its meta announced", (r: HeldRead) => {
-      r.chunk("s to and more", 13);
-      r.send({ type: "done" });
-    }],
   ] as const;
 
   test.each(ENDS)("after a chunk, %s: the text, saved text, mark and tokens are kept, and the status says so", async (_why, end) => {
@@ -345,6 +346,37 @@ describe("a Reload whose read does not complete leaves the tab as it was", () =>
       banner: false,
     });
     expect(notes).toEqual([]);
+  });
+});
+
+describe("a Reload whose read brings more bytes than its meta announced", () => {
+  // The server opened the file at one size and read on to its end: what
+  // arrived is text the file held, under the time the meta named.
+  test.each([
+    ["a file appended to while it was read", 3],
+    ["a pseudo-file whose size reads 0", 0],
+  ] as const)("%s: the install takes the text that arrived, and a save from it meets the file that moved on since as the write conflict", async (_what, size) => {
+    resetLayout([heldTab()]);
+    nextRead = "hold";
+    const reloading = reloadTabFromDisk(TAB);
+    await settle();
+    held!.send({ type: "meta", path: PATH, size, mtime: 1, mtime_ns: file!.token, writable: true });
+    held!.finish(file!, 0);
+    await reloading;
+    const t = readTab(TAB)!;
+    const installed = what(t);
+    file = { text: "theirs to, and more", token: "151" };
+    t.content += "!";
+    await saveTab(t);
+
+    expect({ installed, notes, writes, file: file!.text, prompt: conflictDialog.open }).toEqual({
+      installed: { content: "theirs to", saved: "theirs to", token: "150", mark: false, line: null, loading: false, error: null,
+        missing: null },
+      notes: [],
+      writes: [{ token: "150", body: "theirs to!" }],
+      file: "theirs to, and more",
+      prompt: true,
+    });
   });
 });
 

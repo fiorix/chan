@@ -653,12 +653,13 @@ describe("file read streaming", () => {
     expect(totals, "a chunk ahead of any meta has no total").toEqual([null]);
   });
 
-  // The file shrank or grew under the server's read after its meta said the
-  // size: the text that arrived is not the file's, `done` or not.
+  // The file was cut short under the server's read after its meta said the
+  // size: the text that arrived is not the file's, `done` or not. The bytes
+  // are counted from the text that arrived, whatever a chunk says of its own.
   test.each([
-    ["fewer", '{"type":"chunk","content":"par","bytes":3}', "3 bytes arrived, 9 expected"],
-    ["more", '{"type":"chunk","content":"partial and more","bytes":16}', "16 bytes arrived, 9 expected"],
-  ])("refuses a stream that says done after %s bytes than its meta announced", async (_how, chunk, why) => {
+    ["whose chunk says its own size", '{"type":"chunk","content":"par","bytes":3}'],
+    ["whose chunk says the announced size", '{"type":"chunk","content":"par","bytes":9}'],
+  ])("refuses a stream that says done after fewer bytes than its meta announced, %s", async (_how, chunk) => {
     const body = new ReadableStream<Uint8Array>({
       start(controller) {
         controller.enqueue(new TextEncoder().encode(
@@ -669,7 +670,30 @@ describe("file read streaming", () => {
     });
     vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(body, { status: 200 }));
 
-    await expect(api.readStream("a.md")).rejects.toThrow(`the file changed while it was read (${why})`);
+    await expect(api.readStream("a.md")).rejects.toThrow("the file changed while it was read (3 bytes arrived, 9 expected)");
+  });
+
+  // A file appended to while it was read, a pseudo-file whose size reads 0,
+  // and a meta that names no size: the text that arrived is text the file
+  // held, under the time the meta named.
+  test.each([
+    ["more bytes than its meta announced", ',"size":9', "partial and more"],
+    ["text after a meta that announced 0 bytes", ',"size":0', "from a pseudo-file"],
+    ["text after a meta that names no size", "", "of no stated size"],
+  ])("takes a stream that says done after %s", async (_how, size, text) => {
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(
+          `{"type":"meta","path":"a.md"${size},"mtime":1,"mtime_ns":"100","writable":true}\n` +
+          `{"type":"chunk","content":"${text}","bytes":${text.length}}\n{"type":"done"}\n`,
+        ));
+        controller.close();
+      },
+    });
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(body, { status: 200 }));
+
+    const file = await api.readStream("a.md");
+    expect({ content: file.content, token: file.mtime_ns }).toEqual({ content: text, token: "100" });
   });
 });
 

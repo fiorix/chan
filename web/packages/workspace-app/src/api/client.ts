@@ -842,11 +842,15 @@ async function readFileStream(
   if (buffered.trim()) processLine(buffered);
   if (!done) throw new Error("file stream ended before done");
   if (!meta) throw new Error("file stream had no meta event");
-  // The meta's size is the file's as the server opened it, and a whole read
-  // brings that many bytes. Fewer or more means another program cut the file
-  // short or grew it under the read, and the text that arrived is neither
-  // file's, whatever the stream's `done` says.
-  if (meta.size !== undefined && receivedBytes !== meta.size) {
+  // The meta's size is the file's as the server opened it. Fewer bytes mean
+  // another program cut the file short under the read, and the text that
+  // arrived is not the file's, whatever the stream's `done` says. More are
+  // taken as they arrived: a file appended to while it was read, or a
+  // pseudo-file whose size reads 0, has no other text to give, and the
+  // meta's time, which a save from that text names, is the file's as the
+  // server opened it, so a file that moved on since meets that save as the
+  // write conflict.
+  if (meta.size !== undefined && receivedBytes < meta.size) {
     throw new Error(`the file changed while it was read (${receivedBytes} bytes arrived, ${meta.size} expected)`);
   }
   return {
