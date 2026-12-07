@@ -4930,7 +4930,8 @@ function shouldDiscardEmptyFileOnClose(tab: Tab): tab is FileTab {
 }
 
 /// How the close's discard of an empty file ended: the file deleted (or gone
-/// already), kept because it is not empty, or the delete failed.
+/// already), kept (it is not empty, or the server removed nothing while the
+/// workspace's editors close), or the delete failed.
 type EmptyFileDiscard = "deleted" | "kept" | "failed";
 
 /// Delete an empty editable file on close -- the generalization of the draft
@@ -4964,6 +4965,15 @@ async function discardEmptyFileOnClose(tab: FileTab): Promise<EmptyFileDiscard> 
           ? `Closed ${name} without deleting the file: it is not empty, and another file took its name, so it is kept as ${data.kept_as}`
           : `Closed ${name} without deleting the file: it is not empty`,
       );
+      return "kept";
+    }
+    // While a close of the workspace's editors is under way (a removal's or
+    // a turn-off's hold, a reset, an import, a stop) the route removes
+    // nothing and answers 503, as every 503 of this route removes nothing:
+    // the file is kept and the tab still closes. The delete is not sent
+    // again, since the file was empty and keeping it loses nothing.
+    if (e instanceof ApiError && e.status === 503) {
+      notify(`Closed ${name} without deleting the file: the workspace is closing or being reset`);
       return "kept";
     }
     // A file already gone is as discarded.

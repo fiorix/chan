@@ -137,6 +137,9 @@ let deletes: (string | null)[] = [];
 let whileAside: { fill: string; taker: ServedFile } | null = null;
 /// The file a delete kept beside its name, at `BESIDE`, where it kept one.
 let beside: ServedFile | null = null;
+/// A close of the workspace's editors is under way (a removal's or a
+/// turn-off's hold, a reset, an import, a stop).
+let frozen = false;
 const BESIDE = "notes/a copy.md";
 
 function json(status: number, body: unknown): Response {
@@ -340,8 +343,9 @@ function serve(): void {
       // `<stem> copy<ext>` name, which the refusal names (`kept_as`). A
       // live session that holds empty text writes it first, so the file is
       // judged by the text the session writes; one that holds text keeps
-      // the file. A server one release behind reads no such ask and deletes
-      // the file whatever it holds.
+      // the file. While the editors are frozen it removes nothing and
+      // answers 503 with Retry-After, the file kept. A server one release
+      // behind reads no such ask and deletes the file whatever it holds.
       const ifEmpty = url.searchParams.get("if_empty");
       deletes.push(ifEmpty);
       if (ifEmpty !== null && server !== "older" && session !== null) {
@@ -353,6 +357,11 @@ function serve(): void {
         if ((session.text ?? file?.text ?? "") !== "") {
           return json(409, { error: "the file is not empty, so it was kept", code: "file_not_empty" });
         }
+      }
+      if (ifEmpty !== null && server !== "older" && frozen) {
+        return new Response(JSON.stringify({
+          error: "the workspace is closing or being reset, so the delete was not applied; retry once it is open",
+        }), { status: 503, headers: { "content-type": "application/json", "retry-after": "1" } });
       }
       if (file === null) return json(404, { error: `io error: not found: ${PATH}` });
       if (ifEmpty !== null && server !== "older" && file.text !== "") {
@@ -442,6 +451,7 @@ beforeEach(() => {
   deletes = [];
   whileAside = null;
   beside = null;
+  frozen = false;
   window.history.replaceState(null, "", "/?t=token&w=w-ws");
   vi.stubGlobal("crypto", webcrypto);
   serve();
@@ -1726,6 +1736,18 @@ describe("the close's discard of an empty file", () => {
       .toEqual({
         read: { content: "", version: 4 }, deletes: ["1"], file: null, open: false, notes: ["Discarded empty file a.md"],
         reopened: false,
+      });
+  });
+
+  test("a tab that read an empty file is closed while the workspace's editors are frozen: the delete is refused (503), so the file is kept and the delete is not sent again, the tab closes and the status line says so", async () => {
+    file = { text: "", token: "100" };
+    await loadedTab();
+    frozen = true;
+    await closeTab("pane-test", TAB);
+    expect({ deletes, file: file?.text ?? null, open: readTab(TAB) !== undefined, notes })
+      .toEqual({
+        deletes: ["1"], file: "", open: false,
+        notes: ["Closed a.md without deleting the file: the workspace is closing or being reset"],
       });
   });
 
