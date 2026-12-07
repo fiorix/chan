@@ -1634,7 +1634,19 @@ pub async fn api_read_file(
         return stream_read_file_response(state.bulk_transfer.stall_signal(), workspace, path)
             .await;
     }
+    disk_read_response(&state, workspace, path, range_header).await
+}
 
+/// A read of `path` from the disk in the default mode, as `GET` answers it
+/// where no session serves the path: an editable text file's text and its
+/// tokens as JSON, another file's bytes, and the error the read meets, 404
+/// for a file that is gone.
+async fn disk_read_response(
+    state: &Arc<AppState>,
+    workspace: Arc<chan_workspace::Workspace>,
+    path: String,
+    range_header: Option<String>,
+) -> Response {
     let read_workspace = workspace.clone();
     let path_for_read = path.clone();
     let result = run_blocking("read file", move || {
@@ -1896,6 +1908,13 @@ pub async fn api_resolve_session_conflict(
                 )
             }
         }
+        // A reload that found the file gone let the session's text go and
+        // left the session removed, which serves no read: the answer is the
+        // disk's, as a read of the path gets, so a gone file is 404 and the
+        // let-go text is never answered as the file's.
+        if session.is_removed() {
+            return disk_read_response(&state, workspace, path, None).await;
+        }
         return read_via_session(
             &workspace,
             session.http_read_view(),
@@ -1941,6 +1960,10 @@ pub async fn api_resolve_session_conflict(
                     "scene session conflict could not be resolved".into(),
                 )
             }
+        }
+        // As for a document: a removed session serves no read.
+        if session.is_removed() {
+            return disk_read_response(&state, workspace, path, None).await;
         }
         return read_via_session(
             &workspace,
@@ -14316,6 +14339,89 @@ mod text_safety_tests {
         assert_eq!(back, StatusCode::OK);
         assert_eq!(read["content"], board);
         assert!(read["authority_version"].is_null(), "{read}");
+    }
+
+    /// A Reload of a session that holds text its gone file lacks lets that
+    /// text go, and the resolve route answers as a read of the path does once
+    /// the session is removed: the file is gone, 404, and the let-go text is
+    /// never answered as the file's, with no file time. Documents and
+    /// drawings.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reload_over_a_gone_file_answers_the_file_gone() {
+        for drawing in [false, true] {
+            let (_cfg, root, state) = divert_app();
+            let workspace = state.try_workspace().unwrap();
+            let (path, seed) = if drawing {
+                ("b.excalidraw", BOARD)
+            } else {
+                ("a.md", "one\n")
+            };
+            workspace.write_text(path, seed).unwrap();
+            let removed =
+                WatchEvent::file(WatchKind::Removed, path, WorkspaceGeneration::default());
+            let held: Box<dyn std::any::Any + Send> = if drawing {
+                let mut canvas = state
+                    .scene_sessions
+                    .attach(&workspace, path, "w1")
+                    .await
+                    .unwrap();
+                let frames = canvas.take_frames();
+                canvas.push(vec![element("typed", 1)], None, None).unwrap();
+                std::fs::remove_file(root.path().join(path)).unwrap();
+                state
+                    .scene_sessions
+                    .reconcile_event(&workspace, removed)
+                    .await;
+                canvas.session().test_backdate_pending_removal();
+                state.scene_sessions.reconcile_pending(&workspace).await;
+                assert!(
+                    canvas
+                        .session()
+                        .http_write_view()
+                        .conflict_mtime_ns
+                        .is_some(),
+                    "fixture: the drawing holds its removal as a conflict"
+                );
+                Box::new((canvas, frames))
+            } else {
+                let mut page = state
+                    .doc_sessions
+                    .attach(&workspace, path, "w1", None)
+                    .await
+                    .unwrap();
+                let frames = page.take_frames();
+                page.push(0, None, vec![update("c1", json!([4, [0, "peer typed\n"]]))])
+                    .unwrap();
+                std::fs::remove_file(root.path().join(path)).unwrap();
+                state
+                    .doc_sessions
+                    .reconcile_event(&workspace, removed)
+                    .await;
+                page.session().test_backdate_pending_removal();
+                state.doc_sessions.reconcile_pending(&workspace).await;
+                assert!(
+                    page.session().http_write_view().conflict_mtime_ns.is_some(),
+                    "fixture: the document holds its removal as a conflict"
+                );
+                Box::new((page, frames))
+            };
+            let (status, body) = http(
+                &state,
+                "POST",
+                "/api/session-conflicts/resolve",
+                &json!({ "path": path, "action": "reload" }).to_string(),
+            )
+            .await;
+            let (read, _) = http(&state, "GET", &format!("/api/fs/{path}"), "").await;
+            assert_eq!(
+                (status, body.get("content").is_some(), read),
+                (StatusCode::NOT_FOUND, false, StatusCode::NOT_FOUND),
+                "(the reload's answer, it answered text, a read after it) for a {} whose \
+                 file is gone: {body}",
+                if drawing { "drawing" } else { "document" }
+            );
+            drop(held);
+        }
     }
 
     // ---- a write the editors' closes and stops race --------------------
