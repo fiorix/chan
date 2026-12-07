@@ -24,6 +24,8 @@
 //!
 //! Everything here is pure: no I/O, no tokio, no session state.
 
+use std::borrow::Cow;
+use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::fmt;
 use std::ops::Range;
@@ -284,35 +286,46 @@ impl DiffBudget {
 /// A whole-text replacement `old -> new` and the lines it changes: those
 /// between the whole lines both texts begin with alike and the whole lines
 /// they end with alike, where a line ends after its `\n`, so a `\r` is line
-/// content. Each change set built from it replaces whole changed lines and
+/// content. A last line without its `\n` reads as that line with one, so
+/// lines added after it or removed from after it, or its newline alone, leave
+/// it alike: the newline is then inserted or deleted after it with those
+/// lines. Each change set built from it replaces whole changed lines and
 /// retains the alike lines at both ends, and `apply(old, ..)` of it yields
 /// `new` exactly.
 pub(crate) struct ChangedLines<'a> {
     old: &'a str,
     new: &'a str,
-    /// Bytes of the alike lines both texts begin with.
+    /// Bytes both texts begin with: their alike lines. Where one text is all
+    /// alike lines, its last without the newline the other's has, the other's
+    /// changed lines begin with that newline.
     head: usize,
-    /// Bytes of the alike lines both texts end with, after `head`.
-    tail: usize,
+    /// Bytes of the alike lines `old` ends with, after `head`.
+    old_tail: usize,
+    /// Bytes of the alike lines `new` ends with, after `head`: one more or
+    /// one fewer than `old_tail` where one text's last line lacks the newline
+    /// the other's has.
+    new_tail: usize,
 }
 
 impl<'a> ChangedLines<'a> {
     pub(crate) fn of(old: &'a str, new: &'a str) -> Self {
-        let head = common_head(old, new);
-        let tail = common_tail(&old[head..], &new[head..]);
+        let (old_head, new_head) = alike_head(old, new);
+        let head = old_head.min(new_head);
+        let (old_tail, new_tail) = alike_tail(&old[head..], &new[head..]);
         Self {
             old,
             new,
             head,
-            tail,
+            old_tail,
+            new_tail,
         }
     }
 
     /// The changed lines of `old` and of `new`.
     fn regions(&self) -> (&'a str, &'a str) {
         (
-            &self.old[self.head..self.old.len() - self.tail],
-            &self.new[self.head..self.new.len() - self.tail],
+            &self.old[self.head..self.old.len() - self.old_tail],
+            &self.new[self.head..self.new.len() - self.new_tail],
         )
     }
 
@@ -338,11 +351,15 @@ impl<'a> ChangedLines<'a> {
             if !region_diff_fits(old_region, new_region, budget) {
                 return None;
             }
+            // Only a region that ends its text can end without a newline. It
+            // is copied with one to be diffed, so its last line is alike with
+            // the same line, newline and all, in the other region.
+            let (old_read, new_read) = (with_newline(old_region), with_newline(new_region));
             let patch = diffy::DiffOptions::new()
                 .set_context_len(0)
-                .create_patch(old_region, new_region);
-            let mut old_lines = LineCursor::new(old_region);
-            let mut new_lines = LineCursor::new(new_region);
+                .create_patch(&old_read, &new_read);
+            let mut old_lines = LineCursor::new(&old_read);
+            let mut new_lines = LineCursor::new(&new_read);
             let mut retained_from = 0;
             for hunk in patch.hunks() {
                 let old_hunk = hunk_lines(hunk.old_range());
@@ -351,20 +368,22 @@ impl<'a> ChangedLines<'a> {
                     (old_lines.seek(old_hunk.start), old_lines.seek(old_hunk.end));
                 let (new_from, new_to) =
                     (new_lines.seek(new_hunk.start), new_lines.seek(new_hunk.end));
-                push_retain(
-                    &mut sections,
-                    utf16_len(&old_region[retained_from..old_from]),
-                );
+                push_retain(&mut sections, utf16_len(&old_read[retained_from..old_from]));
                 push_lines(
                     &mut sections,
-                    &old_region[old_from..old_to],
-                    &new_region[new_from..new_to],
+                    &old_read[old_from..old_to],
+                    &new_read[new_from..new_to],
                 );
                 retained_from = old_to;
             }
-            push_retain(&mut sections, utf16_len(&old_region[retained_from..]));
+            push_retain(&mut sections, utf16_len(&old_read[retained_from..]));
+            drop_supplied_newlines(
+                &mut sections,
+                old_read.len() > old_region.len(),
+                new_read.len() > new_region.len(),
+            );
         }
-        push_retain(&mut sections, self.tail_units());
+        self.push_tail(&mut sections);
         Some(ChangeSetJson { sections })
     }
 
@@ -378,18 +397,20 @@ impl<'a> ChangedLines<'a> {
         let mut sections = Vec::new();
         push_retain(&mut sections, utf16_len(&self.old[..self.head]));
         push_lines(&mut sections, old_region, new_region);
-        push_retain(&mut sections, self.tail_units());
+        self.push_tail(&mut sections);
         ChangeSetJson { sections }
     }
 
     /// What `span` costs by `changeset_cost`, counted without building it: a
-    /// retain for each end whose alike lines hold anything, and one edit of
-    /// the changed new lines, which `split('\n')` cuts into one more line
-    /// than they hold newlines, every byte but the newlines kept. Equal texts
-    /// are all head, one retain.
+    /// retain for each end whose alike lines hold anything, one edit of the
+    /// changed new lines, which `split('\n')` cuts into one more line than
+    /// they hold newlines, every byte but the newlines kept, and the edit of
+    /// the newline a last line lacks, inserted as two empty lines or deleted.
+    /// Equal texts are all head, one retain.
     pub(crate) fn span_cost(&self) -> usize {
         let (old_region, new_region) = self.regions();
-        let retains = RETAIN_COST * (usize::from(self.head > 0) + usize::from(self.tail > 0));
+        let retains =
+            RETAIN_COST * (usize::from(self.head > 0) + usize::from(self.kept_tail() > 0));
         let edit = if !new_region.is_empty() {
             let newlines = new_region.bytes().filter(|&byte| byte == b'\n').count();
             EDIT_COST + new_region.len() - newlines + LINE_COST * (newlines + 1)
@@ -398,11 +419,39 @@ impl<'a> ChangedLines<'a> {
         } else {
             0
         };
-        retains + edit
+        let newline = match self.new_tail.cmp(&self.old_tail) {
+            Ordering::Greater => EDIT_COST + 2 * LINE_COST,
+            Ordering::Less => EDIT_COST,
+            Ordering::Equal => 0,
+        };
+        retains + edit + newline
     }
 
-    fn tail_units(&self) -> u64 {
-        utf16_len(&self.old[self.old.len() - self.tail..])
+    /// Bytes of the alike lines both texts end with, but for the newline
+    /// one of their last lines lacks.
+    fn kept_tail(&self) -> usize {
+        self.old_tail.min(self.new_tail)
+    }
+
+    /// Retain the alike lines both texts end with, then insert the newline
+    /// `old`'s last line lacks, or delete the one `new`'s lacks.
+    fn push_tail(&self, sections: &mut Vec<Section>) {
+        let from = self.old.len() - self.old_tail;
+        push_retain(
+            sections,
+            utf16_len(&self.old[from..from + self.kept_tail()]),
+        );
+        match self.new_tail.cmp(&self.old_tail) {
+            Ordering::Greater => sections.push(Section::Edit {
+                del: 0,
+                lines: vec![String::new(), String::new()],
+            }),
+            Ordering::Less => sections.push(Section::Edit {
+                del: 1,
+                lines: Vec::new(),
+            }),
+            Ordering::Equal => {}
+        }
     }
 }
 
@@ -496,6 +545,111 @@ fn common_tail(old: &str, new: &str) -> usize {
         .take_while(|(a, b)| a == b)
         .map(|(line, _)| line.len())
         .sum()
+}
+
+/// The byte lengths, in `old` and in `new`, of the whole lines both begin
+/// with alike: equal, or equal but for the newline one text's last line
+/// lacks.
+fn alike_head(old: &str, new: &str) -> (usize, usize) {
+    alike_lines(old.split_inclusive('\n'), new.split_inclusive('\n'))
+}
+
+/// The byte lengths, in `old` and in `new`, of the whole lines both end with
+/// alike, as `alike_head` reads them.
+fn alike_tail(old: &str, new: &str) -> (usize, usize) {
+    alike_lines(
+        old.split_inclusive('\n').rev(),
+        new.split_inclusive('\n').rev(),
+    )
+}
+
+fn alike_lines<'a>(
+    old: impl Iterator<Item = &'a str>,
+    new: impl Iterator<Item = &'a str>,
+) -> (usize, usize) {
+    let content = |line: &'a str| line.strip_suffix('\n').unwrap_or(line);
+    old.zip(new)
+        .take_while(|&(old, new)| content(old) == content(new))
+        .fold((0, 0), |(old_len, new_len), (old, new)| {
+            (old_len + old.len(), new_len + new.len())
+        })
+}
+
+/// `region` with a newline after its last line where it has none.
+fn with_newline(region: &str) -> Cow<'_, str> {
+    if region.is_empty() || region.ends_with('\n') {
+        Cow::Borrowed(region)
+    } else {
+        Cow::Owned(format!("{region}\n"))
+    }
+}
+
+/// Turn `sections`, which change a text into another as each was read, a
+/// newline supplied after its last line where `old_supplied` and
+/// `new_supplied` say, into the change of the texts as they are. Every
+/// section edge is a line edge of the texts as read, so a supplied newline is
+/// retained or replaced with its whole line. The last unit read is the old
+/// text's supplied newline: replaced, one fewer is deleted; retained, its line
+/// is kept and the newline after it inserted instead. The last unit written
+/// is the new text's: inserted, one fewer is inserted; retained, the newline
+/// of the old text it was is deleted instead.
+fn drop_supplied_newlines(sections: &mut Vec<Section>, old_supplied: bool, new_supplied: bool) {
+    if old_supplied {
+        let read = sections
+            .iter()
+            .rposition(|section| !matches!(section, Section::Edit { del: 0, .. }));
+        if let Some(at) = read {
+            match &mut sections[at] {
+                Section::Edit { del, .. } => *del -= 1,
+                Section::Retain(n) => {
+                    *n -= 1;
+                    match sections.get_mut(at + 1) {
+                        Some(Section::Edit { lines, .. }) => lines.insert(0, String::new()),
+                        _ => sections.insert(
+                            at + 1,
+                            Section::Edit {
+                                del: 0,
+                                lines: vec![String::new(), String::new()],
+                            },
+                        ),
+                    }
+                }
+            }
+        }
+    }
+    if new_supplied {
+        let written = sections.iter().rposition(|section| match section {
+            Section::Retain(n) => *n > 0,
+            Section::Edit { lines, .. } => !lines.is_empty(),
+        });
+        if let Some(at) = written {
+            match &mut sections[at] {
+                Section::Edit { lines, .. } => {
+                    lines.pop();
+                    if lines.len() == 1 && lines[0].is_empty() {
+                        lines.clear();
+                    }
+                }
+                Section::Retain(n) => {
+                    *n -= 1;
+                    match sections.get_mut(at + 1) {
+                        Some(Section::Edit { del, .. }) => *del += 1,
+                        _ => sections.insert(
+                            at + 1,
+                            Section::Edit {
+                                del: 1,
+                                lines: Vec::new(),
+                            },
+                        ),
+                    }
+                }
+            }
+        }
+    }
+    sections.retain(|section| match section {
+        Section::Retain(n) => *n > 0,
+        Section::Edit { del, lines } => *del > 0 || !lines.is_empty(),
+    });
 }
 
 /// The lines of `text` as `split_inclusive('\n')` cuts them, counted
@@ -1649,6 +1803,33 @@ mod tests {
              So does this one, which the writer edits at its very start.\n",
             r#"[[61,"A line of prose that runs on for about sixty characters, OK.",""],15,[60,"So does this one, which the writer edits at its very start.",""]]"#,
         ),
+        // A last line with no newline reads as that line with one, so lines
+        // added after it or removed from after it leave it retained: only
+        // they and the newline between are logged.
+        (
+            "a line added after a last line with no newline",
+            "a\nbob",
+            "a\nbob\nc",
+            r#"[5,[0,"","c"]]"#,
+        ),
+        (
+            "the line after a last one removed, leaving no newline",
+            "a\nbob\nc",
+            "a\nbob",
+            r#"[5,[2]]"#,
+        ),
+        (
+            "a line changed and one added after a last line with no newline",
+            "A\nbob",
+            "a\nbob\nc",
+            r#"[[2,"a",""],3,[0,"","c"]]"#,
+        ),
+        (
+            "a line changed and a newline added after the last line",
+            "A\nbob",
+            "a\nbob\n",
+            r#"[[2,"a",""],3,[0,"",""]]"#,
+        ),
     ];
 
     #[test]
@@ -1737,6 +1918,31 @@ mod tests {
         }
     }
 
+    /// Whether `line` lies inside one retain of `cs`, at its own offset in
+    /// each text.
+    fn is_retained(cs: &ChangeSetJson, line: &KeptLine) -> bool {
+        let (mut old16, mut new16) = (0, 0);
+        for section in &cs.sections {
+            match section {
+                Section::Retain(n) => {
+                    if old16 <= line.old16
+                        && line.old16 + line.len16 <= old16 + n
+                        && line.new16 + old16 == new16 + line.old16
+                    {
+                        return true;
+                    }
+                    old16 += n;
+                    new16 += n;
+                }
+                Section::Edit { del, lines } => {
+                    old16 += del;
+                    new16 += utf16_len(&lines.join("\n"));
+                }
+            }
+        }
+        false
+    }
+
     #[test]
     fn line_hunk_diff_retains_every_unchanged_line() {
         let mut rng = Rng(0x7a11_c0de_d00d_b0a7);
@@ -1744,30 +1950,10 @@ mod tests {
         for _ in 0..2000 {
             let pair = structured_pair(&mut rng, true);
             let cs = hunks_of(&pair.old, &pair.new);
-            // Each retain as (old start, new start, length), in UTF-16.
-            let mut retains = Vec::new();
-            let (mut old16, mut new16) = (0, 0);
-            for section in &cs.sections {
-                match section {
-                    Section::Retain(n) => {
-                        retains.push((old16, new16, *n));
-                        old16 += n;
-                        new16 += n;
-                    }
-                    Section::Edit { del, lines } => {
-                        old16 += del;
-                        new16 += utf16_len(&lines.join("\n"));
-                    }
-                }
-            }
             for line in &pair.kept {
                 checked += 1;
                 assert!(
-                    retains.iter().any(|&(old16, new16, len)| {
-                        old16 <= line.old16
-                            && line.old16 + line.len16 <= old16 + len
-                            && line.new16 + old16 == new16 + line.old16
-                    }),
+                    is_retained(&cs, line),
                     "{:?} -> {:?}: kept line {line:?} is not retained in {cs:?}",
                     pair.old,
                     pair.new
@@ -1775,6 +1961,167 @@ mod tests {
             }
         }
         assert!(checked > 2000, "only {checked} kept lines were checked");
+    }
+
+    /// A text whose last line has no newline, and the same text with lines
+    /// added after that line, or only the newline it lacks, and some lines
+    /// before it changed; half the time the two the other way round, the
+    /// lines after the last one removed. Every line is unique within its
+    /// text, as in `unique_pair`, so every minimal line diff keeps the kept
+    /// lines, the last line among them.
+    fn last_line_pair(rng: &mut Rng, cr: bool) -> Pair {
+        let mut pair = Pair {
+            old: String::new(),
+            new: String::new(),
+            kept: Vec::new(),
+        };
+        let keep = |pair: &mut Pair, line: &str| {
+            pair.kept.push(KeptLine {
+                old16: utf16_len(&pair.old),
+                new16: utf16_len(&pair.new),
+                len16: utf16_len(line),
+            });
+            pair.old.push_str(line);
+            pair.new.push_str(line);
+        };
+        for tag in 0..rng.below(5) {
+            let content = random_line_text(rng, 4, cr);
+            if rng.below(3) == 0 {
+                pair.old.push_str(&format!("c{tag}:{content}\n"));
+                pair.new
+                    .push_str(&format!("c{tag}:{}\n", mutate(rng, &content, cr)));
+            } else {
+                keep(&mut pair, &format!("k{tag}:{content}\n"));
+            }
+        }
+        keep(&mut pair, &format!("z:{}", random_line_text(rng, 4, cr)));
+        pair.new.push('\n');
+        let added = rng.below(3);
+        for tag in 0..added {
+            pair.new
+                .push_str(&format!("a{tag}:{}\n", random_line_text(rng, 4, cr)));
+        }
+        if added > 0 && rng.below(2) == 0 {
+            pair.new.pop();
+        }
+        if rng.below(2) == 0 {
+            std::mem::swap(&mut pair.old, &mut pair.new);
+            for line in &mut pair.kept {
+                std::mem::swap(&mut line.old16, &mut line.new16);
+            }
+        }
+        pair
+    }
+
+    /// What a client's unconfirmed insertion of `text` at `at` (UTF-16) in
+    /// `old` leaves once `cs` arrives over it, where `cs` retains the text
+    /// around `at`, so the insertion maps exactly; None where it does not.
+    fn carry_insertion(old: &str, cs: &ChangeSetJson, at: u64, text: &str) -> Option<String> {
+        let new = apply(old, utf16_len(old), cs).ok()?.text;
+        let (mut old16, mut new16) = (0, 0);
+        for section in &cs.sections {
+            match section {
+                Section::Retain(n) => {
+                    if old16 < at && at < old16 + n {
+                        let mut units: Vec<u16> = new.encode_utf16().collect();
+                        let pos = (new16 + at - old16) as usize;
+                        units.splice(pos..pos, text.encode_utf16());
+                        return String::from_utf16(&units).ok();
+                    }
+                    old16 += n;
+                    new16 += n;
+                }
+                Section::Edit { del, lines } => {
+                    old16 += del;
+                    new16 += utf16_len(&lines.join("\n"));
+                }
+            }
+        }
+        None
+    }
+
+    /// A pending insertion or deletion inside a last line with no newline
+    /// lands exactly when a line is added after that line or removed from
+    /// after it: the line is retained, not replaced by itself.
+    #[test]
+    fn a_pending_edit_inside_a_last_line_with_no_newline_lands_exactly() {
+        let cases = [
+            ("a\nbob", "a\nbob\nc", "a\nboXb\nc", "a\nbb\nc"),
+            ("a\nbob\nc", "a\nbob", "a\nboXb", "a\nbb"),
+            ("A\nbob", "a\nbob\nc", "a\nboXb\nc", "a\nbb\nc"),
+            ("A\nbob", "a\nbob\n", "a\nboXb\n", "a\nbb\n"),
+        ];
+        for (old, new, inserted, deleted) in cases {
+            for budget in [DiffBudget::OffLock, DiffBudget::UnderLock] {
+                let cs = synthetic_changes(old, new, DISK_CLIENT, budget);
+                assert_eq!(
+                    carry_insertion(old, &cs, 4, "X").as_deref(),
+                    Some(inserted),
+                    "{old:?} -> {new:?} within {budget:?}: an X typed inside \"bob\" over {cs:?}"
+                );
+                assert_eq!(
+                    String::from_utf16(&carry_deletion(old, &cs, (3, 4))).unwrap(),
+                    deleted,
+                    "{old:?} -> {new:?} within {budget:?}: the \"o\" deleted over {cs:?}"
+                );
+            }
+        }
+    }
+
+    /// A last line with no newline stays retained where no diff can run: the
+    /// line counts alone put the edit distance past what every budget
+    /// measures when 9,000 lines are added after it or removed from after
+    /// it, and when 9,000 lines replace one before it while only its newline
+    /// is added or removed. The one span the session then logs keeps it, as
+    /// the hunks do.
+    #[test]
+    fn a_last_line_with_no_newline_is_retained_past_every_diff_budget() {
+        let added: String = (0..9000).map(|i| format!("\nadded {i}")).collect();
+        let before: String = (0..9000).map(|i| format!("before {i}\n")).collect();
+        let pairs = [
+            (String::from("a\nbob"), format!("a\nbob{added}")),
+            (String::from("a\nbob"), format!("{before}bob\n")),
+        ];
+        for (old, new) in &pairs {
+            for (old, new) in [(old, new), (new, old)] {
+                let bob = KeptLine {
+                    old16: utf16_len(&old[..old.find("bob").unwrap()]),
+                    new16: utf16_len(&new[..new.find("bob").unwrap()]),
+                    len16: 3,
+                };
+                for budget in [DiffBudget::OffLock, DiffBudget::UnderLock] {
+                    let cs = synthetic_changes(old, new, DISK_CLIENT, budget);
+                    assert_eq!(apply(old, utf16_len(old), &cs).unwrap().text, *new);
+                    assert!(
+                        is_retained(&cs, &bob),
+                        "{} -> {} lines within {budget:?}: bob is not retained in {:?}",
+                        old.lines().count(),
+                        new.lines().count(),
+                        &cs.sections[..cs.sections.len().min(3)]
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn line_hunk_diff_retains_a_last_line_with_no_newline_that_lines_follow() {
+        let mut rng = Rng(0x1a57_11fe_0000_7e57);
+        for _ in 0..3000 {
+            let pair = last_line_pair(&mut rng, true);
+            let cs = hunks_of(&pair.old, &pair.new);
+            let applied = apply(&pair.old, utf16_len(&pair.old), &cs).unwrap();
+            assert_eq!(applied.text, pair.new, "{cs:?}");
+            assert!(is_canonical(&cs), "{cs:?}");
+            for line in &pair.kept {
+                assert!(
+                    is_retained(&cs, line),
+                    "{:?} -> {:?}: kept line {line:?} is not retained in {cs:?}",
+                    pair.old,
+                    pair.new
+                );
+            }
+        }
     }
 
     #[test]
@@ -1894,7 +2241,9 @@ mod tests {
             let units: Vec<u16> = old.encode_utf16().collect();
             let newline = u16::from(b'\n');
             // Between two edits, the retained text holds a whole line: one
-            // from its start through its newline.
+            // from its start through its newline, or through the end of its
+            // content where the next edit begins with the newline after it,
+            // deleted or inserted, or at the old text's end.
             let mut at = 0usize;
             let mut previous_edit_end = None;
             for section in &cs.sections {
@@ -1904,8 +2253,10 @@ mod tests {
                         if let Some(from) = previous_edit_end {
                             let line_start =
                                 (from..at).find(|&i| i == 0 || units[i - 1] == newline);
-                            let whole =
-                                line_start.is_some_and(|start| units[start..at].contains(&newline));
+                            let whole = line_start.is_some_and(|start| {
+                                units[start..at].contains(&newline)
+                                    || (start < at && (at == units.len() || units[at] == newline))
+                            });
                             assert!(whole, "{old:?} -> {new:?}: {cs:?} interleaves a hunk");
                             separated += 1;
                         }
@@ -1952,10 +2303,21 @@ mod tests {
                 _ => (random_string(&mut rng, 40), random_string(&mut rng, 40)),
             });
         }
-        // A line's edge in UTF-16 units: either end of the text, or just
-        // after a newline.
-        let edge = |units: &[u16], at: usize| {
+        // A whole-line range in UTF-16 units: both its ends start a line
+        // (either end of the text, or just after a newline), or both end one
+        // (the text's end, or just before a newline), as the newline a last
+        // line lacks is inserted or deleted after it.
+        let starts = |units: &[u16], at: usize| {
             at == 0 || at == units.len() || units[at - 1] == u16::from(b'\n')
+        };
+        let ends = |units: &[u16], at: usize| at == units.len() || units[at] == u16::from(b'\n');
+        let whole = |units: &[u16], from: usize, to: usize| {
+            (starts(units, from) && starts(units, to)) || (ends(units, from) && ends(units, to))
+        };
+        // The newline a last line lacks, inserted or deleted after it.
+        let newline_only = |section: &Section| {
+            matches!(section, Section::Edit { del: 0, lines } if lines == &["", ""])
+                || matches!(section, Section::Edit { del: 1, lines } if lines.is_empty())
         };
         for (old, new) in &pairs {
             let lines = ChangedLines::of(old, new);
@@ -1966,24 +2328,32 @@ mod tests {
                 "{old:?} -> {new:?}"
             );
             assert_eq!(apply(old, utf16_len(old), &span).unwrap().text, *new);
-            assert!(is_canonical(&span) && edits(&span) <= 1, "{span:?}");
+            // One edit over the changed lines, and after it at most the
+            // newline.
+            assert!(
+                is_canonical(&span)
+                    && (edits(&span) <= 1
+                        || (edits(&span) == 2 && span.sections.last().is_some_and(newline_only))),
+                "{old:?} -> {new:?}: {span:?}"
+            );
             let old16: Vec<u16> = old.encode_utf16().collect();
             let new16: Vec<u16> = new.encode_utf16().collect();
-            let mut at = 0;
+            let (mut at, mut at_new) = (0, 0);
             for section in &span.sections {
                 match section {
-                    Section::Retain(n) => at += *n as usize,
+                    Section::Retain(n) => {
+                        at += *n as usize;
+                        at_new += *n as usize;
+                    }
                     Section::Edit { del, lines } => {
                         let (del, inserted) =
                             (*del as usize, utf16_len(&lines.join("\n")) as usize);
                         assert!(
-                            edge(&old16, at)
-                                && edge(&old16, at + del)
-                                && edge(&new16, at)
-                                && edge(&new16, at + inserted),
+                            whole(&old16, at, at + del) && whole(&new16, at_new, at_new + inserted),
                             "{old:?} -> {new:?}: {span:?} cuts a line"
                         );
                         at += del;
+                        at_new += inserted;
                     }
                 }
             }

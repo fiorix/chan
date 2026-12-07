@@ -9,7 +9,11 @@
     {"name":"a last line with no newline","old":"a\nb","new":"a\nc","changes":[2,[1,"c"]]},
     {"name":"an added line","old":"a\n","new":"a\nb\n","changes":[2,[0,"b",""]]},
     {"name":"a long line edited in place","old":"a\nthe quick fox jumps over the dog\nnext\n","new":"a\nthe quick brown fox jumps over the dog\nnext\n","changes":[2,[33,"the quick brown fox jumps over the dog",""],5]},
-    {"name":"two long lines changed around a short one","old":"A line of prose that runs on for about sixty characters, ok.\nkeep this line\nso does this one, which the writer edits at its very start.\n","new":"A line of prose that runs on for about sixty characters, OK.\nkeep this line\nSo does this one, which the writer edits at its very start.\n","changes":[[61,"A line of prose that runs on for about sixty characters, OK.",""],15,[60,"So does this one, which the writer edits at its very start.",""]]}
+    {"name":"two long lines changed around a short one","old":"A line of prose that runs on for about sixty characters, ok.\nkeep this line\nso does this one, which the writer edits at its very start.\n","new":"A line of prose that runs on for about sixty characters, OK.\nkeep this line\nSo does this one, which the writer edits at its very start.\n","changes":[[61,"A line of prose that runs on for about sixty characters, OK.",""],15,[60,"So does this one, which the writer edits at its very start.",""]]},
+    {"name":"a line added after a last line with no newline","old":"a\nbob","new":"a\nbob\nc","changes":[5,[0,"","c"]]},
+    {"name":"the line after a last one removed, leaving no newline","old":"a\nbob\nc","new":"a\nbob","changes":[5,[2]]},
+    {"name":"a line changed and one added after a last line with no newline","old":"A\nbob","new":"a\nbob\nc","changes":[[2,"a",""],3,[0,"","c"]]},
+    {"name":"a line changed and a newline added after the last line","old":"A\nbob","new":"a\nbob\n","changes":[[2,"a",""],3,[0,"",""]]}
   ],
   "cases": [
     {"old":"k0:‍a😀\nk1:\nk2:ab\nk3:é́😀‍\nk4:b\nk5:漢éb\n","new":"k0:‍a😀\nk1:\nk2:ab\nk3:é́😀‍\nk4:b\nk5:漢éb\n","changes":[39],"hunks":[]},

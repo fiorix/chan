@@ -264,6 +264,18 @@ describe("a disk change of line hunks carried over a tab's unconfirmed edit", ()
       result:
         "A line of prose that runs on for about sixty characters, OK.\nkeep line\nSo does this one, which the writer edits at its very start.\n",
     },
+    // A last line with no newline is kept when a line is added after it or
+    // removed from after it, so an edit inside it lands exactly.
+    { name: "a line added after a last line with no newline", local: { from: 4, to: 4, insert: "X" }, result: "a\nboXb\nc" },
+    { name: "a line added after a last line with no newline", local: { from: 3, to: 4, insert: "" }, result: "a\nbb\nc" },
+    { name: "the line after a last one removed, leaving no newline", local: { from: 4, to: 4, insert: "X" }, result: "a\nboXb" },
+    { name: "the line after a last one removed, leaving no newline", local: { from: 3, to: 4, insert: "" }, result: "a\nbb" },
+    {
+      name: "a line changed and one added after a last line with no newline",
+      local: { from: 4, to: 4, insert: "X" },
+      result: "a\nboXb\nc",
+    },
+    { name: "a line changed and a newline added after the last line", local: { from: 4, to: 4, insert: "X" }, result: "a\nboXb\n" },
   ])("$name, from $local.from to $local.to typing $local.insert", async ({ name, local, result }) => {
     const c = hand(name);
     expect(await carry(c.old, c.changes, local)).toBe(result);
