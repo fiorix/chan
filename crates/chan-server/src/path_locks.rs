@@ -94,6 +94,12 @@ impl PathLocks {
     pub(crate) fn len(&self) -> usize {
         self.map().len()
     }
+
+    /// How many holders and waiters `path` has now.
+    #[cfg(test)]
+    pub(crate) fn users(&self, path: &str) -> usize {
+        self.map().get(path).map_or(0, |entry| entry.users)
+    }
 }
 
 impl Drop for PathGuard {

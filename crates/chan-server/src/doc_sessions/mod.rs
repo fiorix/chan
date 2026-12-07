@@ -100,7 +100,7 @@ use crate::doc_sessions::recovery::{
 use crate::path_locks::PathLocks;
 use crate::routes::doc::{PeerCursor, ServerFrame};
 use crate::self_writes::{
-    check_write_preconditions_based, LiveAuthority, SelfWrites, WritePreconditionError,
+    judge_write_preconditions, Judged, LiveAuthority, PathLook, SelfWrites, WritePreconditionError,
     WritePreconditions,
 };
 use crate::state::WorkspaceCellLock;
@@ -1704,6 +1704,13 @@ impl DocSession {
     /// it read is stale once an update lands while it diffs; one that names
     /// its base hash is judged by the text alone, as at its first look.
     ///
+    /// A write the version alone decides, the session holding no file time,
+    /// is held against what its route found at the path
+    /// ([`WritePreconditions::at_path`]): over a regular file the session has
+    /// not met it is refused ([`HttpReplaceOutcome::FileAtPath`]), and with
+    /// nothing looked for it misses its precondition. Only no file lets it
+    /// apply, and its flush then creates the file.
+    ///
     /// The attach fence: a changed write that reached the server before the
     /// last attach answered with a snapshot is refused as stale, whatever
     /// object, version or base hash it names. It was sent before a page
@@ -1831,7 +1838,7 @@ impl DocSession {
         let base_matches = preconditions
             .base_sha256
             .map(|base| chan_workspace::loaded_text_sha256(&st.text) == base);
-        match check_write_preconditions_based(
+        match judge_write_preconditions(
             st.flushed_mtime_ns,
             Some(LiveAuthority {
                 version: st.version,
@@ -1841,7 +1848,22 @@ impl DocSession {
             base_matches,
             preconditions,
         ) {
-            Ok(()) => {}
+            Ok(Judged::Passed) => {}
+            Ok(Judged::ByVersionAlone) => match preconditions.at_path {
+                PathLook::NoFile => {}
+                PathLook::File { mtime_ns } => {
+                    return Ok(Some(HttpReplaceOutcome::FileAtPath {
+                        current_version: st.version,
+                        disk_mtime_ns: mtime_ns,
+                    }));
+                }
+                PathLook::NotLooked => {
+                    return Ok(Some(HttpReplaceOutcome::PreconditionRequired {
+                        current_version: st.version,
+                        disk_mtime_ns: st.flushed_mtime_ns,
+                    }));
+                }
+            },
             Err(WritePreconditionError::Required) => {
                 return Ok(Some(HttpReplaceOutcome::PreconditionRequired {
                     current_version: st.version,
@@ -4717,6 +4739,7 @@ pub(crate) async fn characterization_http_trace(
     fn outcome(outcome: HttpReplaceOutcome, expected_token: Option<i64>) -> HttpOutcomeTrace {
         match outcome {
             HttpReplaceOutcome::Applied { .. }
+            | HttpReplaceOutcome::FileAtPath { .. }
             | HttpReplaceOutcome::Frozen
             | HttpReplaceOutcome::Closed
             | HttpReplaceOutcome::Removed => {
@@ -5458,6 +5481,74 @@ mod tests {
         assert_eq!(st.baseline.content_hash, content_hash("local"));
         assert_eq!(st.baseline.mtime_ns, st.flushed_mtime_ns);
         assert_eq!(st.baseline.authority_version, st.version);
+    }
+
+    /// A session that holds no file time judges a write that names only its
+    /// version and object by that version, held against what the write's
+    /// route found at the path: nothing looked for is the missing
+    /// precondition, a regular file is refused naming its time, and only no
+    /// file lets the write apply. A refused write takes nothing.
+    #[tokio::test]
+    async fn a_version_only_write_applies_only_where_its_route_found_no_file() {
+        let fx = fixture(&[("a.md", "base")]);
+        let (ha, mut rx) = attach(&fx, "a.md", "w1", None).await;
+        drain(&mut rx);
+        ha.session().lock_state().flushed_mtime_ns = None;
+        let epoch = ha.session().epoch().to_string();
+        let named = |at_path| WritePreconditions {
+            authority_version: Some(0),
+            authority_epoch: Some(epoch.clone()),
+            at_path,
+            ..WritePreconditions::default()
+        };
+        let shape = |outcome| match outcome {
+            HttpReplaceOutcome::Applied { version } => ("applied", version, None),
+            HttpReplaceOutcome::PreconditionRequired {
+                current_version,
+                disk_mtime_ns,
+            } => ("required", current_version, disk_mtime_ns),
+            HttpReplaceOutcome::FileAtPath {
+                current_version,
+                disk_mtime_ns,
+            } => ("file at path", current_version, disk_mtime_ns),
+            _ => ("another answer", 0, None),
+        };
+        let mut answers = Vec::new();
+        for at_path in [PathLook::NotLooked, PathLook::File { mtime_ns: Some(7) }] {
+            let outcome = ha
+                .session()
+                .apply_http_replace("$http", "mine", named(at_path), &Freezes::default())
+                .await
+                .unwrap();
+            answers.push(shape(outcome));
+        }
+        assert_eq!(
+            answers,
+            [("required", 0, None), ("file at path", 0, Some(7))],
+            "(answer, version, file time) for nothing looked for, then a file"
+        );
+        assert_eq!(
+            (
+                ha.session().authority_view().0,
+                ha.session().lock_state().version,
+                drain(&mut rx).len(),
+            ),
+            ("base".to_string(), 0, 0),
+            "a refused write takes nothing"
+        );
+
+        let outcome = ha
+            .session()
+            .apply_http_replace(
+                "$http",
+                "mine",
+                named(PathLook::NoFile),
+                &Freezes::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(shape(outcome), ("applied", 1, None));
+        assert_eq!(ha.session().authority_view().0, "mine");
     }
 
     /// A whole-text replacement reaches the clients as one replaced span per

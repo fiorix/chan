@@ -21,7 +21,8 @@ use crate::routes::run_blocking;
 use crate::scene_sessions::scene::SceneError;
 use crate::scene_sessions::{flush_session as flush_scene_session, SceneSession};
 use crate::self_writes::{
-    check_write_preconditions_based, LiveAuthority, WritePreconditionError, WritePreconditions,
+    check_write_preconditions_based, LiveAuthority, PathLook, WritePreconditionError,
+    WritePreconditions,
 };
 use crate::state::AppState;
 use crate::static_assets::content_type_for;
@@ -2155,7 +2156,8 @@ pub struct WriteFileQuery {
     /// the caller. Required with a disk token for changed content
     /// whenever an attached authority exists, except under a document
     /// session that holds no file time, where a write that names the
-    /// session's object needs only its version.
+    /// session's object needs only its version, unless a file is at the
+    /// path, which refuses it.
     #[serde(default)]
     authority_version: Option<u64>,
     /// The id of the document session object `authority_version` was read
@@ -3320,6 +3322,7 @@ pub async fn api_write_file(
         base_sha256,
         if_absent: query_flag(&query.if_absent),
         arrived: Some(arrived),
+        at_path: PathLook::NotLooked,
     };
     if query.root == Some(FileRoot::Draft) {
         return write_draft_file(
@@ -3773,6 +3776,17 @@ fn session_replace_response(
             view().authority(),
             true,
         )),
+        HttpReplaceOutcome::FileAtPath {
+            current_version,
+            disk_mtime_ns,
+        } => Some(session_write_conflict_response(
+            disk_mtime_ns,
+            LiveAuthority {
+                version: current_version,
+                epoch,
+            },
+            true,
+        )),
         HttpReplaceOutcome::Frozen => Some(editors_frozen_response("write")),
         HttpReplaceOutcome::Closed | HttpReplaceOutcome::Removed => {
             Some(session_closed_response("write"))
@@ -3868,13 +3882,44 @@ fn session_write_flush_response(
 /// a close took the session, or it turned removed, before the write
 /// applied: nothing was applied, and the caller judges the write again by
 /// what holds the path now.
+///
+/// A write that names only a version and an object, which a session that
+/// holds no file time judges by that version alone, could replace a file
+/// another program put at the path before the watcher told the session.
+/// Under the path's lock, which a classic write on the disk path holds
+/// from its last look through its rename, the route looks at the path and
+/// the session judges the write against what it found: over a regular file
+/// the write is the 409 a changed disk answers (`disk_conflicted`, naming
+/// that file's time and the session's version and object), the session
+/// takes nothing and the file stays. The lock is let go before the flush.
+/// A file that appears after the look is met by the flush, which writes
+/// only where it expects one: the 503 below, or the conflict.
 async fn write_via_session(
     state: &Arc<AppState>,
     workspace: &Arc<chan_workspace::Workspace>,
     session: &Arc<DocSession>,
-    preconditions: WritePreconditions,
+    mut preconditions: WritePreconditions,
     content: &str,
 ) -> Option<Response> {
+    let path_lock = if preconditions.names_only_a_version() {
+        let held = state.doc_sessions.path_locks().lock(&session.path).await;
+        let look = run_blocking("write look", {
+            let (workspace, path) = (Arc::clone(workspace), session.path.clone());
+            move || workspace.classify_workspace_path(&path)
+        })
+        .await;
+        preconditions.at_path = match look {
+            Ok(Ok(chan_workspace::WorkspacePath::Regular(stat))) => PathLook::File {
+                mtime_ns: stat.mtime_ns,
+            },
+            Ok(Ok(_)) => PathLook::NoFile,
+            Ok(Err(error)) => return Some(err_from(&error)),
+            Err(failed) => return Some(failed.into_response()),
+        };
+        Some(held)
+    } else {
+        None
+    };
     let outcome = match session
         .apply_http_replace(
             "$http",
@@ -3892,6 +3937,7 @@ async fn write_via_session(
             return Some(err(StatusCode::PAYLOAD_TOO_LARGE, e.to_string()));
         }
     };
+    drop(path_lock);
     let HttpReplaceOutcome::Applied { version: applied } = outcome else {
         return session_replace_response(outcome, Some(session.epoch()), || {
             session.http_write_view()
@@ -14011,6 +14057,156 @@ mod text_safety_tests {
             })
             .count();
         assert_eq!(taken, 1, "the page heard the write once");
+    }
+
+    /// A live document session over `n.md` that holds no file time: a page's
+    /// edit took it back after its file was removed, before a flush writes
+    /// the file again. The page's handle and frames, and the session's
+    /// object.
+    async fn session_with_no_file_time(
+        state: &Arc<AppState>,
+        root: &std::path::Path,
+    ) -> (DocAttachHandle, UnboundedReceiver<String>, String) {
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("n.md", "hello").unwrap();
+        let (page, mut frames, snapshot) = attach_page(state, "n.md", "w-page").await;
+        let epoch = snapshot["epoch"].as_str().unwrap().to_string();
+        std::fs::remove_file(root.join("n.md")).unwrap();
+        let removed = WatchEvent::file(WatchKind::Removed, "n.md", WorkspaceGeneration::default());
+        state
+            .doc_sessions
+            .reconcile_event(&workspace, removed)
+            .await;
+        page.session().test_backdate_pending_removal();
+        state.doc_sessions.reconcile_pending(&workspace).await;
+        assert!(page.session().is_removed(), "fixture: the removal is held");
+        page.push(0, Some(&epoch), vec![update("page", json!([5, [0, "Y"]]))])
+            .unwrap();
+        drain(&mut frames);
+        assert_eq!(
+            (page.session().is_removed(), page.session().token()),
+            (false, None),
+            "fixture: the edit took the session back, with no file time"
+        );
+        (page, frames, epoch)
+    }
+
+    /// What a version-only write over a file another program put at the path
+    /// left: the session took nothing, the page heard nothing, and the file
+    /// is the other program's.
+    fn assert_took_nothing(
+        state: &Arc<AppState>,
+        root: &std::path::Path,
+        page: &DocAttachHandle,
+        frames: &mut UnboundedReceiver<String>,
+    ) {
+        let heard = drain(frames)
+            .iter()
+            .filter(|frame| frame["type"] == "updates")
+            .count();
+        assert_eq!(
+            (
+                session_text(state, "n.md"),
+                page.session().http_read_view().authority_version,
+                page.session().token(),
+                heard,
+                std::fs::read_to_string(root.join("n.md")).unwrap(),
+            ),
+            ("helloY".to_string(), 1, None, 0, "theirs\n".to_string()),
+            "(session text, version, file time, updates heard, file)"
+        );
+    }
+
+    /// The same session, when another program put a file at the path before
+    /// the watcher told the session: Overwrite's write, naming the version
+    /// and the object alone, would replace a file no one read. It is refused
+    /// as a write over a changed disk is, naming that file's time, and
+    /// nothing is taken.
+    #[tokio::test]
+    async fn a_version_only_write_over_a_file_another_program_put_there_takes_nothing() {
+        let (_cfg, root, state) = divert_app();
+        let (page, mut frames, epoch) = session_with_no_file_time(&state, root.path()).await;
+        std::fs::write(root.path().join("n.md"), "theirs\n").unwrap();
+        let theirs = std::fs::metadata(root.path().join("n.md"))
+            .unwrap()
+            .modified()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+            .to_string();
+        assert!(
+            page.session().http_write_view().conflict_mtime_ns.is_none(),
+            "fixture: the session has not met the file"
+        );
+
+        let (refused, refusal) = http(
+            &state,
+            "PUT",
+            &format!("/api/fs/n.md?authority_version=1&authority_epoch={epoch}"),
+            "mine",
+        )
+        .await;
+        assert_eq!(
+            (
+                refused,
+                refusal["code"].as_str(),
+                refusal["disk_conflicted"].as_bool(),
+                refusal["current_mtime_ns"].as_str(),
+                refusal["current_authority_version"].as_u64(),
+                refusal["current_authority_epoch"].as_str(),
+            ),
+            (
+                StatusCode::CONFLICT,
+                Some("write_conflict"),
+                Some(true),
+                Some(theirs.as_str()),
+                Some(1),
+                Some(epoch.as_str()),
+            ),
+            "{refusal}"
+        );
+        assert_took_nothing(&state, root.path(), &page, &mut frames);
+    }
+
+    /// The look at the path and the session's judgment run under the path's
+    /// lock, which a classic write on the disk path holds from its last look
+    /// through its rename: a file put at the path while another holder has
+    /// the lock is seen.
+    #[tokio::test]
+    async fn a_version_only_write_looks_at_its_path_under_the_paths_lock() {
+        let (_cfg, root, state) = divert_app();
+        let (page, mut frames, epoch) = session_with_no_file_time(&state, root.path()).await;
+        let held = state.doc_sessions.path_locks().lock("n.md").await;
+        let write = tokio::spawn({
+            let state = Arc::clone(&state);
+            let uri = format!("/api/fs/n.md?authority_version=1&authority_epoch={epoch}");
+            async move { http(&state, "PUT", &uri, "mine").await }
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while state.doc_sessions.path_locks().users("n.md") < 2 {
+            assert!(
+                !write.is_finished(),
+                "the write was answered without waiting for the path's lock"
+            );
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the write never waited for the path's lock"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        std::fs::write(root.path().join("n.md"), "theirs\n").unwrap();
+        drop(held);
+        let (status, body) = tokio::time::timeout(std::time::Duration::from_secs(10), write)
+            .await
+            .expect("the write is answered once the lock is let go")
+            .unwrap();
+        assert_eq!(
+            (status, body["disk_conflicted"].as_bool()),
+            (StatusCode::CONFLICT, Some(true)),
+            "{body}"
+        );
+        assert_took_nothing(&state, root.path(), &page, &mut frames);
     }
 
     /// The close's discard of a file it found empty deletes the file only

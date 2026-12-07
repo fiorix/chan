@@ -380,6 +380,15 @@ pub(crate) enum HttpReplaceOutcome {
     Conflicted {
         disk_mtime_ns: Option<i64>,
     },
+    /// The version alone would decide the write, the session holding no
+    /// file time, and the write's route found a file at the path, which the
+    /// session has not met and no page read: the file another program put
+    /// there is not replaced. Nothing was applied. `disk_mtime_ns` is that
+    /// file's time.
+    FileAtPath {
+        current_version: u64,
+        disk_mtime_ns: Option<i64>,
+    },
     /// The registry's editors are frozen: a removal, a reset, an import or
     /// a close is between its look at the session's text and its close.
     /// Nothing was applied; the write is safe to send again.

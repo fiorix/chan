@@ -3247,6 +3247,7 @@ pub(crate) async fn characterization_http_trace(
     fn outcome(outcome: HttpReplaceOutcome, expected_token: Option<i64>) -> HttpOutcomeTrace {
         match outcome {
             HttpReplaceOutcome::Applied { .. }
+            | HttpReplaceOutcome::FileAtPath { .. }
             | HttpReplaceOutcome::Frozen
             | HttpReplaceOutcome::Closed
             | HttpReplaceOutcome::Removed => {
