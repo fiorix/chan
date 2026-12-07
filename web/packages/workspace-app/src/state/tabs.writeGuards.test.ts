@@ -4,16 +4,17 @@
 // request layer. Save here on a missing file creates only (`if_absent=1`)
 // where the file is gone, and where its read finds a file the tab holds no
 // token for it writes nothing and asks; any other classic write that holds
-// no token (a close's save, Cmd+S, autosave), missing or not, creates only
-// too. The tab
-// stays create-only through a held or failed Save here, through Hybrid Nav,
+// no token (a close's save, Cmd+S, autosave, Overwrite of a refusal that
+// names no file time), missing or not, creates only too. The tab stays
+// create-only through a held or failed Save here, through Hybrid Nav,
 // through a rename (and a rename back) and through any answer that names no
 // file time, until the tab takes a token for the file (a write of it taken,
 // a load, a resolution's adoption) or the person chooses Overwrite of a
 // refusal that names one. Every other write that holds a file token names
 // the hash of the text it is based on (`base_sha256`, the saved text with
 // its line ends as LF), so another program's write in the same tick of the
-// file's time is refused, not replaced.
+// file's time is refused, not replaced. A save's answer is the tab's only
+// while the tab is at the path the save wrote.
 //
 // The fetch answers as the files route's disk path judges a write: a body
 // equal to the file is taken; then create-only refuses a file that is there;
@@ -32,6 +33,7 @@ import {
   conflictDialog,
   dismissConflict,
   enterPaneMode,
+  isDirty,
   openInPane,
   overwriteConflictedTab,
   paneMode,
@@ -45,10 +47,11 @@ import {
   type FileTab,
   type LeafNode,
 } from "./tabs.svelte";
+import { setNotifyHandler } from "./notify.svelte";
 import { fileTab, readTab, resetLayout } from "../__tests__/tabs";
 
 // Node's WebCrypto and hash, typed here: the package declares no types for
-// Node's modules, and jsdom's `crypto` has no `subtle`.
+// Node's modules.
 const { createHash, webcrypto } = await vi.importActual<{
   createHash(algorithm: string): { update(text: string, encoding: string): { digest(encoding: string): string } };
   webcrypto: Crypto;
@@ -79,6 +82,9 @@ let paths: string[] = [];
 /// Run once after the next read is answered: another program acting between
 /// a read and the write that follows it.
 let afterRead: (() => void) | null = null;
+/// Run once after the next write is judged: another program acting between
+/// a write's refusal and the read that follows it.
+let afterPut: (() => void) | null = null;
 /// The next write fails at the network, as a dropped connection does.
 let failNextPut = false;
 /// The server's live session on the path holds a disk conflict, which its
@@ -156,7 +162,11 @@ function serve(): void {
       failNextPut = false;
       throw new TypeError("network error");
     }
-    return write(put);
+    const answer = write(put);
+    const then = afterPut;
+    afterPut = null;
+    then?.();
+    return answer;
   });
 }
 
@@ -192,6 +202,7 @@ beforeEach(() => {
   puts = [];
   paths = [];
   afterRead = null;
+  afterPut = null;
   failNextPut = false;
   conflictedOnServer = false;
   tokenless = false;
@@ -513,7 +524,7 @@ describe("create-only ends only where the tab takes a token for the file", () =>
     });
   });
 
-  test("Overwrite of a refusal that names no file time leaves the tab create-only: a file that then takes the name is met as the write conflict, not replaced", async () => {
+  test("Overwrite of a refusal that names no file time creates only and leaves the tab create-only: neither the file there at the click nor one that then takes the name is replaced", async () => {
     file = { text: "theirs", token: "300" };
     tokenless = true;
     resetLayout([missingTab({ savedMtime: null, savedMtimeNs: null })]);
@@ -529,7 +540,7 @@ describe("create-only ends only where the tab takes a token for the file", () =>
     expect({ asked, puts, file: file?.text, prompt: prompt() }).toEqual({
       asked: { open: true, tab: TAB, current: null },
       puts: [
-        { token: null, base: null, ifAbsent: null, body: TYPED },
+        { token: null, base: null, ifAbsent: "1", body: TYPED },
         { token: null, base: null, ifAbsent: "1", body: `${TYPED}!` },
       ],
       file: "brand new external file",
@@ -555,6 +566,49 @@ describe("create-only ends only where the tab takes a token for the file", () =>
       put: { token: null, base: null, ifAbsent: "1", body: "picked and mine" },
       file: "picked, changed since",
       prompt: { open: true, tab: TAB, current: "301" },
+    });
+  });
+});
+
+describe("Overwrite of a refusal for a file that was gone creates only", () => {
+  /// A tab that read the file, whose save is refused while the file is gone;
+  /// another program puts a file at the path before the page reads it to
+  /// confirm the file is gone, so the prompt asks over a refusal that names
+  /// no time, of a file the tab has never read.
+  async function refusedWhileGone(): Promise<{ open: boolean; tab: string | null; current: string | null }> {
+    file = { text: "old", token: "100" };
+    resetLayout([fileTab({ id: TAB, path: PATH, mode: "source", content: TYPED, saved: "old", savedMtime: 1, savedMtimeNs: "100" })]);
+    file = null;
+    afterPut = () => (file = { text: "theirs", token: "300" });
+    await saveTab(readTab(TAB)!);
+    return prompt();
+  }
+
+  test("the file another program put there is met as a new conflict, not replaced, and Overwrite of that one writes over it", async () => {
+    const asked = await refusedWhileGone();
+    await overwriteConflictedTab();
+    const met = { put: puts.at(-1), file: file?.text, prompt: prompt() };
+    await overwriteConflictedTab();
+
+    expect({ asked, met, chosen: puts.at(-1), file: file?.text }).toEqual({
+      asked: { open: true, tab: TAB, current: null },
+      met: { put: { token: null, base: null, ifAbsent: "1", body: TYPED }, file: "theirs", prompt: { open: true, tab: TAB,
+        current: "300" } },
+      chosen: { token: "300", base: null, ifAbsent: null, body: TYPED },
+      file: TYPED,
+    });
+  });
+
+  test("where the file is gone again at the click, the write creates it", async () => {
+    const asked = await refusedWhileGone();
+    file = null;
+    await overwriteConflictedTab();
+
+    expect({ asked, put: puts.at(-1), file: (file as ServedFile | null)?.text, prompt: prompt() }).toEqual({
+      asked: { open: true, tab: TAB, current: null },
+      put: { token: null, base: null, ifAbsent: "1", body: TYPED },
+      file: TYPED,
+      prompt: { open: false, tab: null, current: null },
     });
   });
 });
@@ -925,5 +979,102 @@ describe("a workspace write names the hash of the text it is based on", () => {
 
     expect(puts).toEqual([{ token: "100", base: sha256("loaded"), ifAbsent: null, body: "loaded and mine" }]);
     expect({ file: file.text, prompt: conflictDialog.open }).toEqual({ file: "loaded and mine", prompt: false });
+  });
+});
+
+describe("a save's answer for the path its tab left while it saved", () => {
+  const MOVED = "notes/b.md";
+  /// The server's files by path, which a rename moves.
+  const disk = new Map<string, ServedFile>();
+  let notes: string[] = [];
+  /// Where the next write waits: before the server judges it, or once the
+  /// server took it, before its answer reaches the page.
+  let hold: { at: "judge" | "answer"; arrived: () => void; released: Promise<void> } | null = null;
+
+  /// Hold the next write at `at`. Resolves once it waits there, with the
+  /// function that lets it go on.
+  function holdNextWrite(at: "judge" | "answer"): Promise<() => void> {
+    return new Promise((waiting) => {
+      let release = (): void => {};
+      const released = new Promise<void>((resolve) => (release = resolve));
+      hold = { at, arrived: () => waiting(release), released };
+    });
+  }
+
+  /// Files moves `from` to `to`: the server's rename, then the page's.
+  function rename(from: string, to: string): void {
+    disk.set(to, disk.get(from)!);
+    disk.delete(from);
+    rekeyTabsForRename(from, to);
+  }
+
+  beforeEach(() => {
+    disk.clear();
+    disk.set(PATH, { text: "loaded", token: "100" });
+    notes = [];
+    hold = null;
+    setNotifyHandler((msg) => notes.push(msg));
+    // A write is judged as `write` judges one, against the file at its own
+    // path.
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(String(input), window.location.origin);
+      if (!url.pathname.startsWith("/api/fs/")) return json(200, {});
+      const path = decodeURIComponent(url.pathname.slice("/api/fs/".length));
+      file = disk.get(path) ?? null;
+      if ((init?.method ?? "GET") === "GET") return read(url.searchParams.get("stream") === "1");
+      const put = {
+        token: url.searchParams.get("expected_mtime_ns"),
+        base: url.searchParams.get("base_sha256"),
+        ifAbsent: url.searchParams.get("if_absent"),
+        body: String(init?.body ?? ""),
+      };
+      puts.push(put);
+      paths.push(url.pathname);
+      const waiting = hold;
+      hold = null;
+      if (waiting?.at === "judge") {
+        waiting.arrived();
+        await waiting.released;
+      }
+      file = disk.get(path) ?? null;
+      const answer = write(put);
+      if (file !== null) disk.set(path, file);
+      if (waiting?.at === "answer") {
+        waiting.arrived();
+        await waiting.released;
+      }
+      return answer;
+    });
+  });
+
+  afterEach(() => {
+    setNotifyHandler(() => {});
+  });
+
+  test.each([
+    ["the server judges it after the rename, over the tab's base text another program put at the old path", "judge"],
+    ["the server took it before the rename, and its answer arrives after", "answer"],
+  ] as const)("a rename while a save is on the wire, where %s: the tab keeps its text and mark, reads unsaved and says where the save went, and its next save writes the text at its new path", async (_when, at) => {
+    resetLayout([fileTab({ id: TAB, path: PATH, mode: "source", content: "loaded and mine", saved: "loaded", savedMtime: 1,
+      savedMtimeNs: "100", unresolvedLiveSave: true })]);
+    const waiting = holdNextWrite(at);
+    const saving = saveTab(readTab(TAB)!);
+    const release = await waiting;
+    rename(PATH, MOVED);
+    if (at === "judge") disk.set(PATH, { text: "loaded", token: "700" });
+    release();
+    await saving;
+    const t = readTab(TAB)!;
+    const answered = { path: t.path, content: t.content, saved: t.saved, token: t.savedMtimeNs ?? null,
+      mark: t.unresolvedLiveSave === true, unsaved: isDirty(t) };
+    await saveTab(t);
+
+    expect({ answered, notes, paths, moved: disk.get(MOVED)?.text, after: isDirty(readTab(TAB)!) }).toEqual({
+      answered: { path: MOVED, content: "loaded and mine", saved: "loaded", token: "100", mark: true, unsaved: true },
+      notes: [`The save went to ${PATH}, which the tab left for ${MOVED} while it saved. The tab keeps its text, unsaved at ${MOVED}.`],
+      paths: [`/api/fs/${PATH}`, `/api/fs/${MOVED}`],
+      moved: "loaded and mine",
+      after: false,
+    });
   });
 });

@@ -7076,8 +7076,10 @@ export async function overwriteConflictedTab(): Promise<void> {
     found.tab.diskConflicted = diskConflicted;
     overwritePending.add(tabId);
     // The person chose to write over the file, by the refusal's token. A
-    // refusal that names no file time gives the tab no token, so its writes
-    // after this one still create only until an answer names one.
+    // refusal that names no file time met no file, and gives the tab no
+    // token: this write creates only too, so a file another program put at
+    // the path since is met as a new conflict, never replaced, and the tab's
+    // writes after it create only until an answer names a time.
     if (namesFileTime({ mtime: currentMtime, mtime_ns: currentMtimeNs })) found.tab.createOnly = false;
   }
   try {
@@ -7529,12 +7531,13 @@ async function performSaveOnce(t: FileTab): Promise<SaveHold> {
   const holdsToken = expectedMtimeNs !== null || expectedMtime !== null;
   // A write that holds no token for the file can name nothing of the file it
   // would replace, so it writes by Save here's rule whatever asks for it (a
-  // close's save before it asks, Cmd+S, autosave) and whether or not the tab
-  // is still missing its file: create only, so a file that is there is met
-  // as the write conflict, not replaced, and the tab stays create-only past
-  // it.
-  if (!holdsToken && !overwriting) live.createOnly = true;
-  const creating = live.createOnly === true && !overwriting;
+  // close's save before it asks, Cmd+S, autosave, Overwrite of a refusal that
+  // named no file time) and whether or not the tab is still missing its
+  // file: create only, so a file that is there is met as the write conflict,
+  // not replaced, and the tab stays create-only past it. Only Overwrite of a
+  // refusal that named the file's time writes over a file, by that time.
+  if (!holdsToken) live.createOnly = true;
+  const creating = !holdsToken || (live.createOnly === true && !overwriting);
   const loadedText =
     holdsToken && !overwriting && (usesStandaloneFiles() || !isExcalidraw(path)) ? live.saved : null;
   try {
@@ -7557,6 +7560,22 @@ async function performSaveOnce(t: FileTab): Promise<SaveHold> {
     );
     // Resolved again: the write is the second await a move can land in.
     const done = liveFileTabById(t.id) ?? live;
+    // The answer is of the path the write went to. A tab a rename or a
+    // promotion moved off that path while the write was on the wire takes
+    // none of it, since what it names (the saved text, the token, the end of
+    // the mark) is of that path's file and says nothing of the one the tab
+    // is on now: the tab keeps its text, base and mark, reads unsaved, and
+    // its next save writes its own path.
+    if (done.path !== path) {
+      mirrorToSiblings(path, content, done.id);
+      noteSavedStat(
+        path,
+        r.mtime_ns,
+        r.authority_version == null ? new TextEncoder().encode(content).byteLength : undefined,
+      );
+      notify(`The save went to ${path}, which the tab left for ${done.path} while it saved. The tab keeps its text, unsaved at ${done.path}.`);
+      return null;
+    }
     if (stripOnSave && content !== sourceContent && done.content === sourceContent) {
       done.content = content;
     }
