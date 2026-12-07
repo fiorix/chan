@@ -1,18 +1,21 @@
 // @vitest-environment jsdom
 //
 // The server logs a whole-text replacement (an HTTP save, a change on disk, a
-// reload from disk) as one change set of line hunks: `line_hunk_diff` in
-// crates/chan-server/src/doc_sessions/changes.rs replaces each changed hunk's
-// whole lines and retains the lines between hunks. This drives such change
-// sets, as `updates` frames from fixtures/line-hunks/mapping.json, into a live
-// docSync session whose tab holds one unconfirmed edit, and reads the editor:
+// reload from disk) as one change set of line hunks: `synthetic_changes` in
+// crates/chan-server/src/doc_sessions/mod.rs replaces each changed hunk's
+// whole lines and retains the lines between hunks, or, where it falls back,
+// replaces every changed line whole as one span. This drives the change sets
+// it logs, as `updates` frames from fixtures/line-hunks/mapping.json, into a
+// live docSync session whose tab holds one unconfirmed edit, and reads the
+// editor:
 //   - named pairs, whose results are pinned here;
-//   - generated pairs whose lines are each unique within their text, so their
-//     hunks are known from how the pair was built (the fixture's `hunks`), not
-//     from the change set under test. A deletion removes the old text's own
-//     characters outside every hunk and leaves each hunk's new lines whole;
-//     the text of an insertion or a replacement lands whole where it was
-//     typed or, typed at a hunk, beside that hunk's new lines.
+//   - generated pairs of short lines and of prose-length ones, whose lines are
+//     each unique within their text, so their hunks are known from how the
+//     pair was built (the fixture's `hunks`), not from the change set under
+//     test. A deletion removes the old text's own characters outside every
+//     hunk and leaves each hunk's new lines whole; the text of an insertion
+//     or a replacement lands whole where it was typed or, typed at a hunk,
+//     beside that hunk's new lines.
 // The Rust test `line_hunk_mapping_fixture_is_current` fails while the fixture
 // is not what the server sends; CHAN_RECORD_LINE_HUNKS=1 makes it record it.
 
@@ -244,6 +247,23 @@ describe("a disk change of line hunks carried over a tab's unconfirmed edit", ()
     { name: "a changed line between kept ones", local: { from: 6, to: 9, insert: "Z" }, result: "one\ntwo!\nZhree\n" },
     { name: "a last line with no newline", local: { from: 2, to: 3, insert: "" }, result: "a\nc" },
     { name: "an added line", local: { from: 0, to: 1, insert: "A" }, result: "A\nb\n" },
+    // An edit on the line kept between two hunks lands exactly.
+    { name: "two changed copies of a line", local: { from: 4, to: 5, insert: "" }, result: "a\nB\n\nB\n" },
+    // A long line edited in place is replaced whole, never trimmed to the
+    // writer's word: deleting the old line takes nothing of the new one.
+    {
+      name: "a long line edited in place",
+      local: { from: 2, to: 35, insert: "" },
+      result: "a\nthe quick brown fox jumps over the dog\nnext\n",
+    },
+    // Two long lines changed at their inner ends keep the short line between
+    // them retained, so a deletion there lands.
+    {
+      name: "two long lines changed around a short one",
+      local: { from: 66, to: 71, insert: "" },
+      result:
+        "A line of prose that runs on for about sixty characters, OK.\nkeep line\nSo does this one, which the writer edits at its very start.\n",
+    },
   ])("$name, from $local.from to $local.to typing $local.insert", async ({ name, local, result }) => {
     const c = hand(name);
     expect(await carry(c.old, c.changes, local)).toBe(result);

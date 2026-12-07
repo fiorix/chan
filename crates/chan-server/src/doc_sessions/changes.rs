@@ -194,49 +194,71 @@ pub fn apply_all(doc: &str, doc_len16: u64, updates: &[UpdateJson]) -> Result<Ap
 /// byte-level common prefix and suffix, backed off to char boundaries
 /// (every char boundary is a UTF-16 boundary), and emit
 /// retain / edit / retain. `apply(old, ..)` of the result yields `new`
-/// exactly.
+/// exactly. Tests build a client's own edits with it.
+#[cfg(test)]
 pub fn replace_diff(old: &str, new: &str) -> ChangeSetJson {
     let mut sections = Vec::new();
     push_trimmed_replace(&mut sections, old, new);
     ChangeSetJson { sections }
 }
 
-/// The most lines a region diffed off the state lock may hold, both sides
-/// together. Each costs the diff about 130 bytes of maps and arrays.
-const OFF_LOCK_LINES: usize = 1 << 18;
+// What `changeset_cost` charges a retain, an edit, and each line an edit
+// inserts beyond its bytes.
+const RETAIN_COST: usize = 8;
+const EDIT_COST: usize = 8;
+const LINE_COST: usize = 4;
+
+/// Approximate wire bytes of a change set, for the session log's byte cap.
+/// Exactness does not matter; the cap only bounds memory.
+pub(crate) fn changeset_cost(cs: &ChangeSetJson) -> usize {
+    cs.sections
+        .iter()
+        .map(|s| match s {
+            Section::Retain(_) => RETAIN_COST,
+            Section::Edit { lines, .. } => {
+                EDIT_COST + lines.iter().map(|l| l.len() + LINE_COST).sum::<usize>()
+            }
+        })
+        .sum()
+}
+
+/// The most items (lines, or the scalars of the merge's scalar pass) a diff
+/// off the state lock may read, both sides together. A line costs the diff
+/// about 130 bytes of maps and arrays.
+const OFF_LOCK_ITEMS: usize = 1 << 18;
 /// The steps of Myers' algorithm a diff off the state lock may take.
 const OFF_LOCK_STEPS: usize = 1 << 26;
 /// The largest edit distance a diff off the state lock measures. The pass to
 /// distance `d` visits about `d * d / 2` diagonals, so this keeps the visits
 /// alone within half of `OFF_LOCK_STEPS`.
 const OFF_LOCK_MAX_D: usize = 1 << 13;
-/// The most lines a region diffed under the state lock may hold.
-const UNDER_LOCK_LINES: usize = 1 << 16;
-/// The worst case of a diff under the state lock: its lines times its edit
+/// The most items a diff under the state lock may read.
+const UNDER_LOCK_ITEMS: usize = 1 << 16;
+/// The worst case of a diff under the state lock: its items times its edit
 /// distance.
 const UNDER_LOCK_STEPS: usize = 1 << 22;
 
-/// What a line diff may cost. Myers' algorithm takes up to the lines of the
-/// region it diffs times their edit distance, and a 2 MiB text can hold a
-/// million lines, so a region is diffed only once its cost is known to fit.
+/// What a diff may cost. Myers' algorithm takes up to the items it diffs
+/// times their edit distance, and a 2 MiB text can hold a million lines, so
+/// a diff runs only once its cost is known to fit. Its items are counted
+/// before anything is allocated for them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DiffBudget {
-    /// Off the session's state lock, on a blocking thread: a region of up to
-    /// 2^18 lines, diffed outright when its line count squared is within
-    /// 2^26 steps, else once a forward pass of Myers' algorithm measures its
-    /// edit distance within 2^13 in at most 2^26 steps.
+    /// Off the session's state lock, on a blocking thread: up to 2^18 items,
+    /// diffed outright when their count squared is within 2^26 steps, else
+    /// once a forward pass of Myers' algorithm measures their edit distance
+    /// within 2^13 in at most 2^26 steps.
     OffLock,
-    /// Under the session's state lock: a region of up to 2^16 lines whose
-    /// line count times its edit distance, the diff's worst case, is within
-    /// 2^22 steps.
+    /// Under the session's state lock: up to 2^16 items whose count times
+    /// their edit distance, the diff's worst case, is within 2^22 steps.
     UnderLock,
 }
 
 impl DiffBudget {
-    fn max_lines(self) -> usize {
+    fn max_items(self) -> usize {
         match self {
-            DiffBudget::OffLock => OFF_LOCK_LINES,
-            DiffBudget::UnderLock => UNDER_LOCK_LINES,
+            DiffBudget::OffLock => OFF_LOCK_ITEMS,
+            DiffBudget::UnderLock => UNDER_LOCK_ITEMS,
         }
     }
 
@@ -247,8 +269,8 @@ impl DiffBudget {
         }
     }
 
-    /// The largest edit distance at which a region of `len` items is diffed,
-    /// and the steps the pass that measures it may take.
+    /// The largest edit distance at which a diff of `len` items runs, and
+    /// the steps the pass that measures it may take.
     fn probe(self, len: usize) -> (usize, usize) {
         match self {
             DiffBudget::OffLock => (OFF_LOCK_MAX_D, OFF_LOCK_STEPS),
@@ -259,58 +281,135 @@ impl DiffBudget {
     }
 }
 
-/// Express `old -> new` as one replaced span per changed line hunk, or None
-/// when the line diff would cost more than `budget`.
-///
-/// The hunks are those of `diffy`'s line diff (the diff the three-way merge
-/// uses) over the lines from the first that differs to the last, where a
-/// line ends after its `\n`, so a `\r` is line content. Each hunk replaces
-/// its whole old lines with its whole new lines and the lines between hunks
-/// are retained. A client's unconfirmed edit outside every hunk then maps
-/// exactly; a deletion's part inside a hunk is consumed by it and never
-/// reaches a character of the new lines, so no two lines are joined and no
-/// character the writer wrote is deleted; an insertion inside a hunk lands
-/// at its edge. `apply(old, ..)` of the result yields `new` exactly.
-pub fn line_hunk_diff(old: &str, new: &str, budget: DiffBudget) -> Option<ChangeSetJson> {
-    let head = common_head(old, new);
-    let tail = common_tail(&old[head..], &new[head..]);
-    let old_region = &old[head..old.len() - tail];
-    let new_region = &new[head..new.len() - tail];
-    let mut sections = Vec::new();
-    push_retain(&mut sections, utf16_len(&old[..head]));
-    if old_region.is_empty() || new_region.is_empty() {
-        // Lines only inserted or only deleted: the region is one hunk.
-        push_lines(&mut sections, old_region, new_region);
-    } else {
-        if !region_diff_fits(old_region, new_region, budget) {
-            return None;
+/// A whole-text replacement `old -> new` and the lines it changes: those
+/// between the whole lines both texts begin with alike and the whole lines
+/// they end with alike, where a line ends after its `\n`, so a `\r` is line
+/// content. Each change set built from it replaces whole changed lines and
+/// retains the alike lines at both ends, and `apply(old, ..)` of it yields
+/// `new` exactly.
+pub(crate) struct ChangedLines<'a> {
+    old: &'a str,
+    new: &'a str,
+    /// Bytes of the alike lines both texts begin with.
+    head: usize,
+    /// Bytes of the alike lines both texts end with, after `head`.
+    tail: usize,
+}
+
+impl<'a> ChangedLines<'a> {
+    pub(crate) fn of(old: &'a str, new: &'a str) -> Self {
+        let head = common_head(old, new);
+        let tail = common_tail(&old[head..], &new[head..]);
+        Self {
+            old,
+            new,
+            head,
+            tail,
         }
-        let patch = diffy::DiffOptions::new()
-            .set_context_len(0)
-            .create_patch(old_region, new_region);
-        let mut old_lines = LineCursor::new(old_region);
-        let mut new_lines = LineCursor::new(new_region);
-        let mut retained_from = 0;
-        for hunk in patch.hunks() {
-            let old_hunk = hunk_lines(hunk.old_range());
-            let new_hunk = hunk_lines(hunk.new_range());
-            let (old_from, old_to) = (old_lines.seek(old_hunk.start), old_lines.seek(old_hunk.end));
-            let (new_from, new_to) = (new_lines.seek(new_hunk.start), new_lines.seek(new_hunk.end));
-            push_retain(
-                &mut sections,
-                utf16_len(&old_region[retained_from..old_from]),
-            );
-            push_lines(
-                &mut sections,
-                &old_region[old_from..old_to],
-                &new_region[new_from..new_to],
-            );
-            retained_from = old_to;
-        }
-        push_retain(&mut sections, utf16_len(&old_region[retained_from..]));
     }
-    push_retain(&mut sections, utf16_len(&old[old.len() - tail..]));
-    Some(ChangeSetJson { sections })
+
+    /// The changed lines of `old` and of `new`.
+    fn regions(&self) -> (&'a str, &'a str) {
+        (
+            &self.old[self.head..self.old.len() - self.tail],
+            &self.new[self.head..self.new.len() - self.tail],
+        )
+    }
+
+    /// One replaced span per changed line hunk, or None when the line diff
+    /// would cost more than `budget`.
+    ///
+    /// The hunks are those of `diffy`'s line diff (the diff the three-way
+    /// merge uses) over the changed lines. Each hunk replaces its whole old
+    /// lines with its whole new lines and the lines between hunks are
+    /// retained. A client's unconfirmed edit outside every hunk then maps
+    /// exactly; a deletion's part inside a hunk is consumed by it and never
+    /// reaches a character of the new lines, so no two lines are joined and
+    /// no character the writer wrote is deleted; an insertion inside a hunk
+    /// lands at its edge.
+    pub(crate) fn hunks(&self, budget: DiffBudget) -> Option<ChangeSetJson> {
+        let (old_region, new_region) = self.regions();
+        let mut sections = Vec::new();
+        push_retain(&mut sections, utf16_len(&self.old[..self.head]));
+        if old_region.is_empty() || new_region.is_empty() {
+            // Lines only inserted or only deleted: the region is one hunk.
+            push_lines(&mut sections, old_region, new_region);
+        } else {
+            if !region_diff_fits(old_region, new_region, budget) {
+                return None;
+            }
+            let patch = diffy::DiffOptions::new()
+                .set_context_len(0)
+                .create_patch(old_region, new_region);
+            let mut old_lines = LineCursor::new(old_region);
+            let mut new_lines = LineCursor::new(new_region);
+            let mut retained_from = 0;
+            for hunk in patch.hunks() {
+                let old_hunk = hunk_lines(hunk.old_range());
+                let new_hunk = hunk_lines(hunk.new_range());
+                let (old_from, old_to) =
+                    (old_lines.seek(old_hunk.start), old_lines.seek(old_hunk.end));
+                let (new_from, new_to) =
+                    (new_lines.seek(new_hunk.start), new_lines.seek(new_hunk.end));
+                push_retain(
+                    &mut sections,
+                    utf16_len(&old_region[retained_from..old_from]),
+                );
+                push_lines(
+                    &mut sections,
+                    &old_region[old_from..old_to],
+                    &new_region[new_from..new_to],
+                );
+                retained_from = old_to;
+            }
+            push_retain(&mut sections, utf16_len(&old_region[retained_from..]));
+        }
+        push_retain(&mut sections, self.tail_units());
+        Some(ChangeSetJson { sections })
+    }
+
+    /// All the changed lines as one replaced span: every changed old line by
+    /// every changed new line, whole. An unconfirmed edit outside it maps
+    /// exactly and one inside it is consumed as inside a hunk, so it never
+    /// joins two lines either; what it costs beside the hunks is the kept
+    /// lines between them, consumed too.
+    pub(crate) fn span(&self) -> ChangeSetJson {
+        let (old_region, new_region) = self.regions();
+        let mut sections = Vec::new();
+        push_retain(&mut sections, utf16_len(&self.old[..self.head]));
+        push_lines(&mut sections, old_region, new_region);
+        push_retain(&mut sections, self.tail_units());
+        ChangeSetJson { sections }
+    }
+
+    /// What `span` costs by `changeset_cost`, counted without building it: a
+    /// retain for each end whose alike lines hold anything, and one edit of
+    /// the changed new lines, which `split('\n')` cuts into one more line
+    /// than they hold newlines, every byte but the newlines kept. Equal texts
+    /// are all head, one retain.
+    pub(crate) fn span_cost(&self) -> usize {
+        let (old_region, new_region) = self.regions();
+        let retains = RETAIN_COST * (usize::from(self.head > 0) + usize::from(self.tail > 0));
+        let edit = if !new_region.is_empty() {
+            let newlines = new_region.bytes().filter(|&byte| byte == b'\n').count();
+            EDIT_COST + new_region.len() - newlines + LINE_COST * (newlines + 1)
+        } else if !old_region.is_empty() {
+            EDIT_COST
+        } else {
+            0
+        };
+        retains + edit
+    }
+
+    fn tail_units(&self) -> u64 {
+        utf16_len(&self.old[self.old.len() - self.tail..])
+    }
+}
+
+/// `old -> new` as its line hunks within `budget`.
+#[cfg(test)]
+pub fn line_hunk_diff(old: &str, new: &str, budget: DiffBudget) -> Option<ChangeSetJson> {
+    ChangedLines::of(old, new).hunks(budget)
 }
 
 /// Whether a line diff of the whole of `old` against the whole of `new`, as
@@ -318,7 +417,7 @@ pub fn line_hunk_diff(old: &str, new: &str, budget: DiffBudget) -> Option<Change
 /// every line of both texts, so their line counts together are held to the
 /// budget's, and its work to the region between their common lines.
 pub(crate) fn line_diff_fits(old: &str, new: &str, budget: DiffBudget) -> bool {
-    if count_lines(old) + count_lines(new) > budget.max_lines() {
+    if count_lines(old) + count_lines(new) > budget.max_items() {
         return false;
     }
     let head = common_head(old, new);
@@ -330,11 +429,17 @@ pub(crate) fn line_diff_fits(old: &str, new: &str, budget: DiffBudget) -> bool {
     )
 }
 
-/// Whether a diff of `a` against `b`, item by item, stays within `budget`.
-pub(crate) fn sequence_diff_fits<T: PartialEq>(a: &[T], b: &[T], budget: DiffBudget) -> bool {
-    fits_by_length(a.len(), b.len(), budget).unwrap_or_else(|| {
-        let (max_d, max_steps) = budget.probe(a.len() + b.len());
-        edit_distance_within(a, b, max_d, max_steps)
+/// Whether a diff of the scalars of `old` against those of `new`, one item a
+/// scalar, stays within `budget`. The scalars are counted before any is
+/// collected, so sides past what the budget counts or measures cost only
+/// that count.
+pub(crate) fn scalar_diff_fits(old: &str, new: &str, budget: DiffBudget) -> bool {
+    let (n, m) = (old.chars().count(), new.chars().count());
+    fits_by_length(n, m, budget).unwrap_or_else(|| {
+        let old: Vec<char> = old.chars().collect();
+        let new: Vec<char> = new.chars().collect();
+        let (max_d, max_steps) = budget.probe(n + m);
+        edit_distance_within(&old, &new, max_d, max_steps)
     })
 }
 
@@ -344,9 +449,6 @@ pub(crate) fn sequence_diff_fits<T: PartialEq>(a: &[T], b: &[T], budget: DiffBud
 /// edit distance past what the budget measures, costs only that count.
 fn region_diff_fits(old: &str, new: &str, budget: DiffBudget) -> bool {
     let (n, m) = (count_lines(old), count_lines(new));
-    if n + m > budget.max_lines() {
-        return false;
-    }
     if let Some(fits) = fits_by_length(n, m, budget) {
         return fits;
     }
@@ -358,12 +460,16 @@ fn region_diff_fits(old: &str, new: &str, budget: DiffBudget) -> bool {
 }
 
 /// Whether a diff of `n` items against `m` fits `budget` when the lengths
-/// alone decide it, None when a pass has to measure it. One empty side is
-/// no diff at all; a worst case (their length squared) within the budget's
-/// steps fits whatever they hold; lengths apart by more than the largest
-/// edit distance the budget measures do not fit.
+/// alone decide it, None when a pass has to measure it. More items than the
+/// budget reads never fit, whatever either side holds. Within that, one
+/// empty side is no diff at all; a worst case (their count squared) within
+/// the budget's steps fits whatever they hold; lengths apart by more than
+/// the largest edit distance the budget measures do not fit.
 fn fits_by_length(n: usize, m: usize, budget: DiffBudget) -> Option<bool> {
     let len = n + m;
+    if len > budget.max_items() {
+        return Some(false);
+    }
     if n == 0 || m == 0 || len.saturating_mul(len) <= budget.steps() {
         return Some(true);
     }
@@ -473,6 +579,7 @@ fn split_lines(text: &str) -> Vec<String> {
 /// Append `old -> new` as retain / edit / retain: the byte-level common
 /// prefix and suffix, backed off to char boundaries, are retained and
 /// the rest is one replaced span.
+#[cfg(test)]
 fn push_trimmed_replace(sections: &mut Vec<Section>, old: &str, new: &str) {
     let old_b = old.as_bytes();
     let new_b = new.as_bytes();
@@ -645,6 +752,9 @@ impl<'de> Deserialize<'de> for Section {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // What the session logs for a whole-text replacement, built from the
+    // diffs here; the mapping fixture is recorded through it.
+    use crate::doc_sessions::{synthetic_changes, DISK_CLIENT};
 
     fn parse(json: &str) -> ChangeSetJson {
         serde_json::from_str(json).expect("valid change set json")
@@ -1065,9 +1175,37 @@ mod tests {
     }
 
     fn random_line_text(rng: &mut Rng, max_chars: usize, cr: bool) -> String {
-        let len = rng.below(max_chars + 1);
+        random_line_between(rng, 0, max_chars, cr)
+    }
+
+    fn random_line_between(rng: &mut Rng, min_chars: usize, max_chars: usize, cr: bool) -> String {
+        let len = min_chars + rng.below(max_chars - min_chars + 1);
         (0..len).map(|_| line_char(rng, cr)).collect()
     }
+
+    /// How long a generated pair's lines run, in characters past their tag:
+    /// at least `min`, at most `kept` on a kept line and `changed` on a
+    /// changed one.
+    #[derive(Clone, Copy)]
+    struct Widths {
+        min: usize,
+        kept: usize,
+        changed: usize,
+    }
+
+    /// Short lines, so hunks sit close together.
+    const SHORT: Widths = Widths {
+        min: 0,
+        kept: 4,
+        changed: 5,
+    };
+
+    /// Lines as long as prose and code lines run.
+    const LONG: Widths = Widths {
+        min: 16,
+        kept: 72,
+        changed: 72,
+    };
 
     /// `line_hunk_diff` within the budget it gets off the lock, for a pair
     /// small enough to fit it.
@@ -1252,7 +1390,8 @@ mod tests {
     /// other but the kept ones, so every minimal line diff keeps exactly
     /// the kept lines and its hunks are the changed blocks. Two changed
     /// blocks are never adjacent, and a last line may have no newline.
-    fn unique_pair(rng: &mut Rng, cr: bool) -> UniquePair {
+    fn unique_pair(rng: &mut Rng, cr: bool, widths: Widths) -> UniquePair {
+        let Widths { min, kept, changed } = widths;
         let mut pair = UniquePair {
             old: String::new(),
             new: String::new(),
@@ -1270,8 +1409,9 @@ mod tests {
                     }
                 };
                 let from16 = utf16_len(&pair.old);
-                let contents: Vec<String> =
-                    (0..olds).map(|_| random_line_text(rng, 5, cr)).collect();
+                let contents: Vec<String> = (0..olds)
+                    .map(|_| random_line_between(rng, min, changed, cr))
+                    .collect();
                 for (i, content) in contents.iter().enumerate() {
                     pair.old.push_str(&format!("c{}:{content}\n", tag + i));
                 }
@@ -1279,7 +1419,7 @@ mod tests {
                 for j in 0..news {
                     let content = match contents.get(j) {
                         Some(content) => mutate(rng, content, cr),
-                        None => random_line_text(rng, 5, cr),
+                        None => random_line_between(rng, min, changed, cr),
                     };
                     text.push_str(&format!("c{}:{content}\n", tag + j));
                 }
@@ -1290,7 +1430,7 @@ mod tests {
                 last = Some((olds, news));
             } else {
                 for _ in 0..1 + rng.below(2) {
-                    let line = format!("k{tag}:{}\n", random_line_text(rng, 4, cr));
+                    let line = format!("k{tag}:{}\n", random_line_between(rng, min, kept, cr));
                     tag += 1;
                     pair.old.push_str(&line);
                     pair.new.push_str(&line);
@@ -1318,6 +1458,41 @@ mod tests {
             }
         }
         pair
+    }
+
+    /// Prose-length lines, a few of them edited in place by one character
+    /// each, as typing edits a text: the commonest whole-text replacement.
+    /// Every line is unique within its text, as in `unique_pair`, and no two
+    /// edited lines are adjacent, so each is a hunk of its own.
+    fn edited_lines(rng: &mut Rng, cr: bool) -> UniquePair {
+        loop {
+            let mut pair = UniquePair {
+                old: String::new(),
+                new: String::new(),
+                hunks: Vec::new(),
+            };
+            let mut edited = false;
+            for tag in 0..3 + rng.below(20) {
+                let content = random_line_between(rng, LONG.min, LONG.changed, cr);
+                if !edited && rng.below(4) == 0 {
+                    let from16 = utf16_len(&pair.old);
+                    pair.old.push_str(&format!("c{tag}:{content}\n"));
+                    let text = format!("c{tag}:{}\n", mutate(rng, &content, cr));
+                    pair.new.push_str(&text);
+                    pair.hunks
+                        .push(OracleHunk(from16, utf16_len(&pair.old), text));
+                    edited = true;
+                } else {
+                    let line = format!("k{tag}:{content}\n");
+                    pair.old.push_str(&line);
+                    pair.new.push_str(&line);
+                    edited = false;
+                }
+            }
+            if !pair.hunks.is_empty() {
+                return pair;
+            }
+        }
     }
 
     /// Every UTF-16 offset of `text` that is a char boundary.
@@ -1455,6 +1630,25 @@ mod tests {
             r#"[2,[1,"c"]]"#,
         ),
         ("an added line", "a\n", "a\nb\n", r#"[2,[0,"b",""]]"#),
+        // One span from the first changed character to the last would cost
+        // under half of these hunks: a word inside a long line, and two long
+        // lines changed at their inner ends around a short kept one.
+        (
+            "a long line edited in place",
+            "a\nthe quick fox jumps over the dog\nnext\n",
+            "a\nthe quick brown fox jumps over the dog\nnext\n",
+            r#"[2,[33,"the quick brown fox jumps over the dog",""],5]"#,
+        ),
+        (
+            "two long lines changed around a short one",
+            "A line of prose that runs on for about sixty characters, ok.\n\
+             keep this line\n\
+             so does this one, which the writer edits at its very start.\n",
+            "A line of prose that runs on for about sixty characters, OK.\n\
+             keep this line\n\
+             So does this one, which the writer edits at its very start.\n",
+            r#"[[61,"A line of prose that runs on for about sixty characters, OK.",""],15,[60,"So does this one, which the writer edits at its very start.",""]]"#,
+        ),
     ];
 
     #[test]
@@ -1467,6 +1661,46 @@ mod tests {
                 *new,
                 "{name}"
             );
+        }
+    }
+
+    /// The session logs each hand case as its hunks, in either budget: no
+    /// cost rule swaps them for a span over the lines between them.
+    #[test]
+    fn synthetic_changes_log_each_hand_case_as_its_hunks() {
+        for (name, old, new, wire) in HAND_CASES {
+            for budget in [DiffBudget::OffLock, DiffBudget::UnderLock] {
+                assert_eq!(
+                    synthetic_changes(old, new, DISK_CLIENT, budget),
+                    parse(wire),
+                    "{name} within {budget:?}"
+                );
+            }
+        }
+    }
+
+    /// Ordinary edits keep their hunks: over lines edited in place, and pairs
+    /// of prose-length lines and of short ones, what the session logs is the
+    /// line hunks.
+    #[test]
+    fn synthetic_changes_keep_the_hunks_of_ordinary_edits() {
+        let mut rng = Rng(0x0dd1_ed17_5a1e_0c0d);
+        for round in 0..3000 {
+            let pair = match round % 3 {
+                0 => edited_lines(&mut rng, true),
+                1 => unique_pair(&mut rng, true, LONG),
+                _ => unique_pair(&mut rng, true, SHORT),
+            };
+            let hunks = hunks_of(&pair.old, &pair.new);
+            for budget in [DiffBudget::OffLock, DiffBudget::UnderLock] {
+                assert_eq!(
+                    synthetic_changes(&pair.old, &pair.new, DISK_CLIENT, budget),
+                    hunks,
+                    "{:?} -> {:?} within {budget:?}",
+                    pair.old,
+                    pair.new
+                );
+            }
         }
     }
 
@@ -1487,7 +1721,7 @@ mod tests {
                 }
                 1 => line_edit_pair(&mut rng, true),
                 2 => {
-                    let pair = unique_pair(&mut rng, true);
+                    let pair = unique_pair(&mut rng, true, SHORT);
                     (pair.old, pair.new)
                 }
                 _ => (text(&mut rng), text(&mut rng)),
@@ -1613,7 +1847,7 @@ mod tests {
         let mut rng = Rng(0xb10c_a75e_1fd0_e5a1);
         let mut straddling = 0;
         for _ in 0..1500 {
-            let pair = unique_pair(&mut rng, true);
+            let pair = unique_pair(&mut rng, true, SHORT);
             let cs = hunks_of(&pair.old, &pair.new);
             let ends = utf16_boundaries(&pair.old);
             for _ in 0..12 {
@@ -1685,6 +1919,75 @@ mod tests {
             separated > 500,
             "only {separated} pairs of edits were checked"
         );
+    }
+
+    /// The one span replaces whole changed lines, applies exactly, and costs
+    /// what `changeset_cost` charges it, counted without building it.
+    #[test]
+    fn changed_lines_count_their_span_s_cost_without_building_it() {
+        let mut rng = Rng(0x5a1e_c057_0f5a_a11d);
+        let mut pairs = vec![
+            (String::new(), String::new()),
+            ("a\n".to_owned(), "a\n".to_owned()),
+            ("a\nb".to_owned(), "a\nb".to_owned()),
+            ("a\nb\n".to_owned(), "a\n".to_owned()),
+            ("a\n".to_owned(), String::new()),
+            (String::new(), "b\n\n".to_owned()),
+        ];
+        for round in 0..4000 {
+            pairs.push(match round % 5 {
+                0 => {
+                    let pair = structured_pair(&mut rng, true);
+                    (pair.old, pair.new)
+                }
+                1 => line_edit_pair(&mut rng, true),
+                2 => {
+                    let pair = unique_pair(&mut rng, true, SHORT);
+                    (pair.old, pair.new)
+                }
+                3 => {
+                    let pair = unique_pair(&mut rng, true, LONG);
+                    (pair.old, pair.new)
+                }
+                _ => (random_string(&mut rng, 40), random_string(&mut rng, 40)),
+            });
+        }
+        // A line's edge in UTF-16 units: either end of the text, or just
+        // after a newline.
+        let edge = |units: &[u16], at: usize| {
+            at == 0 || at == units.len() || units[at - 1] == u16::from(b'\n')
+        };
+        for (old, new) in &pairs {
+            let lines = ChangedLines::of(old, new);
+            let span = lines.span();
+            assert_eq!(
+                lines.span_cost(),
+                changeset_cost(&span),
+                "{old:?} -> {new:?}"
+            );
+            assert_eq!(apply(old, utf16_len(old), &span).unwrap().text, *new);
+            assert!(is_canonical(&span) && edits(&span) <= 1, "{span:?}");
+            let old16: Vec<u16> = old.encode_utf16().collect();
+            let new16: Vec<u16> = new.encode_utf16().collect();
+            let mut at = 0;
+            for section in &span.sections {
+                match section {
+                    Section::Retain(n) => at += *n as usize,
+                    Section::Edit { del, lines } => {
+                        let (del, inserted) =
+                            (*del as usize, utf16_len(&lines.join("\n")) as usize);
+                        assert!(
+                            edge(&old16, at)
+                                && edge(&old16, at + del)
+                                && edge(&new16, at)
+                                && edge(&new16, at + inserted),
+                            "{old:?} -> {new:?}: {span:?} cuts a line"
+                        );
+                        at += del;
+                    }
+                }
+            }
+        }
     }
 
     /// Edit distance by deletions and insertions, by dynamic programming.
@@ -1805,6 +2108,26 @@ mod tests {
         assert!(line_hunk_diff(&old, &new, DiffBudget::OffLock).is_some());
     }
 
+    /// A scalar diff is held to the budget's item count whatever its sides
+    /// hold, though each of these is a short edit script: under the lock an
+    /// empty side against 70,000 scalars is past it, and so are 2^16 + 1
+    /// scalars with one changed, while 2^16 are not.
+    #[test]
+    fn scalar_diff_gives_up_past_its_item_count() {
+        let many = "x".repeat(70_000);
+        assert!(!scalar_diff_fits("", &many, DiffBudget::UnderLock));
+        assert!(!scalar_diff_fits(&many, "", DiffBudget::UnderLock));
+        assert!(scalar_diff_fits("", &many, DiffBudget::OffLock));
+
+        let old = "y".repeat(1 << 15);
+        let new = format!("{}z", &old[1..]);
+        assert!(scalar_diff_fits(&old, &new, DiffBudget::UnderLock));
+        let longer = format!("{new}y");
+        assert!(!scalar_diff_fits(&old, &longer, DiffBudget::UnderLock));
+        assert!(scalar_diff_fits(&old, &longer, DiffBudget::OffLock));
+        assert!(scalar_diff_fits("abc", "abd", DiffBudget::UnderLock));
+    }
+
     /// One pair of the mapping fixture whose carry the mapping test pins by
     /// name.
     #[derive(Serialize)]
@@ -1816,7 +2139,7 @@ mod tests {
     }
 
     /// One generated pair of the mapping fixture: its texts, the change set
-    /// this crate sends for it, and its hunks as its blocks give them, which
+    /// the session logs for it, and its hunks as its blocks give them, which
     /// the mapping test reads instead of the change set's own spans.
     #[derive(Serialize)]
     struct MappingCase<'a> {
@@ -1826,10 +2149,18 @@ mod tests {
         hunks: &'a [OracleHunk],
     }
 
+    /// The change set the session logs when the disk turns `old` into `new`.
+    fn logged(old: &str, new: &str) -> ChangeSetJson {
+        synthetic_changes(old, new, DISK_CLIENT, DiffBudget::OffLock)
+    }
+
     /// The pairs and change sets the workspace app's mapping test reads
-    /// (`src/state/docSync.lineHunks.test.ts`). LF only: a CodeMirror
-    /// document reads a `\r` as a line break, and a page stops its live
-    /// session on a text that holds one.
+    /// (`src/state/docSync.lineHunks.test.ts`): 120 pairs of short lines, 60
+    /// of prose-length ones and 40 texts edited in place, each with the
+    /// change set the session logs, so a one-span fallback taken where the
+    /// hunks should be fails the mapping test. LF only: a CodeMirror document
+    /// reads a `\r` as a line break, and a page stops its live session on a
+    /// text that holds one.
     fn mapping_fixture() -> String {
         let hand: Vec<String> = HAND_CASES
             .iter()
@@ -1838,19 +2169,25 @@ mod tests {
                     name,
                     old,
                     new,
-                    changes: hunks_of(old, new),
+                    changes: logged(old, new),
                 };
                 serde_json::to_string(&case).expect("a case serializes")
             })
             .collect();
         let mut rng = Rng(0xf1c5_0000_1e57_cafe);
-        let cases: Vec<String> = (0..120)
-            .map(|_| {
-                let pair = unique_pair(&mut rng, false);
+        let kinds = std::iter::repeat_n(Some(SHORT), 120)
+            .chain(std::iter::repeat_n(Some(LONG), 60))
+            .chain(std::iter::repeat_n(None, 40));
+        let cases: Vec<String> = kinds
+            .map(|widths| {
+                let pair = match widths {
+                    Some(widths) => unique_pair(&mut rng, false, widths),
+                    None => edited_lines(&mut rng, false),
+                };
                 let case = MappingCase {
                     old: &pair.old,
                     new: &pair.new,
-                    changes: hunks_of(&pair.old, &pair.new),
+                    changes: logged(&pair.old, &pair.new),
                     hunks: &pair.hunks,
                 };
                 serde_json::to_string(&case).expect("a case serializes")
@@ -1883,10 +2220,10 @@ mod tests {
         }
     }
 
-    /// The fixture is what this crate's `line_hunk_diff` sends, so a
-    /// change to the hunks reaches the mapping test only through a fixture
-    /// someone recorded and reviewed. With `CHAN_RECORD_LINE_HUNKS=1` this
-    /// records it instead.
+    /// The fixture is what the session logs, so a change to the hunks or to
+    /// the rules that pick the one span reaches the mapping test only
+    /// through a fixture someone recorded and reviewed. With
+    /// `CHAN_RECORD_LINE_HUNKS=1` this records it instead.
     #[test]
     fn line_hunk_mapping_fixture_is_current() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))

@@ -80,7 +80,9 @@ use crate::self_writes::{
     WritePreconditions,
 };
 use crate::state::WorkspaceCell;
-use changes::{Applied, ApplyError, ChangeSetJson, DiffBudget, Section, UpdateJson};
+use changes::{
+    changeset_cost, Applied, ApplyError, ChangeSetJson, ChangedLines, DiffBudget, UpdateJson,
+};
 
 /// Update-log ring caps. Attached clients never need the log (their
 /// outboxes are lossless); it serves only `pull` requests and
@@ -94,10 +96,10 @@ const DOC_LOG_MAX_BYTES: usize = 256 * 1024;
 /// it diffs, so a session that keeps changing still takes the disk's text.
 const OFF_LOCK_ATTEMPTS: usize = 3;
 
-/// A change set of line hunks costs more of the log than the one span only
-/// when the lines between its hunks are shorter than the sections it spends
-/// on them. Past this multiple of the one span's cost the one span is
-/// logged.
+/// Line hunks and the one span over the same changed lines insert the same
+/// new lines, so the hunks cost more of the log only where the lines kept
+/// between them are shorter than the sections the hunks spend around them.
+/// Past this multiple of the one span's cost the one span is logged.
 const HUNKS_COST_FACTOR: usize = 2;
 
 /// Runs between a replacement's diff off the state lock and the commit that
@@ -203,34 +205,24 @@ struct LoggedUpdate {
     cost: usize,
 }
 
-/// Approximate wire bytes of a change set, for the log ring's byte
-/// cap. Exactness does not matter; the cap only bounds memory.
-fn changeset_cost(cs: &ChangeSetJson) -> usize {
-    cs.sections
-        .iter()
-        .map(|s| match s {
-            Section::Retain(_) => 8,
-            Section::Edit { lines, .. } => 8 + lines.iter().map(|l| l.len() + 4).sum::<usize>(),
-        })
-        .sum()
-}
-
 /// The update that turns `old` into `new` for `client_id`: its line hunks
-/// (`changes::line_hunk_diff`) when the diff fits `budget`, they cost at
-/// most `HUNKS_COST_FACTOR` times the one span (`changes::replace_diff`),
-/// and the log holds them whenever it holds the one span; otherwise the one
-/// span. An update the log cannot hold evicts itself and every update before
-/// it, and a client one version behind then needs a snapshot.
+/// (`ChangedLines::hunks`) when the diff fits `budget`, they cost at most
+/// `HUNKS_COST_FACTOR` times the one span over the same changed lines
+/// (`ChangedLines::span`), and the log holds them whenever it holds the one
+/// span; otherwise that one span. Both replace whole lines. The span's cost
+/// is counted without building it, so it is built only when it is the
+/// update. An update the log cannot hold evicts itself and every update
+/// before it, and a client one version behind then needs a snapshot.
 fn synthetic_changes(old: &str, new: &str, client_id: &str, budget: DiffBudget) -> ChangeSetJson {
-    let span = changes::replace_diff(old, new);
-    let Some(hunks) = changes::line_hunk_diff(old, new, budget) else {
-        return span;
+    let lines = ChangedLines::of(old, new);
+    let Some(hunks) = lines.hunks(budget) else {
+        return lines.span();
     };
-    let (hunks_cost, span_cost) = (changeset_cost(&hunks), changeset_cost(&span));
+    let (hunks_cost, span_cost) = (changeset_cost(&hunks), lines.span_cost());
     let fits_log = |cost: usize| cost + client_id.len() <= DOC_LOG_MAX_BYTES;
     if hunks_cost > HUNKS_COST_FACTOR * span_cost || (!fits_log(hunks_cost) && fits_log(span_cost))
     {
-        span
+        lines.span()
     } else {
         hunks
     }
@@ -297,25 +289,27 @@ impl MergedText {
 
 /// How `disk` folds into the authority: a clean session adopts it, and a
 /// dirty one, whose last durable text is `dirty_baseline`, takes the
-/// three-way merge within `budget` or, on overlapping edits or past the
-/// budget, the conflict.
+/// three-way merge within `merge` or, on overlapping edits or past that
+/// budget, the conflict. The update that turns the authority into what it
+/// takes is diffed within `diff`.
 fn plan_disk_fold(
     authority: &str,
     disk: &str,
     dirty_baseline: Option<&str>,
-    budget: DiffBudget,
+    merge: DiffBudget,
+    diff: DiffBudget,
 ) -> DiskFold {
     match dirty_baseline {
         Some(baseline) if disk != authority => {
-            match merge_text_snapshots(baseline, authority, disk, budget) {
+            match merge_text_snapshots(baseline, authority, disk, merge) {
                 Some(merged) => {
-                    DiskFold::Merged(MergedText::new(authority, normalize_lf(merged), budget))
+                    DiskFold::Merged(MergedText::new(authority, normalize_lf(merged), diff))
                 }
                 None => DiskFold::Conflict,
             }
         }
         _ => DiskFold::Adopt(
-            (disk != authority).then(|| synthetic_changes(authority, disk, DISK_CLIENT, budget)),
+            (disk != authority).then(|| synthetic_changes(authority, disk, DISK_CLIENT, diff)),
         ),
     }
 }
@@ -512,10 +506,8 @@ fn merge_text_snapshots(
     if changed_scalars > SCALAR_MERGE_MAX_CHANGED_SCALARS {
         return None;
     }
-    let scalars = |text: &str| text.chars().collect::<Vec<char>>();
-    let ancestor_scalars = scalars(ancestor_core);
-    if !changes::sequence_diff_fits(&ancestor_scalars, &scalars(authority_core), budget)
-        || !changes::sequence_diff_fits(&ancestor_scalars, &scalars(disk_core), budget)
+    if !changes::scalar_diff_fits(ancestor_core, authority_core, budget)
+        || !changes::scalar_diff_fits(ancestor_core, disk_core, budget)
     {
         return None;
     }
@@ -1227,6 +1219,7 @@ impl DocSession {
                 &disk,
                 dirty_baseline.as_deref(),
                 DiffBudget::OffLock,
+                DiffBudget::OffLock,
             )
         })
         .await
@@ -1380,8 +1373,12 @@ impl DocSession {
     /// The fold is planned off the state lock (the merge and the update's
     /// diff) and committed under it while the session still holds what it
     /// was planned from; otherwise it is planned again, and after
-    /// `OFF_LOCK_ATTEMPTS` lost races it is planned under the lock within the
-    /// budget the lock allows.
+    /// `OFF_LOCK_ATTEMPTS` lost races it is planned under the lock: the merge
+    /// within the budget off it, paid once, so edits that merge off the lock
+    /// still merge, and the update's diff within the budget under it, past
+    /// which the update is one span.
+    ///
+    /// The caller holds `io_lock` throughout, every attempt included.
     ///
     /// `disk_verbatim` says whether `disk_text` is byte-for-byte what the file
     /// holds. The reconciler normalizes at the read, so only the reader knows;
@@ -1404,6 +1401,7 @@ impl DocSession {
                         &st.text,
                         &disk_text,
                         dirty_baseline,
+                        DiffBudget::OffLock,
                         DiffBudget::UnderLock,
                     )),
                     _ => None,
@@ -3041,6 +3039,7 @@ pub(crate) async fn characterization_http_trace(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use changes::Section;
     use serde_json::{json, Value};
     use tempfile::TempDir;
 
@@ -3659,6 +3658,130 @@ mod tests {
         );
     }
 
+    /// A dirty fold that loses the race on every attempt off the lock still
+    /// merges edits that do not overlap: the merge under the lock runs within
+    /// the budget off it, paid once. Its 40,000 lines a text are past the
+    /// budget a diff under the lock gets.
+    #[tokio::test]
+    async fn a_dirty_fold_that_keeps_losing_the_race_still_merges() {
+        let ancestor: String = (0..40_000).map(|i| format!("line {i}\n")).collect();
+        let fx = fixture(&[("a.md", ancestor.as_str())]);
+        let (ha, mut rx) = attach(&fx, "a.md", "w1", None).await;
+        drain(&mut rx);
+        let local = ancestor.replacen("line 1\n", "line one\n", 1);
+        ha.session().apply_replace("c1", &local).unwrap();
+        drain(&mut rx);
+        let raced = local.clone();
+        let (runs, probe) = counting_probe(move |session, run| {
+            let top = "p\n".repeat(run + 1);
+            session
+                .apply_replace("peer", &format!("{top}{raced}"))
+                .unwrap();
+        });
+        on_off_lock_diff(ha.session(), probe);
+
+        let disk = ancestor.replacen("line 39998\n", "line 39998 disk\n", 1);
+        fx.external_write("a.md", &disk);
+        let stat = fx.workspace.stat("a.md").unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(60),
+            ha.session().merge_disk(disk, &stat, true),
+        )
+        .await
+        .expect("the fold settles");
+        assert_eq!(runs.load(Ordering::SeqCst), OFF_LOCK_ATTEMPTS);
+        let top = "p\n".repeat(OFF_LOCK_ATTEMPTS);
+        let merged = format!(
+            "{top}{}",
+            local.replacen("line 39998\n", "line 39998 disk\n", 1)
+        );
+        {
+            let st = ha.session().lock_state();
+            assert!(
+                !matches!(st.session_state, SessionState::Conflicted(_)),
+                "edits that do not overlap became a conflict"
+            );
+            assert!(st.text == merged, "the authority is not the merge");
+        }
+        let frames = drain(&mut rx);
+        let last = frames.last().expect("frames");
+        assert_eq!(last["updates"][0]["clientID"], "$disk");
+        let before = merged.find("line 39998 disk\n").unwrap();
+        assert_eq!(
+            last["updates"][0]["changes"],
+            json!([before, [11, "line 39998 disk", ""], 11])
+        );
+    }
+
+    /// A dirty fold merged under the lock after losing every race off it
+    /// diffs its update within the budget under the lock: the disk changed
+    /// every other line of 3,000, which merges within the budget off the
+    /// lock but is past the one under it, so the update is one span over the
+    /// changed lines.
+    #[tokio::test]
+    async fn a_dirty_fold_that_keeps_losing_the_race_diffs_its_update_under_the_lock() {
+        let ancestor: String = (0..3000).map(|i| format!("line {i}\n")).collect();
+        let fx = fixture(&[("a.md", ancestor.as_str())]);
+        let (ha, mut rx) = attach(&fx, "a.md", "w1", None).await;
+        drain(&mut rx);
+        let local = ancestor.replacen("line 1\n", "line one\n", 1);
+        ha.session().apply_replace("c1", &local).unwrap();
+        drain(&mut rx);
+        let raced = local.clone();
+        let (runs, probe) = counting_probe(move |session, run| {
+            let top = "p\n".repeat(run + 1);
+            session
+                .apply_replace("peer", &format!("{top}{raced}"))
+                .unwrap();
+        });
+        on_off_lock_diff(ha.session(), probe);
+
+        let disk_line = |i: usize, line: &str| {
+            if i >= 4 && i.is_multiple_of(2) {
+                format!("LINE {i}\n")
+            } else {
+                line.to_owned()
+            }
+        };
+        let disk: String = (0..3000)
+            .map(|i| disk_line(i, &format!("line {i}\n")))
+            .collect();
+        fx.external_write("a.md", &disk);
+        let stat = fx.workspace.stat("a.md").unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(60),
+            ha.session().merge_disk(disk, &stat, true),
+        )
+        .await
+        .expect("the fold settles");
+        assert_eq!(runs.load(Ordering::SeqCst), OFF_LOCK_ATTEMPTS);
+        let top = "p\n".repeat(OFF_LOCK_ATTEMPTS);
+        let authority = format!("{top}{local}");
+        let merged: String = top.clone()
+            + &local
+                .split_inclusive('\n')
+                .enumerate()
+                .map(|(i, line)| disk_line(i, line))
+                .collect::<String>();
+        {
+            let st = ha.session().lock_state();
+            assert!(
+                !matches!(st.session_state, SessionState::Conflicted(_)),
+                "edits that do not overlap became a conflict"
+            );
+            assert!(st.text == merged, "the authority is not the merge");
+        }
+        let frames = drain(&mut rx);
+        let last = frames.last().expect("frames");
+        assert_eq!(last["updates"][0]["clientID"], "$disk");
+        let head = merged.find("LINE 4\n").unwrap();
+        let tail = "line 2999\n".len();
+        assert_eq!(
+            last["updates"][0]["changes"],
+            serde_json::to_value(one_span_of_lines(&authority, &merged, head, tail)).unwrap()
+        );
+    }
+
     /// A reload whose authority moves while it diffs diffs again, so the
     /// update it logs turns the text the session then holds into the disk's.
     #[tokio::test]
@@ -3750,7 +3873,32 @@ mod tests {
             (0, 1),
             "the update evicted itself from the log"
         );
-        assert_eq!(st.log[0].changes, changes::replace_diff(&old, &new));
+        assert_eq!(st.log[0].changes, one_span_of_lines(&old, &new, 0, 1));
+    }
+
+    /// `old -> new` as one replaced span over everything between their first
+    /// `head` bytes and last `tail` bytes, which the caller built as whole
+    /// lines alike in both texts.
+    fn one_span_of_lines(old: &str, new: &str, head: usize, tail: usize) -> ChangeSetJson {
+        let mut sections = Vec::new();
+        if head > 0 {
+            sections.push(Section::Retain(changes::utf16_len(&old[..head])));
+        }
+        let lines = &new[head..new.len() - tail];
+        sections.push(Section::Edit {
+            del: changes::utf16_len(&old[head..old.len() - tail]),
+            lines: if lines.is_empty() {
+                Vec::new()
+            } else {
+                lines.split('\n').map(str::to_owned).collect()
+            },
+        });
+        if tail > 0 {
+            sections.push(Section::Retain(changes::utf16_len(
+                &old[old.len() - tail..],
+            )));
+        }
+        ChangeSetJson { sections }
     }
 
     #[test]
@@ -3764,14 +3912,33 @@ mod tests {
             hunks
         );
 
+        // Only the closing blank line is alike at either end.
         let (old, new) = log_sized_pair(690);
         let hunks = changes::line_hunk_diff(&old, &new, DiffBudget::OffLock).unwrap();
-        let span = changes::replace_diff(&old, &new);
+        let span = one_span_of_lines(&old, &new, 0, 1);
         assert!(changeset_cost(&hunks) + author.len() > DOC_LOG_MAX_BYTES);
         assert!(changeset_cost(&span) + author.len() <= DOC_LOG_MAX_BYTES);
         assert_eq!(
             synthetic_changes(&old, &new, author, DiffBudget::OffLock),
             span
+        );
+    }
+
+    /// Past the diff's budget the update is one span over the changed lines,
+    /// whole: a line the writer edited in place and 9,000 lines it added
+    /// after it, which put the edit distance past what the pass measures.
+    #[test]
+    fn synthetic_changes_are_one_span_of_whole_lines_past_the_budget() {
+        let added: String = (0..9000).map(|i| format!("n{i}\n")).collect();
+        let old = "keep\nthe quick fox\nend\n";
+        let new = format!("keep\nthe quick brown fox\n{added}end\n");
+        assert_eq!(
+            changes::line_hunk_diff(old, &new, DiffBudget::OffLock),
+            None
+        );
+        assert_eq!(
+            synthetic_changes(old, &new, DISK_CLIENT, DiffBudget::OffLock),
+            one_span_of_lines(old, &new, 5, 4)
         );
     }
 
@@ -3786,13 +3953,14 @@ mod tests {
     #[test]
     fn synthetic_changes_are_one_span_past_twice_its_cost() {
         // As hunks each deletion costs 16 bytes with the retain after it;
-        // the one span inserts each kept line instead, at 4 bytes more than
-        // its length. With 4-character lines the hunks cost just under
-        // twice the span, with 3-character lines just over.
+        // the one span over the changed lines, all but the last kept line,
+        // inserts each of those kept lines instead, at 4 bytes more than its
+        // length. With 4-character lines the hunks cost just under twice the
+        // span, with 3-character lines just over.
         let (old, new) = deletions_between(100, 4);
         let hunks = changes::line_hunk_diff(&old, &new, DiffBudget::OffLock).unwrap();
-        let span = changes::replace_diff(&old, &new);
-        assert_eq!((changeset_cost(&hunks), changeset_cost(&span)), (1600, 808));
+        let span = one_span_of_lines(&old, &new, 0, 5);
+        assert_eq!((changeset_cost(&hunks), changeset_cost(&span)), (1600, 812));
         assert_eq!(
             synthetic_changes(&old, &new, DISK_CLIENT, DiffBudget::OffLock),
             hunks
@@ -3800,8 +3968,8 @@ mod tests {
 
         let (old, new) = deletions_between(100, 3);
         let hunks = changes::line_hunk_diff(&old, &new, DiffBudget::OffLock).unwrap();
-        let span = changes::replace_diff(&old, &new);
-        assert_eq!((changeset_cost(&hunks), changeset_cost(&span)), (1600, 709));
+        let span = one_span_of_lines(&old, &new, 0, 4);
+        assert_eq!((changeset_cost(&hunks), changeset_cost(&span)), (1600, 713));
         assert_eq!(
             synthetic_changes(&old, &new, DISK_CLIENT, DiffBudget::OffLock),
             span
@@ -3850,6 +4018,40 @@ mod tests {
         assert_eq!(
             merge_text_snapshots(&ancestor, &authority, &disk, DiffBudget::OffLock),
             Some(line(true, true))
+        );
+        assert_eq!(
+            merge_text_snapshots(&ancestor, &authority, &disk, DiffBudget::UnderLock),
+            None
+        );
+    }
+
+    /// The scalar pass is held to the budget's item count: one line of
+    /// 85,000 scalars, its first rewritten on one side and its last on the
+    /// other, merges off the lock, but each of its scalar diffs reads 170,000
+    /// scalars, past what a diff under the lock may.
+    #[test]
+    fn merge_text_snapshots_holds_the_scalar_pass_to_the_budget() {
+        let scalars: Vec<char> = (0..85_000)
+            .map(|i| char::from_u32(0x4e00 + i % 20_000).unwrap())
+            .collect();
+        let text = |first: Option<char>, last: Option<char>| -> String {
+            let mut text = scalars.clone();
+            if let Some(first) = first {
+                text[0] = first;
+            }
+            if let Some(last) = last {
+                text[84_999] = last;
+            }
+            text.into_iter().collect()
+        };
+        let (ancestor, authority, disk) = (
+            text(None, None),
+            text(Some('A'), None),
+            text(None, Some('D')),
+        );
+        assert_eq!(
+            merge_text_snapshots(&ancestor, &authority, &disk, DiffBudget::OffLock),
+            Some(text(Some('A'), Some('D')))
         );
         assert_eq!(
             merge_text_snapshots(&ancestor, &authority, &disk, DiffBudget::UnderLock),
