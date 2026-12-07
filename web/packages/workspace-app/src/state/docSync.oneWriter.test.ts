@@ -7161,6 +7161,18 @@ const SESSION_ENDS: [name: string, end: (f: Fixture) => Promise<void>][] = [
 ];
 
 describe("a cancel of Hybrid Nav keeps the text the person sees", () => {
+  // The test hook leaves nothing of the sessions it ends: a test that resets
+  // them while the mode is up leaves no carry for a later tab of the same id.
+  test("the sessions reset while the mode is up, Z typed before: Escape gives the layout's copy nothing the reset forgot", async () => {
+    const f = await twoWindows();
+    enterPaneMode();
+    append(f.view, "Z"); await micro();
+    const typed = drafted().content;
+    resetDocSyncForTests();
+    cancelPaneMode();
+    expect({ typed, tab: writer().content }).toEqual({ typed: "helloZ", tab: "hello" });
+  });
+
   test("another writer's edit heard while the mode is up, then Escape: the tab keeps that edit under the base named for it, the editor has nothing to apply, and nothing is pushed, so the server and the other writer keep it", async () => {
     const f = await twoWindows();
     enterPaneMode();

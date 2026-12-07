@@ -3139,6 +3139,8 @@ export function resetDocSyncForTests(): void {
   for (const s of [...registry.values()]) s.release({ immediate: true });
   registry.clear();
   writtenBeforeLoss.clear();
+  // After the releases, which record a session that ends during Hybrid Nav.
+  carriedAtPaneModeEnd.clear();
   serverSupportsDocSync = null;
 }
 
