@@ -11032,6 +11032,42 @@ mod tests {
         );
     }
 
+    /// The same for the text a classic write gave the session through the
+    /// files route, which commits its own update after its off-lock diff: no
+    /// record holds it until the write that follows records it, and a close
+    /// with no workspace to write a record to keeps the session.
+    #[tokio::test]
+    async fn a_classic_writes_text_is_kept_by_a_close_until_a_record_holds_it() {
+        let fx = fixture(&[("a.md", "hello")]);
+        let (handle, mut frames) = attach(&fx, "a.md", "w1", None).await;
+        drain(&mut frames);
+        let session = handle.session();
+        let outcome = session
+            .apply_http_replace(
+                "$http",
+                "replaced",
+                current_preconditions(session),
+                &Freezes::default(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(outcome, HttpReplaceOutcome::Applied),
+            "fixture: the write was taken"
+        );
+        let _closed = fx
+            .registry
+            .close_all("shutdown", None, &fx.self_writes)
+            .await;
+        assert_eq!(
+            fx.registry
+                .get("a.md")
+                .map(|session| session.http_read_view().content),
+            Some("replaced".to_string()),
+            "the close let go of text no record holds"
+        );
+    }
+
     /// The close a test drives: one that keeps a session whose text it
     /// could not keep otherwise.
     async fn close_keeping(fx: &Fixture) -> ClosedSessions {
