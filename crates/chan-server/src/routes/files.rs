@@ -8334,12 +8334,9 @@ pub async fn api_delete_file(
                 .into(),
         );
     }
-    // chan-workspace's Workspace::remove handles files and EMPTY directories.
-    // Recursive deletion of a non-empty directory is a deliberate
-    // foot-gun guard; supporting it here would require either a new
-    // chan-workspace API (`Workspace::remove_recursive`) or a server-side walk
-    // that issues per-leaf removes. Tracked for a follow-up; current
-    // behavior is "error out, frontend resolves the leaves itself".
+    // chan-workspace's Workspace::remove moves a regular file, or a directory
+    // with everything under it, to the workspace's trash, where it can be
+    // restored, and refuses symlinks and other special files.
     let workspace = match state.try_workspace() {
         Ok(workspace) => workspace,
         Err(e) => return err_state(&e),
