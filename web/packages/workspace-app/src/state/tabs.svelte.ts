@@ -7231,22 +7231,47 @@ export async function reloadConflictedTab(): Promise<void> {
         return;
       }
       notify(`Reload failed: ${(e as Error).message}`);
-      askConflictAgain(asked, path);
+      await askConflictAgain(asked, path);
     }
     return;
   }
   await loadTabContent(found.tab.id, found.tab.path);
 }
 
-/// Open again a conflict's question whose resolution failed: the dialog
-/// closed at the click, and the server still holds the conflict. Only
-/// while the tab is at the path the question was for and no other question
-/// opened meanwhile.
-function askConflictAgain(asked: ConflictEntry, path: string): void {
+/// Open again a conflict's question whose resolution the server refused: the
+/// dialog closed at the click, and nothing was resolved. The question named
+/// what the refusal that opened it found, and the server's refusal says that
+/// may not be what holds the path now: a session that holds no file time
+/// refuses a write that names only its version over a file another program
+/// put at the path as the disk's conflict, and refuses to resolve one until
+/// the watcher has told it of that file. Asked again as it was, the question
+/// would send the same request over the same state. The page reads the path
+/// once and asks with what that read names (the file's time, the session's
+/// version and object, whether a session holds a disk conflict), so each
+/// answer is to the state the server reports. A read that fails asks
+/// nothing, and the status line says so; the tab keeps its text either way.
+/// Only while the tab is at the path the question was for and no other
+/// question opened meanwhile.
+async function askConflictAgain(asked: ConflictEntry, path: string): Promise<void> {
   if (conflictDialog.open || asked.tabId === null) return;
+  let read: FileResponse;
+  try {
+    read = await api.read(path);
+  } catch (e) {
+    notify(`${path} could not be read to ask again: ${(e as Error).message}. The tab keeps its text.`);
+    return;
+  }
+  if (conflictDialog.open) return;
   const live = liveFileTabById(asked.tabId);
   if (!live || live.path !== path) return;
-  showConflict(asked);
+  showConflict({
+    ...asked,
+    currentMtime: read.mtime ?? null,
+    currentMtimeNs: read.mtime_ns ?? null,
+    currentAuthorityVersion: read.authority_version ?? null,
+    currentAuthorityEpoch: read.authority_epoch ?? null,
+    diskConflicted: read.disk_conflicted ?? false,
+  });
 }
 
 /// Resolve a live-session conflict explicitly, or adopt the
@@ -7283,7 +7308,7 @@ export async function overwriteConflictedTab(): Promise<void> {
       // made (no answer in time), nor where no session holds the path
       // (404): there is no server text to overwrite with, and the tab's next
       // save meets the file.
-      if (uncertain === null && !(e instanceof ApiError && e.status === 404)) askConflictAgain(asked, path);
+      if (uncertain === null && !(e instanceof ApiError && e.status === 404)) await askConflictAgain(asked, path);
     }
     return;
   }

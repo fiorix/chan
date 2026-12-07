@@ -17,7 +17,8 @@
 // file's time is refused, not replaced, and so does a write that holds a
 // live session's version and no file time, which does not create only. A
 // save's answer is the tab's only while the tab is at the path the save
-// wrote.
+// wrote. A resolution of a session's disk conflict the server refuses asks
+// again with what a fresh read of the path names.
 //
 // The fetch answers as the files route's disk path judges a write: a body
 // equal to the file is taken; then create-only refuses a file that is there,
@@ -105,7 +106,18 @@ let tokenless = false;
 /// Its reads and refusals name the version and that time, and it judges a
 /// write as chan-server's session path does. `file` stands for its text,
 /// unless `text` holds text it took and could not write to the file.
-let session: { version: number; epoch: string; token: string | null; text?: string } | null = null;
+/// `conflict` is a file the session holds as a disk conflict: its reads say
+/// so, and it refuses every write, naming that file's time.
+let session: { version: number; epoch: string; token: string | null; text?: string; conflict?: ServedFile } | null = null;
+/// A regular file another program put at the path of a session that holds
+/// no file time, which the watcher has not folded into the session yet
+/// (`fold`): the session's text is still `file`'s.
+let unfolded: ServedFile | null = null;
+/// The next resolution is refused with this status, as chan-server answers
+/// one while the workspace's editors are frozen (503).
+let resolveRefusal: number | null = null;
+/// Every request, in order: `read`, `write`, `resolve <action>`.
+let requests: string[] = [];
 /// The live session takes the next write it lets through and cannot write
 /// the file: it holds the write's text at the next version and answers 503
 /// `write_unflushed` naming that version and its object, and the file keeps
@@ -139,9 +151,12 @@ function read(stream: boolean): Response {
   const mtime = mtimeNs === null ? null : 1;
   const authority = session === null ? {} : { authority_version: session.version, authority_epoch: session.epoch };
   const content = session?.text ?? file.text;
-  if (!stream) return json(200, { path: PATH, content, mtime, mtime_ns: mtimeNs, writable: true, ...authority });
+  // A live session in conflict with the disk says so on its reads.
+  const conflicted = conflictedOnServer || session?.conflict !== undefined;
+  const fields = { mtime, mtime_ns: mtimeNs, writable: true, disk_conflicted: conflicted, ...authority };
+  if (!stream) return json(200, { path: PATH, content, ...fields });
   const frames = [
-    { type: "meta", path: PATH, size: content.length, mtime, mtime_ns: mtimeNs, writable: true, ...authority },
+    { type: "meta", path: PATH, size: content.length, ...fields },
     { type: "chunk", content, bytes: content.length },
     { type: "done" },
   ];
@@ -157,10 +172,15 @@ function read(stream: boolean): Response {
 /// session that holds none has none for a write to name, so a write that
 /// names a time is the conflict, one that names this object is judged by its
 /// version alone, and one that names no object misses its precondition, as
-/// its version could be another object's. A write taken is flushed, so the
-/// answer names the file's new time, which the session holds from then on;
-/// one whose flush fails (`unflushedNextPut`) is held at the next version and
-/// answered 503 `write_unflushed`.
+/// its version could be another object's. A write the version alone decides
+/// is held against what the route found at the path, under the path's lock:
+/// a regular file another program put there that the session has not met yet
+/// (`unfolded`) refuses it as the disk's conflict, naming that file's time
+/// and the session's version, and the session takes nothing. A write taken
+/// is flushed, so the answer names the file's new time, which the session
+/// holds from then on; one whose flush fails (`unflushedNextPut`) is held at
+/// the next version and answered 503 `write_unflushed`. A session in
+/// conflict with the disk refuses every write first, an equal one too.
 function sessionWrite(put: Put, version: string | null, epoch: string | null): Response {
   const held = session!;
   const answer = () => json(200, {
@@ -169,7 +189,23 @@ function sessionWrite(put: Put, version: string | null, epoch: string | null): R
     authority_version: held.version,
     authority_epoch: held.epoch,
   });
+  const diskConflict = (on: ServedFile) => json(409, {
+    error: "file changed on disk since it was read",
+    code: "write_conflict",
+    current_mtime: 1,
+    current_mtime_ns: on.token,
+    current_authority_version: held.version,
+    current_authority_epoch: held.epoch,
+    disk_conflicted: true,
+  });
+  if (held.conflict !== undefined) return diskConflict(held.conflict);
   const text = held.text ?? file?.text ?? null;
+  // chan-server takes an equal or a base-hash write into such a session and
+  // its flush then meets the file: not modeled here, so a test that sends
+  // one fails loudly instead of meeting a made-up answer.
+  if (unfolded !== null && put.ifAbsent === null && (put.base !== null || put.body === text || held.token !== null)) {
+    throw new Error("the fake does not model this write over a file the session has not met");
+  }
   if (text !== null && put.body === text) return answer();
   const refuse = (status = 409) => json(status, {
     error: "file changed on disk since it was read",
@@ -191,6 +227,7 @@ function sessionWrite(put: Put, version: string | null, epoch: string | null): R
     if (held.token === null) {
       if (put.token !== null) return refuse();
       if (epoch === null) return refuse(428);
+      if (unfolded !== null) return diskConflict(unfolded);
     } else {
       if (put.token === null) return refuse(428);
       if (put.token !== held.token) return refuse();
@@ -238,10 +275,47 @@ function take(put: Put): Response {
   return tokenless ? json(200, { mtime: null, mtime_ns: null }) : json(200, { mtime: 1, mtime_ns: file.token });
 }
 
+/// The resolve route of a live session's disk conflict, as chan-server
+/// answers it. No session holds the path: 404. Refused while the editors are
+/// frozen (`resolveRefusal`). Overwrite resolves only a conflict the session
+/// holds, and is otherwise refused (409), as it is for a file the session has
+/// not met yet; it writes the session's text over that file. Reload is not
+/// modeled. The answer is the session's read after it.
+function resolve(action: string): Response {
+  const held = session;
+  if (held === null) return json(404, { error: "path has no live document or scene session" });
+  if (resolveRefusal !== null) {
+    const status = resolveRefusal;
+    resolveRefusal = null;
+    return json(status, { error: "the workspace is closing or being reset, so the resolution was not applied; retry once it is open" });
+  }
+  if (action !== "overwrite") throw new Error(`the fake does not model a resolution's ${action}`);
+  if (held.conflict === undefined) return json(409, { error: "document session conflict could not be resolved" });
+  const text = held.text ?? file?.text ?? "";
+  file = { text, token: String(Number(held.conflict.token) + 1) };
+  held.token = file.token;
+  delete held.conflict;
+  delete held.text;
+  return read(false);
+}
+
+/// The watcher tells the session of the file another program put at its
+/// path: the session holds it as a disk conflict, since its text differs.
+function fold(): void {
+  session!.conflict = unfolded!;
+  unfolded = null;
+}
+
 function serve(): void {
   vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
     const url = new URL(String(input), window.location.origin);
+    if (url.pathname === "/api/session-conflicts/resolve") {
+      const { action } = JSON.parse(String(init?.body ?? "{}")) as { action: string };
+      requests.push(`resolve ${action}`);
+      return resolve(action);
+    }
     if (!url.pathname.startsWith("/api/fs/")) return json(200, {});
+    requests.push((init?.method ?? "GET") === "GET" ? "read" : init?.method === "DELETE" ? "delete" : "write");
     if ((init?.method ?? "GET") === "GET") {
       const answer = read(url.searchParams.get("stream") === "1");
       const then = afterRead;
@@ -326,6 +400,9 @@ beforeEach(() => {
   tokenless = false;
   session = null;
   unflushedNextPut = false;
+  unfolded = null;
+  resolveRefusal = null;
+  requests = [];
   versions = [];
   epochs = [];
   deletes = [];
@@ -1473,6 +1550,24 @@ describe("a resolution of a session's disk conflict that fails", () => {
       .toEqual({ open: true, tab: TAB, disk: true, text: "mine" });
   });
 
+  test.each([
+    ["Reload", reloadConflictedTab],
+    ["Overwrite", overwriteConflictedTab],
+  ] as const)("answered 503 to %s, and the read that would ask again fails: nothing is asked, the status line says so, and the tab keeps its text", async (_choice, choose) => {
+    const notes: string[] = [];
+    setNotifyHandler((msg) => notes.push(msg));
+    try {
+      await refusedInConflict();
+      vi.spyOn(api, "resolveSessionConflict").mockRejectedValue(new ApiError(503, "the workspace is closing"));
+      file = null;
+      await choose();
+      expect({ open: conflictDialog.open, text: readTab(TAB)!.content, said: notes.at(-1)?.startsWith(`${PATH} could not be read to ask again:`) })
+        .toEqual({ open: false, text: "mine", said: true });
+    } finally {
+      setNotifyHandler(() => {});
+    }
+  });
+
   test("Reload answered 404, as where no session holds the path: the tab reads the file", async () => {
     await refusedInConflict();
     vi.spyOn(api, "resolveSessionConflict").mockRejectedValue(new ApiError(404, `not found: ${PATH}`));
@@ -1481,6 +1576,77 @@ describe("a resolution of a session's disk conflict that fails", () => {
     const t = readTab(TAB)!;
     expect({ open: conflictDialog.open, text: t.content, saved: t.saved, token: t.savedMtimeNs })
       .toEqual({ open: false, text: "on disk", saved: "on disk", token: "150" });
+  });
+});
+
+describe("a write a session that holds no file time judges by its version, over a file another program put at the path", () => {
+  const CLOSED = { open: false, tab: null, current: null };
+
+  /// The question open for the tab, with what it names.
+  function question() {
+    return { ...prompt(), version: conflictDialog.currentAuthorityVersion, epoch: conflictDialog.currentAuthorityEpoch,
+      disk: conflictDialog.diskConflicted };
+  }
+
+  /// A tab that never read the file saves into a live session that holds the
+  /// path with no file time, which refuses the create-only write naming its
+  /// version; another program then puts a file at the path, which the watcher
+  /// has not folded into the session, and the tab's Overwrite names that
+  /// version and object and nothing of the file.
+  async function refusedOverAnotherFile() {
+    file = { text: "server", token: "100" };
+    session = { version: 3, epoch: "object-1", token: null };
+    resetLayout([fileTab({ id: TAB, path: PATH, mode: "source", content: TYPED, saved: "", savedMtime: null })]);
+    await saveTab(readTab(TAB)!);
+    unfolded = { text: "theirs", token: "300" };
+    await overwriteConflictedTab();
+    const t = readTab(TAB)!;
+    return { ...question(), content: t.content, unsaved: isDirty(t), session: { text: file.text, version: session.version },
+      file: unfolded.text };
+  }
+  const REFUSED = {
+    open: true, tab: TAB, current: "300", version: 3, epoch: "object-1", disk: true,
+    content: TYPED, unsaved: true, session: { text: "server", version: 3 }, file: "theirs",
+  };
+
+  test("the write is refused as the disk's conflict and the tab keeps its text and asks; Overwrite through the resolve route, refused until the session meets that file, reads the path once and asks with what it names, sending nothing again unasked, and once the session holds the file as its conflict the question's answers resolve it", async () => {
+    const refused = await refusedOverAnotherFile();
+    requests = [];
+    await overwriteConflictedTab();
+    const asked = { ...question(), content: readTab(TAB)!.content, unsaved: isDirty(readTab(TAB)!), requests: [...requests] };
+    // The watcher tells the session of the file: it holds it as a disk
+    // conflict, and the person answers the question the read asked.
+    fold();
+    requests = [];
+    await overwriteConflictedTab();
+    const met = { ...question(), requests: [...requests] };
+    requests = [];
+    await overwriteConflictedTab();
+    const t = readTab(TAB)!;
+
+    expect({ refused, asked, met, resolved: { ...prompt(), requests, file: file?.text, conflicted: t.diskConflicted === true,
+      content: t.content, unsaved: isDirty(t) } }).toEqual({
+      refused: REFUSED,
+      asked: { open: true, tab: TAB, current: null, version: 3, epoch: "object-1", disk: false, content: TYPED, unsaved: true,
+        requests: ["resolve overwrite", "read"] },
+      met: { open: true, tab: TAB, current: "300", version: 3, epoch: "object-1", disk: true, requests: ["write"] },
+      resolved: { ...CLOSED, requests: ["resolve overwrite"], file: "server", conflicted: false, content: TYPED,
+        unsaved: true },
+    });
+  });
+
+  test("Reload through the resolve route, refused while the editors are frozen (503): it reads the path once and asks with what that read names, and the tab keeps its text", async () => {
+    const refused = await refusedOverAnotherFile();
+    requests = [];
+    resolveRefusal = 503;
+    await reloadConflictedTab();
+
+    expect({ refused, asked: { ...question(), requests, content: readTab(TAB)!.content, unsaved: isDirty(readTab(TAB)!) } })
+      .toEqual({
+        refused: REFUSED,
+        asked: { open: true, tab: TAB, current: null, version: 3, epoch: "object-1", disk: false, requests: ["resolve reload", "read"],
+          content: TYPED, unsaved: true },
+      });
   });
 });
 
