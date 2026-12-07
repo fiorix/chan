@@ -96,6 +96,7 @@ import {
   markTabFileMissing,
   noteSavedStat,
   registerLiveSessionKind,
+  registerPaneModeCancelCarry,
   registerPaneModeSettledSink,
   setTabDocState,
   showFirstAttachConflict,
@@ -471,6 +472,23 @@ type FlushWaiter = {
 
 const registry = new Map<string, DocSession>();
 
+/// The copy of tab `tabId` the app shows: the draft's while Hybrid Nav is up,
+/// the layout's otherwise, or null where neither holds it.
+function shownCopy(tabId: string): FileTab | null {
+  for (const node of Object.values(activeLayout().nodes)) {
+    if (node.kind !== "leaf") continue;
+    for (const t of allPaneTabs(node)) if (t.kind === "file" && t.id === tabId) return t;
+  }
+  return null;
+}
+
+/// The tabs whose base a session named on the layout's copy while Hybrid Nav
+/// was up, for the draft's text: the layout's copy then holds a base its own
+/// text may not descend from, until the mode's end gives it the draft's text.
+/// Kept by tab id, since the session that named it can end and leave the
+/// registry before the mode does.
+const namedDuringPaneMode = new Set<string>();
+
 let nextSessionToken = 0;
 
 export class DocSession {
@@ -506,11 +524,7 @@ export class DocSession {
   /// the base the tab names) onto `tab`, which the commit carries onto the
   /// draft's copy.
   private get shownTab(): FileTab {
-    for (const node of Object.values(activeLayout().nodes)) {
-      if (node.kind !== "leaf") continue;
-      for (const t of allPaneTabs(node)) if (t.kind === "file" && t.id === this.tabId) return t;
-    }
-    return this.tab;
+    return shownCopy(this.tabId) ?? this.tab;
   }
 
   private status: DocSyncStatus = "connecting";
@@ -917,6 +931,9 @@ export class DocSession {
     if (this.savedTextInDoubt || this.firstAttachChoice) return false;
     if (this.pushOutcomeUnresolved || this.tab.unresolvedLivePush === true) return false;
     if (this.serverDirty || this.flushError !== null || this.shadowConflicted || this.answerTimedOut) return false;
+    // A stale answer named a version not heard yet: the server's last word
+    // is still on its way.
+    if (this.staleLatch !== null) return false;
     const shown = this.view && this.collabInstalled ? this.view.state.doc.toString() : lf(this.shownTab.content);
     return shown === this.shadowText.toString();
   }
@@ -1025,12 +1042,13 @@ export class DocSession {
   /// ended keeps no base, so a later end (a release after a stop) names
   /// nothing over the classic save's tokens. Where that text is the server's
   /// text already, it holds nothing of its own past the shadow, and the tab
-  /// names the shadow, as a bind over it would. Under Hybrid Nav that holds
-  /// only where both copies of the tab show the server's text: the base is
-  /// named on the layout's copy, which the commit carries to the draft's and
-  /// a cancel keeps under the text the mode was entered with, so naming the
-  /// shadow over either copy's older text would let its save replace what
-  /// another writer did since.
+  /// names the shadow, as a bind over it would. Under Hybrid Nav it names the
+  /// shadow only where both copies of the tab show the server's text, and the
+  /// recorded base otherwise. Either goes on the layout's copy, which no
+  /// classic save writes while the mode is up: the commit carries it to the
+  /// draft's copy, and a cancel gives the layout's copy the draft's text
+  /// where nothing else replaced the layout's text in the mode, so the tab
+  /// keeps the text that base was named for.
   private endSession(): void {
     const standing = this.standingReason();
     this.settleMarkAtEnd();
@@ -1143,6 +1161,7 @@ export class DocSession {
   /// nothing: the `removed` frame took its version and time with the file.
   private writeTabBase(base: TextBase): void {
     if (this.tab.fileMissing) return;
+    if (this.shownTab !== this.tab) namedDuringPaneMode.add(this.tabId);
     this.tab.saved = base.text;
     this.tab.authorityVersion = base.version;
     this.tab.authorityEpoch = base.version === null ? null : base.epoch;
@@ -1690,7 +1709,9 @@ export class DocSession {
   /// whatever the base, where the text is the server's text already, as
   /// after another writer made the same edit: the tab holds nothing of its
   /// own past it, no edit is left unsent, and its mark ends where that text
-  /// is known written.
+  /// is known written. A stale answer's pending update rules that out too:
+  /// the text is the server's only as of a version the server has passed,
+  /// so the session holds it and asks.
   private attachAfterBatch(batch: SentBatch | null): void {
     if (!batch || this.collabInstalled) return;
     const base = remountBase(batch);
@@ -1698,7 +1719,7 @@ export class DocSession {
     // for its attach may not have filled yet, and the tab's text stands.
     const local = this.view && !this.attachQueued ? this.view.state.doc.toString() : lf(this.shownTab.content);
     const isShadow = local === this.shadowText.toString();
-    if (isShadow || (base !== null && base.version === this.shadowVersion && this.staleLatch === null)) {
+    if ((isShadow || (base !== null && base.version === this.shadowVersion)) && this.staleLatch === null) {
       if (this.firstAttachChoice) {
         this.nameDescentBase(batch);
         return;
@@ -2059,6 +2080,9 @@ export class DocSession {
         this.stampShadow();
         this.clearPushInFlight("settled");
         this.maybePush();
+        // No push is in flight from here: a held line said while one was is
+        // said again.
+        this.mirror();
         this.checkFlushWaiters();
         return;
       case "push-stale":
@@ -2161,7 +2185,6 @@ export class DocSession {
         return;
       }
       case "closed":
-        this.answerTimedOut = false;
         // Registry-initiated teardown (storage reset, shutdown): stop
         // for good, classic behaviors resume. A batch given up for the
         // server's text cannot land in a session that is gone, so that
@@ -2516,6 +2539,12 @@ export class DocSession {
     }
     queueMicrotask(() => {
       if (!this.ownsSaves() || registry.get(this.tabId) !== this) return;
+      // The resolution wrote the layout's copy. Under Hybrid Nav the person
+      // sees, and the snapshot is judged from, the draft's, which would
+      // otherwise keep the buffer the person gave up; with collab off, its
+      // editor follows the chosen text and sends nothing.
+      const shown = this.shownTab;
+      if (shown !== this.tab && shown.content !== this.tab.content) shown.content = this.tab.content;
       this.firstAttachBase = lf(this.tab.saved);
       this.hardResync();
     });
@@ -3045,4 +3074,22 @@ registerLiveSessionKind({
 // (cancel, where this is a no-op).
 registerPaneModeSettledSink(() => {
   for (const session of registry.values()) session.resyncMirror();
+  namedDuringPaneMode.clear();
+});
+
+// While Hybrid Nav was up a session read and replaced its tab's text on the
+// draft's copy and named that text's base on the layout's copy, which a
+// cancel keeps with the text the mode was entered with. Handed that copy, the
+// editor's value sync would apply the older text as the tab's own edit and
+// send the removal of what other writers did since; with no editor bound the
+// next bind would push the same removal from the newer base, and a classic
+// save would write the older text under it. So the cancel gives the layout's
+// copy the draft's text for each tab whose session holds its saves, and for
+// each tab a session named a base for during the mode, ended since or not. A
+// session that stopped before the mode names nothing in it, and its tab is
+// the classic path's.
+registerPaneModeCancelCarry(() => {
+  const ids = new Set(namedDuringPaneMode);
+  for (const session of registry.values()) if (session.ownsSaves()) ids.add(session.tabId);
+  return ids;
 });

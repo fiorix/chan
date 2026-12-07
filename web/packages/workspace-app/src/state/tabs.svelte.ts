@@ -1510,6 +1510,20 @@ function notifyPaneModeSettled(pendingRemoteLayout: SerNode | null = null): void
   for (const sink of paneModeSettledSinks) sink(pendingRemoteLayout);
 }
 
+const paneModeCancelCarries = new Set<() => Iterable<string>>();
+
+/// Register a query, asked as Hybrid Nav is cancelled, for the ids of the file
+/// tabs whose text the draft's copy holds rather than the layout's: a live
+/// session read and replaced their text there and named its base on the
+/// layout's copy. The cancel gives each one's layout copy the draft's text.
+/// Returns the unregister function.
+export function registerPaneModeCancelCarry(query: () => Iterable<string>): () => void {
+  paneModeCancelCarries.add(query);
+  return () => {
+    paneModeCancelCarries.delete(query);
+  };
+}
+
 /// Single-fire wobble bus. Each pane's entry holds a monotonic
 /// counter; bumping it on a structural event (split / close /
 /// pane-move) lets the Pane component re-trigger its CSS
@@ -4594,6 +4608,7 @@ export async function saveTabEdits(tab: FileTab): Promise<boolean> {
 function unsavedReason(held: SaveHold): string {
   if (held === "refused") return "its live session refused the save";
   if (held === "paused") return "the connection to the server is down";
+  if (held === "hybridNav") return "Hybrid Nav is up; it saves when Hybrid Nav ends";
   return "its save did not finish";
 }
 
@@ -5209,6 +5224,15 @@ function carryLiveAuthorityState(next: LayoutState): void {
         }
         continue;
       }
+      // Both copies took the same text, as a resolution answered during the
+      // mode leaves a document a live session holds: the live tuple is that
+      // text's, and nothing came from outside the draft.
+      if (t.content === from.content) {
+        for (const field of PANE_MODE_BUFFER_FIELDS) {
+          (t as Record<string, unknown>)[field] = from[field];
+        }
+        continue;
+      }
       t.externalChange = true;
     }
   }
@@ -5252,11 +5276,45 @@ export function commitPaneMode(): void {
   paneMode.pendingRemoteLayout = null;
   paneMode.stagedDraftEditors = [];
   paneMode.tmux = null;
+  rearmSavesHeldByPaneMode();
   notifyPaneModeSettled();
 }
 
+/// Give the layout's copy of each tab the cancel carries the draft's text,
+/// where that copy still holds the text the mode was entered with. One whose
+/// text another writer replaced in the mode (a load, a resolution, a sibling's
+/// save) holds that writer's text and base together, and keeps them.
+function carryDraftTextAtCancel(draft: LayoutState): void {
+  const ids = new Set<string>();
+  for (const query of paneModeCancelCarries) for (const id of query()) ids.add(id);
+  if (ids.size === 0) return;
+  for (const node of Object.values(draft.nodes)) {
+    if (node.kind !== "leaf") continue;
+    for (const shown of allPaneTabs(node)) {
+      if (shown.kind !== "file" || !ids.has(shown.id)) continue;
+      const live = liveFileTabById(shown.id);
+      if (!live || live === shown || live.content !== paneModeEntryBuffers.get(shown.id)) continue;
+      live.content = shown.content;
+    }
+  }
+}
+
+/// The file tabs whose classic save the mode held, saved again once it ends.
+const savesHeldByPaneMode = new Set<string>();
+
+function rearmSavesHeldByPaneMode(): void {
+  for (const tabId of savesHeldByPaneMode) {
+    const found = findFileTabById(tabId);
+    if (found) scheduleAutosave(found.paneId, tabId);
+  }
+  savesHeldByPaneMode.clear();
+}
+
+/// Drop the draft and keep the layout, whose copies of the tabs a live
+/// session holds or named a base for in the mode first take the draft's text.
 export function cancelPaneMode(): void {
   killStagedTerminalSessions();
+  if (paneMode.active && paneMode.draft) carryDraftTextAtCancel(paneMode.draft);
   paneModeEntryBuffers.clear();
   const pendingRemoteLayout = paneMode.pendingRemoteLayout;
   paneMode.active = false;
@@ -5267,6 +5325,7 @@ export function cancelPaneMode(): void {
   paneMode.pendingRemoteLayout = null;
   paneMode.stagedDraftEditors = [];
   paneMode.tmux = null;
+  rearmSavesHeldByPaneMode();
   notifyPaneModeSettled(pendingRemoteLayout);
 }
 
@@ -6952,9 +7011,9 @@ function performSave(t: FileTab): Promise<SaveHold> {
 }
 
 /// Why a save's last pass left the buffer unwritten without a reason on the
-/// tab's save line: a live session refused the buffer, or the session's
-/// connection outage paused the save.
-type SaveHold = "refused" | "paused" | null;
+/// tab's save line: a live session refused the buffer, the session's
+/// connection outage paused the save, or Hybrid Nav was up.
+type SaveHold = "refused" | "paused" | "hybridNav" | null;
 
 async function runSave(t: FileTab): Promise<SaveHold> {
   savingTabActivity[t.id] = true;
@@ -7058,6 +7117,14 @@ async function performSaveOnce(t: FileTab): Promise<SaveHold> {
       withholdLiveSave(live, live.doc.saveUnconfirmedReason);
     }
     return "paused";
+  }
+  // While Hybrid Nav is up a live session names its bases on this copy for
+  // the text of the draft's, which this copy may lack, and the draft is the
+  // text the person sees. A classic write waits for the mode's end, which
+  // gives the tab one text under one base and saves it again.
+  if (paneMode.active) {
+    savesHeldByPaneMode.add(live.id);
+    return "hybridNav";
   }
   // A drawing's buffer must parse: a source-mode typo would otherwise
   // write a scene the canvas then refuses to restore.

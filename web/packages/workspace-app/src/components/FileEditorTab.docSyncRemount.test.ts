@@ -18,6 +18,7 @@ import { trackTimers, type TimerTrack } from "../demo/timers";
 import { DOC_FLUSH_TIMEOUT_MS, docSessionFor, resetDocSyncForTests } from "../state/docSync.svelte";
 import { refreshWorkspace } from "../state/store.svelte";
 import {
+  activeLayout, cancelPaneMode, commitPaneMode, enterPaneMode,
   clearRecentlyClosedTabsForTest, closeTab, conflictDialog, dismissConflict, DOC_SAVE_SENTENCES, forceReloadFromDisk, isDirty, layout,
   liveFileTabById, markTabFileMissing, refreshTabFromDisk, rekeyTabsForRename, reopenClosedTab, saveTab, saveTabEdits, setMode,
   type FileTab, type LeafNode,
@@ -1413,5 +1414,63 @@ describe("a push on the wire when its session is released", () => {
     expect({ waiting, midLoad, done, content: tab.content, writes: write.mock.calls.length }).toEqual({
       waiting: true, midLoad: { loading: true, writes: [] }, done: true, content: "hello from the upload", writes: 0,
     });
+  });
+});
+
+describe("a resolution answered while Hybrid Nav is up", () => {
+  test("text typed in the copy the mode shows, then Use disk text, Enter and a character typed: the editor shows the disk's text, and only that character goes out, so the reloaded document is not replaced", async () => {
+    const seed = makeTab();
+    layout.nodes = { [PANE_A]: { kind: "leaf", id: PANE_A, tabs: [seed], activeTabId: seed.id } };
+    layout.rootId = PANE_A;
+    layout.activePaneId = PANE_A;
+    // The pane hands the editor the copy of its tab the app shows, the
+    // draft's while Hybrid Nav is up, keyed by tab id.
+    const shown = (): FileTab => {
+      const node = activeLayout().nodes[PANE_A] as LeafNode;
+      return node.tabs.find((t) => t.id === seed.id) as FileTab;
+    };
+    const target = document.body.appendChild(document.createElement("div"));
+    mounted.push(mount(FileEditorTab, { target, props: { get tab() { return shown(); }, active: true, focused: false } }));
+    await settle();
+    const s0 = docSockets[0]!;
+    s0.open();
+    s0.frame({ type: "hello" });
+    s0.frame(snap("hello", 0));
+    await settle();
+    try {
+      enterPaneMode();
+      await settle();
+      typeAtEnd(editorView(target), " and draft");
+      await settle();
+      vi.spyOn(api, "resolveSessionConflict").mockResolvedValue({
+        path: PATH, content: "completely new disk", mtime: 3, mtime_ns: "3000000000", authority_version: 1, writable: true,
+      });
+      const reloading = forceReloadFromDisk(seed.id);
+      await settle(2);
+      if (confirmState.open) resolveConfirm(true);
+      await reloading;
+      await settle();
+      const reloaded = { editor: editorView(target).state.doc.toString(), shown: shown().content,
+        layout: liveFileTabById(seed.id)!.content };
+      commitPaneMode();
+      await settle();
+      const s1 = docSockets.at(-1)!;
+      s1.open();
+      s1.frame({ type: "hello" });
+      s1.frame(snap("completely new disk", 1));
+      await settle();
+      typeAtEnd(editorView(target), "!");
+      await settle();
+      const pushes = s1.frames("push");
+      const tab = liveFileTabById(seed.id)!;
+      expect({ reloaded, choice: tab.doc?.firstAttachChoice === true, external: tab.externalChange === true,
+        editor: editorView(target).state.doc.toString(), pushes: pushes.length,
+        server: applyPushes("completely new disk", pushes) }).toEqual({
+        reloaded: { editor: "completely new disk", shown: "completely new disk", layout: "completely new disk" },
+        choice: false, external: false, editor: "completely new disk!", pushes: 1, server: "completely new disk!",
+      });
+    } finally {
+      cancelPaneMode();
+    }
   });
 });
