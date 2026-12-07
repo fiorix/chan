@@ -822,17 +822,24 @@ impl RootedFs {
     /// Stream UTF-8 text chunks after the open-handle stat, to the end of the
     /// file. `Done` follows only a read of the file the stat announced: the
     /// read fails instead, after whatever chunks it streamed, when it got
-    /// fewer bytes than that stat's size, or when the handle's size or
-    /// modification time at the end differs from the stat's, so no reader
-    /// takes for the file a part of it, or a text spliced from two versions
-    /// of it (a file truncated, appended to or written again in place while
-    /// it was read). A file being written fails each read until it is quiet.
-    /// A kernel pseudo-file whose stat does not move (procfs reports a size
-    /// of 0 and holds text) says `Done` over everything it read; one that
-    /// reports more than it holds (sysfs reports 4096) reads short and
+    /// fewer bytes than that stat's size, or when the handle's size,
+    /// modification time or change time at the end differs from the stat's,
+    /// so no reader takes for the file a part of it, or a text spliced from
+    /// two versions of it (a file truncated, appended to or written again in
+    /// place while it was read, its modification time put back or not). The
+    /// change time is the inode's `ctime` on Unix and the handle's
+    /// `ChangeTime` on Windows; where the platform or the handle reports
+    /// none, the size and the modification time decide alone, and a rewrite
+    /// in place that keeps the size and puts the modification time back is
+    /// not seen there. A file being written fails each read until it is
+    /// quiet. A kernel pseudo-file whose stat does not move (procfs reports a
+    /// size of 0 and holds text) says `Done` over everything it read; one
+    /// that reports more than it holds (sysfs reports 4096) reads short and
     /// fails, as does a file on a mount whose cached size overstates it. A
-    /// file replaced by a rename is not changed under the open handle, and
-    /// reads whole.
+    /// file replaced by a rename while it is read fails too where its
+    /// filesystem marks the replaced file changed as its last link goes
+    /// (tmpfs and btrfs on Linux do); elsewhere the open handle reads the
+    /// replaced file whole.
     pub(crate) fn read_text_with_stat_chunked<F>(
         &self,
         rel: &str,
@@ -856,6 +863,7 @@ impl RootedFs {
             mtime_ns: mtime_ns_cap(&meta),
             is_dir: false,
         };
+        let changed = change_time_cap(&f, &meta);
         if !on_event(TextReadEvent::Meta(&stat)) {
             return Ok(());
         }
@@ -882,7 +890,10 @@ impl RootedFs {
             )));
         }
         let end = f.metadata()?;
-        if end.len() != stat.size || mtime_ns_cap(&end) != stat.mtime_ns {
+        if end.len() != stat.size
+            || mtime_ns_cap(&end) != stat.mtime_ns
+            || change_time_cap(&f, &end) != changed
+        {
             return Err(ChanError::Io(format!(
                 "{rel} was written while it was read: it held {} bytes when the read began and \
                  {} at its end; read it again once it is quiet",
@@ -1931,6 +1942,58 @@ fn mtime_ns_cap(meta: &cap_std::fs::Metadata) -> Option<i64> {
         .and_then(|d| i64::try_from(d.as_nanos()).ok())
 }
 
+/// The change time of an open file, `meta` being its handle's stat: the
+/// inode's `ctime` with its nanoseconds on Unix, the handle's `ChangeTime`
+/// on Windows. The system moves it on every change to the file's data or
+/// attributes, a modification time set back included; on Unix no call sets
+/// it back. Compared only for equality. `None` where the platform, or on
+/// Windows the handle, reports none.
+fn change_time_cap(file: &cap_std::fs::File, meta: &cap_std::fs::Metadata) -> Option<(i64, i64)> {
+    #[cfg(unix)]
+    {
+        use cap_std::fs::MetadataExt as _;
+        let _ = file;
+        Some((meta.ctime(), meta.ctime_nsec()))
+    }
+    #[cfg(windows)]
+    {
+        let _ = meta;
+        windows_change_time(file).ok().map(|ticks| (ticks, 0))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (file, meta);
+        None
+    }
+}
+
+/// The `ChangeTime` of an open file's basic information, in 100 ns ticks.
+#[cfg(windows)]
+fn windows_change_time(file: &cap_std::fs::File) -> std::io::Result<i64> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileBasicInfo, GetFileInformationByHandleEx, FILE_BASIC_INFO,
+    };
+
+    // SAFETY: an all-zero `FILE_BASIC_INFO` is a valid value of the
+    // plain-data struct the call fills.
+    let mut info: FILE_BASIC_INFO = unsafe { std::mem::zeroed() };
+    // SAFETY: the handle stays open for the borrow of `file`, and `info` is
+    // writable for the size passed.
+    let filled = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileBasicInfo,
+            (&mut info as *mut FILE_BASIC_INFO).cast(),
+            std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+        )
+    };
+    if filled == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(info.ChangeTime)
+}
+
 /// A test's fault in the listings of one directory: while its guard lives,
 /// every entry a one-level listing of that directory reads is an entry
 /// error, or has a type that cannot be read, the shapes a filesystem that
@@ -2324,6 +2387,72 @@ mod loaded_text_tests {
             (false, true),
             "(said done, failed) over a file rewritten at its size mid-read; streamed \
              {streamed:?}"
+        );
+    }
+
+    /// Nor over a file written again in place at its own size whose
+    /// modification time is put back before the read ends, as a tool that
+    /// restores times does: its size and its modification time are the
+    /// meta's again, and its change time is not.
+    #[test]
+    fn a_chunked_read_of_a_file_rewritten_with_its_time_put_back_fails_rather_than_says_done() {
+        let root = tempfile::tempdir().unwrap();
+        let rooted = RootedFs::open(root.path().to_path_buf(), 1024).unwrap();
+        let file = root.path().join("note.md");
+        std::fs::write(&file, "important text").unwrap();
+        let modified = std::fs::metadata(&file).unwrap().modified().unwrap();
+        let mut rewrite = true;
+        let mut streamed = String::new();
+        let mut done = false;
+        let result = rooted.read_text_with_stat_chunked("note.md", 4, |event| {
+            match event {
+                TextReadEvent::Meta(_) => {}
+                TextReadEvent::Chunk(chunk) => {
+                    streamed.push_str(chunk);
+                    if std::mem::take(&mut rewrite) {
+                        use std::io::Write;
+                        let mut handle =
+                            std::fs::OpenOptions::new().write(true).open(&file).unwrap();
+                        handle.write_all(b"IMPORTANT TEXT").unwrap();
+                        handle
+                            .set_times(std::fs::FileTimes::new().set_modified(modified))
+                            .unwrap();
+                    }
+                }
+                TextReadEvent::Done => done = true,
+            }
+            true
+        });
+        let after = std::fs::metadata(&file).unwrap();
+        assert_eq!(
+            (after.len(), after.modified().unwrap()),
+            (14, modified),
+            "fixture: the rewrite kept the size and put the time back"
+        );
+        assert_eq!(
+            (done, result.is_err()),
+            (false, true),
+            "(said done, failed) over a file rewritten in place with its time put back; \
+             streamed {streamed:?}"
+        );
+    }
+
+    /// A file replaced by a rename while it is read: Linux's filesystems
+    /// (tmpfs and btrfs among them) mark the replaced file changed as its
+    /// last link goes, so the read fails rather than say done over a text the
+    /// path no longer holds.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_chunked_read_of_a_file_renamed_over_while_it_is_read_fails_on_linux() {
+        let (streamed, done, failed) = read_changed_in_place(Changed::AfterFirstChunk, |file| {
+            let fresh = file.with_file_name("fresh.md");
+            std::fs::write(&fresh, "another text").unwrap();
+            std::fs::rename(&fresh, file).unwrap();
+        });
+        assert_eq!(
+            (done, failed),
+            (false, true),
+            "(said done, failed) over a file renamed over mid-read; streamed {streamed:?}"
         );
     }
 
