@@ -1419,7 +1419,20 @@ impl DocSession {
     /// a baseline stamped verbatim over LF-folded CRLF bytes makes the next CAS
     /// write compare an LF expectation against raw CRLF on disk, and that write
     /// is then refused on every tick forever.
-    async fn merge_disk(&self, disk_text: String, stat: &FileStat, disk_verbatim: bool) {
+    ///
+    /// `corroborated` says whether the read has held unchanged for
+    /// `CORROBORATE_AFTER`, as a dirty session's read has before it folds; a
+    /// clean session's folds at once. A read that has not held merges into
+    /// no dirty text: where the session has turned dirty, as it can while an
+    /// attempt diffs, the read is recorded as an observation instead, and a
+    /// later reconcile merges it once it has held.
+    async fn merge_disk(
+        &self,
+        disk_text: String,
+        stat: &FileStat,
+        disk_verbatim: bool,
+        corroborated: bool,
+    ) {
         let disk_text = normalize_lf(disk_text);
         let mut prepared: Option<PreparedFold> = None;
         let mut attempts = 0;
@@ -1427,6 +1440,17 @@ impl DocSession {
             let (key, authority, dirty_baseline) = {
                 let mut st = self.lock_state();
                 let key = FoldKey::of(&st);
+                if key.dirty && !corroborated && disk_text != st.text {
+                    let hash = content_hash(&disk_text);
+                    if !matches!(
+                        st.session_state.content_observation(),
+                        Some((pending_hash, pending_mtime, _))
+                            if pending_hash == hash && pending_mtime == stat.mtime_ns
+                    ) {
+                        st.session_state.observe_content(hash, stat.mtime_ns);
+                    }
+                    return;
+                }
                 let dirty_baseline = key.dirty.then_some(st.baseline.content.as_str());
                 let fold = match prepared.take() {
                     _ if disk_text == st.text => Some(DiskFold::Adopt(None)),
@@ -2589,8 +2613,9 @@ async fn reconcile_session_locked(
     let disk_text = normalize_lf(disk_text);
     let hash = content_hash(&disk_text);
     // Every path that folds the disk text in leaves this block, and the
-    // state lock with it, before the fold; the others return.
-    'fold: {
+    // state lock with it, before the fold, saying whether the read has held;
+    // the others return.
+    let corroborated = 'fold: {
         let mut st = session.lock_state();
         if matches!(st.session_state, SessionState::Conflicted(_)) {
             reconcile_conflicted_locked(&mut st, disk_text, &disk_stat, hash, disk_verbatim);
@@ -2618,7 +2643,7 @@ async fn reconcile_session_locked(
         }
         if disk_text == st.text {
             // Equal content: merge_disk's silent-adopt branch.
-            break 'fold;
+            break 'fold false;
         }
         let dirty = st.session_state.is_dirty();
         if disk_text.is_empty() && (dirty || st.disk_echo.any_recent_write()) {
@@ -2665,7 +2690,7 @@ async fn reconcile_session_locked(
                     if pending_hash == hash && pending_mtime == disk_stat.mtime_ns
             );
             if corroborated {
-                break 'fold;
+                break 'fold true;
             }
             if !same_observation {
                 st.session_state.observe_content(hash, disk_stat.mtime_ns);
@@ -2674,9 +2699,10 @@ async fn reconcile_session_locked(
         }
         // Clean session, non-empty divergent content: an ordinary external
         // edit; fold it in immediately.
-    }
+        false
+    };
     session
-        .merge_disk(disk_text, &disk_stat, disk_verbatim)
+        .merge_disk(disk_text, &disk_stat, disk_verbatim, corroborated)
         .await;
 }
 
@@ -3664,12 +3690,13 @@ mod tests {
         assert_eq!(frames[0]["updates"][0]["clientID"], "peer");
     }
 
-    /// A peer's edit that lands while a clean disk change diffs makes the
-    /// session dirty: the fold is computed again, as a merge, so the peer's
-    /// edit survives, and the update it logs applies to the text the
-    /// session then holds.
+    /// A peer's edit that lands while a clean session's disk change diffs
+    /// makes the session dirty, and a read merges into dirty text only once
+    /// it has held: the fold merges nothing and records the read, and the
+    /// reconcile after it has held merges it, so the peer's edit survives
+    /// and the update applies to the text the session then holds.
     #[tokio::test]
-    async fn a_disk_fold_diffs_again_when_the_authority_moves_while_it_diffs() {
+    async fn a_clean_fold_whose_session_turns_dirty_while_it_diffs_waits_for_its_read_to_hold() {
         let fx = fixture(&[("a.md", "a\nb\nc\n")]);
         let (ha, mut rx) = attach(&fx, "a.md", "w1", None).await;
         drain(&mut rx);
@@ -3682,32 +3709,59 @@ mod tests {
 
         fx.external_write("a.md", "a\nb\nC\n");
         reconcile_session(ha.session(), &fx.workspace).await;
+        assert_eq!(
+            ha.session().authority_view().0,
+            "A\nb\nc\n",
+            "a read that has not held merged into dirty text"
+        );
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        {
+            let st = ha.session().lock_state();
+            assert!(st.session_state.is_dirty());
+            assert!(
+                matches!(
+                    st.session_state.content_observation(),
+                    Some((hash, _, _)) if hash == content_hash("a\nb\nC\n")
+                ),
+                "the read is not recorded to be corroborated"
+            );
+        }
+        let frames = drain(&mut rx);
+        assert_eq!(frames.len(), 1, "only the peer's update: {frames:?}");
+        assert_eq!(frames[0]["updates"][0]["clientID"], "peer");
+
+        backdate_pending_fold(ha.session());
+        reconcile_session(ha.session(), &fx.workspace).await;
         assert_eq!(ha.session().authority_view().0, "A\nb\nC\n");
         assert_eq!(runs.load(Ordering::SeqCst), 2);
         let frames = drain(&mut rx);
-        assert_eq!(frames.len(), 2, "{frames:?}");
-        assert_eq!(frames[0]["updates"][0]["clientID"], "peer");
-        assert_eq!(frames[1]["version"], 1);
-        assert_eq!(frames[1]["updates"][0]["clientID"], "$disk");
-        assert_eq!(frames[1]["updates"][0]["changes"], json!([4, [2, "C", ""]]));
+        assert_eq!(frames.len(), 1, "{frames:?}");
+        assert_eq!(frames[0]["version"], 1);
+        assert_eq!(frames[0]["updates"][0]["clientID"], "$disk");
+        assert_eq!(frames[0]["updates"][0]["changes"], json!([4, [2, "C", ""]]));
     }
 
-    /// A fold that loses the race on every attempt off the lock is computed
-    /// under it, within the budget the lock allows, and still merges.
+    /// A fold of a read that has held, into a dirty session, that loses the
+    /// race on every attempt off the lock is computed under it, within the
+    /// budget the lock allows, and still merges.
     #[tokio::test]
     async fn a_disk_fold_that_keeps_losing_the_race_folds_under_the_lock() {
         let fx = fixture(&[("a.md", "a\nb\nc\n")]);
         let (ha, mut rx) = attach(&fx, "a.md", "w1", None).await;
         drain(&mut rx);
+        ha.session().apply_replace("c1", "a\nB\nc\n").unwrap();
+        fx.external_write("a.md", "a\nb\nC\n");
+        reconcile_session(ha.session(), &fx.workspace).await;
+        backdate_pending_fold(ha.session());
+        drain(&mut rx);
         let (runs, probe) = counting_probe(|session, run| {
             let top = "p\n".repeat(run + 1);
             session
-                .apply_replace("peer", &format!("{top}a\nb\nc\n"))
+                .apply_replace("peer", &format!("{top}a\nB\nc\n"))
                 .unwrap();
         });
         on_off_lock_diff(ha.session(), probe);
 
-        fx.external_write("a.md", "a\nb\nC\n");
         tokio::time::timeout(
             Duration::from_secs(30),
             reconcile_session(ha.session(), &fx.workspace),
@@ -3716,7 +3770,7 @@ mod tests {
         .expect("the fold settles");
         assert_eq!(runs.load(Ordering::SeqCst), OFF_LOCK_ATTEMPTS);
         let top = "p\n".repeat(OFF_LOCK_ATTEMPTS);
-        assert_eq!(ha.session().authority_view().0, format!("{top}a\nb\nC\n"));
+        assert_eq!(ha.session().authority_view().0, format!("{top}a\nB\nC\n"));
         let frames = drain(&mut rx);
         let last = frames.last().expect("frames");
         assert_eq!(last["updates"][0]["clientID"], "$disk");
@@ -3753,7 +3807,7 @@ mod tests {
         let stat = fx.workspace.stat("a.md").unwrap();
         tokio::time::timeout(
             Duration::from_secs(60),
-            ha.session().merge_disk(disk, &stat, true),
+            ha.session().merge_disk(disk, &stat, true, true),
         )
         .await
         .expect("the fold settles");
@@ -3818,7 +3872,7 @@ mod tests {
         let stat = fx.workspace.stat("a.md").unwrap();
         tokio::time::timeout(
             Duration::from_secs(60),
-            ha.session().merge_disk(disk, &stat, true),
+            ha.session().merge_disk(disk, &stat, true, true),
         )
         .await
         .expect("the fold settles");
@@ -4140,7 +4194,9 @@ mod tests {
 
         fx.external_write("a.md", &disk);
         let stat = fx.workspace.stat("a.md").unwrap();
-        ha.session().merge_disk(disk.clone(), &stat, true).await;
+        ha.session()
+            .merge_disk(disk.clone(), &stat, true, true)
+            .await;
         let st = ha.session().lock_state();
         let SessionState::Conflicted(conflict) = &st.session_state else {
             panic!("a merge past the budget must ask, not merge");
@@ -4198,7 +4254,9 @@ mod tests {
 
         fx.external_write("a.md", disk);
         let stat = fx.workspace.stat("a.md").unwrap();
-        ha.session().merge_disk(disk.to_string(), &stat, true).await;
+        ha.session()
+            .merge_disk(disk.to_string(), &stat, true, true)
+            .await;
 
         assert_eq!(
             ha.session().authority_view().0,
@@ -4270,7 +4328,9 @@ mod tests {
 
         fx.external_write("a.md", disk);
         let stat = fx.workspace.stat("a.md").unwrap();
-        ha.session().merge_disk(disk.to_string(), &stat, true).await;
+        ha.session()
+            .merge_disk(disk.to_string(), &stat, true, true)
+            .await;
         {
             let st = ha.session().lock_state();
             let SessionState::Conflicted(conflict) = &st.session_state else {
@@ -4313,7 +4373,9 @@ mod tests {
         ha.session().apply_replace("c1", local).unwrap();
         fx.external_write("a.md", disk);
         let stat = fx.workspace.stat("a.md").unwrap();
-        ha.session().merge_disk(disk.to_string(), &stat, true).await;
+        ha.session()
+            .merge_disk(disk.to_string(), &stat, true, true)
+            .await;
         assert!(matches!(
             ha.session().lock_state().session_state,
             SessionState::Conflicted(_)
@@ -4557,7 +4619,9 @@ mod tests {
         drain(&mut rx);
         fx.external_write("a.md", disk);
         let stat = fx.workspace.stat("a.md").unwrap();
-        ha.session().merge_disk(disk.to_string(), &stat, true).await;
+        ha.session()
+            .merge_disk(disk.to_string(), &stat, true, true)
+            .await;
         drain(&mut rx); // the conflict announcement
 
         assert!(
