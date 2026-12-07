@@ -408,16 +408,20 @@ const PERMANENT_ERROR_REASONS = new Set(["attach-failed", "doc-too-large"]);
 
 /// Error reasons with which the server refuses a push whole and applies
 /// none of it: the push names another session object, a change set does
-/// not fit the document, a client id is reserved, or the result is past
-/// the size limit. Such a frame on the socket that carries the push in
-/// flight is that push's answer. Other reasons say nothing of a push: a
-/// frame the server could not parse may have been any frame, and a closed
-/// session's refusal follows a `closed` frame that already stopped this one.
+/// not fit the document, a client id is reserved, the result is past the
+/// size limit, a classic save is writing the file of a removed session
+/// again, or the server holds its editors for a storage reset. Such a frame
+/// on the socket that carries the push in flight is that push's answer.
+/// Other reasons say nothing of a push: a frame the server could not parse
+/// may have been any frame, and a closed session's refusal follows a
+/// `closed` frame that already stopped this one.
 const PUSH_REFUSAL_REASONS = new Set([
   "wrong-epoch",
   "bad-changeset",
   "reserved-client-id",
   "doc-too-large",
+  "path-busy",
+  "resetting",
 ]);
 
 /// The frames a resume's answer is made of. A refusal of the attach, or a

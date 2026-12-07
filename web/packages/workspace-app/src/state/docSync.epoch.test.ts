@@ -1557,6 +1557,51 @@ describe("a push the server refuses", () => {
     expect({ dialog: conflictDialog.open, dirty: isDirty(writer()), state: writer().doc?.state }).toEqual({ dialog: false, dirty: false, state: "attached" });
   });
 
+  // The server refuses a push whole while a classic save writes the file of a
+  // removed session again ("path-busy") and while editors are held for a
+  // storage reset ("resetting"), and closes the socket; both pass, so the
+  // page asks for the server's text and sends the edit again.
+  test.each([
+    ["path-busy", "", false],
+    ["resetting", "", false],
+    ["path-busy", ", the editor remounted before the redial", true],
+    ["resetting", ", the editor remounted before the redial", true],
+  ] as const)("%s, which the server sends while it takes no edit for a moment, answers the push%s: none is left in doubt, and the snapshot that follows asks nothing and takes the edit once", async (reason, _how, remounted) => {
+    const f = await setup();
+    append(f.view, "A"); await micro();
+    expect(f.socket.pushes()).toHaveLength(1);
+    // The server read the push and applied none of it.
+    f.socket.outbound.length = 0;
+    f.socket.inbound.push({ type: "error", reason, message: "the edit was not applied and is sent again later" });
+    await f.socket.drain();
+    f.authority.attachments.delete(f.socket);
+    f.socket.drop();
+    const refused = { livePush: writer().unresolvedLivePush === true, sent: writer().lastLivePushText ?? null,
+      writer: text(f.view), dirty: isDirty(writer()) };
+    if (remounted) await remountView(f);
+    await vi.advanceTimersByTimeAsync(500);
+    let next = last();
+    const dialed = [next.query("version"), next.query("epoch")];
+    f.authority.attach(next); await next.drain();
+    // A dial the answer sent back for a snapshot is attached too.
+    if (last() !== next) {
+      next = last();
+      f.authority.attach(next); await next.drain();
+    }
+    const answered = { choice: f.session.firstAttachChoicePending(), reason: writer().doc?.choiceReason ?? null,
+      saveError: writer().saveError ?? null };
+    await f.authority.settle();
+    expect({ refused, dialed, answered, accepted: f.authority.accepted.length, server: f.authority.text.toString(),
+      dialog: conflictDialog.open, dirty: isDirty(writer()), livePush: writer().unresolvedLivePush === true,
+      state: writer().doc?.state }).toEqual({
+      refused: { livePush: false, sent: null, writer: "helloA", dirty: true },
+      dialed: [null, null],
+      answered: { choice: false, reason: null, saveError: null },
+      accepted: 1, server: "helloA", dialog: false, dirty: false, livePush: false, state: "attached",
+    });
+    converged(f, "helloA");
+  });
+
   test("an error frame that answers no push in flight settles nothing", async () => {
     const f = await setup();
     await pending(f);
