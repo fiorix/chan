@@ -19,8 +19,10 @@
 //! its object by `epoch`, an opaque id minted with the object and never
 //! stored. A client names the id it holds beside the version it resumes
 //! from and on each push, so a number is never read against an object that
-//! did not issue it. The field is optional in both directions: a client
-//! that names none is answered as the previous release answers it.
+//! did not issue it. The field is optional in both directions. A resume
+//! that names none gets a snapshot, which a client of the previous release,
+//! which names none, takes as it takes any; a push or a write that names
+//! none is judged as the previous release judges it.
 //!
 //! The frame enums below ARE the wire contract the SPA's docSync layer
 //! builds against; the serde tests in this module pin every tag, field
@@ -550,7 +552,9 @@ mod tests {
 
     impl FakeClient {
         /// `resume`: `Some((version, text))` models a `?version=`
-        /// reconnect of a client whose confirmed state is `text`.
+        /// reconnect of a client whose confirmed state is `text`, naming the
+        /// session object that holds the path, as a client that confirmed
+        /// that version with it does.
         async fn attach(
             registry: &Arc<DocRegistry>,
             workspace: &Arc<Workspace>,
@@ -559,6 +563,9 @@ mod tests {
             id: &'static str,
             resume: Option<(u64, &str)>,
         ) -> Self {
+            let epoch = registry
+                .get(path)
+                .map(|session| session.epoch().to_string());
             let mut handle = registry
                 .attach(
                     workspace,
@@ -566,7 +573,7 @@ mod tests {
                     w,
                     resume.map(|(version, _)| Resume {
                         version,
-                        epoch: None,
+                        epoch: epoch.as_deref(),
                     }),
                 )
                 .await
@@ -1821,11 +1828,12 @@ mod tests {
         server.abort();
     }
 
-    /// A resume that names a version and no object is answered as the
-    /// previous release answers it: no opening `updates` frame when the
-    /// client is current, and the missed updates when it is behind.
+    /// A resume that names a version and no object gets a snapshot wherever
+    /// its version is: a version read from another object, as one from
+    /// before a restart is, can sit inside this object's log and name text
+    /// this object never held.
     #[tokio::test]
-    async fn epoch_resume_naming_no_object_is_answered_as_the_previous_release_answers() {
+    async fn epoch_resume_naming_no_object_gets_a_snapshot() {
         let (_cfg, _root, state) = note_state();
         let (address, server) = serve(state).await;
         let (mut first, snapshot) = attach_note(address).await;
@@ -1835,30 +1843,50 @@ mod tests {
         )
         .await;
         next_texts(&mut first, 2).await;
-        let token = Value::from(state_token(address).await);
-        let size = Value::from(9);
-
-        let mut current = dial_query(address, "path=a.md&w=win-2&version=1").await;
-        let mut expected = vec![HELLO.to_string()];
-        expected.extend(resumed_tail(&token, &size));
-        assert_eq!(next_texts(&mut current, 3).await, expected);
-        assert_silent(&mut current, "a resume's answer ends with the flush frame").await;
-
-        // Behind: the missed updates, in a frame that differs from the
-        // previous release's by the id alone.
-        let mut behind = dial_query(address, "path=a.md&w=win-3&version=0").await;
         let epoch = epoch_of(&snapshot);
-        let mut expected = vec![
-            HELLO.to_string(),
-            format!(r#"{{"type":"updates","version":0,"epoch":"{epoch}","updates":{APPEND_X}}}"#),
-        ];
-        expected.extend(resumed_tail(&token, &size));
-        assert_eq!(next_texts(&mut behind, 4).await, expected);
 
-        // Below nothing and above the version: a snapshot, as before.
-        let mut ahead = dial_query(address, "path=a.md&w=win-4&version=7").await;
-        assert_eq!(next_texts(&mut ahead, 1).await, [HELLO]);
-        assert_eq!(next_frame(&mut ahead).await["type"], "snapshot");
+        for (w, version) in [("win-2", 1), ("win-3", 0), ("win-4", 7)] {
+            let mut resumed =
+                dial_query(address, &format!("path=a.md&w={w}&version={version}")).await;
+            assert_eq!(next_texts(&mut resumed, 1).await, [HELLO]);
+            let answer = next_frame(&mut resumed).await;
+            assert_eq!(
+                (
+                    answer["type"].as_str(),
+                    answer["version"].as_u64(),
+                    answer["doc"].as_str()
+                ),
+                (Some("snapshot"), Some(1), Some("one note\nx")),
+                "a resume at version {version} that names no object: {answer}"
+            );
+            assert_eq!(epoch_of(&answer), epoch, "{answer}");
+            assert_silent(&mut resumed, "a snapshot answer is the snapshot alone").await;
+        }
+        server.abort();
+    }
+
+    /// A page of the previous release, open across a restart, resumes at the
+    /// version it confirmed with the old object, naming no object, while the
+    /// file changed under the restart: the new object, at version 0 too,
+    /// answers with a snapshot of the file's text, never with an empty
+    /// catch-up that leaves the page on text the file no longer holds.
+    #[tokio::test]
+    async fn a_resume_naming_no_object_after_a_restart_gets_the_files_text() {
+        let (_cfg, _root, state) = note_state();
+        state
+            .try_workspace()
+            .unwrap()
+            .write_text("a.md", "two note\n")
+            .unwrap();
+        let (address, server) = serve(state).await;
+        let mut resumed = dial_query(address, "path=a.md&w=win-1&version=0").await;
+        assert_eq!(next_texts(&mut resumed, 1).await, [HELLO]);
+        let answer = next_frame(&mut resumed).await;
+        assert_eq!(
+            (answer["type"].as_str(), answer["doc"].as_str()),
+            (Some("snapshot"), Some("two note\n")),
+            "the answer to a resume that names no object after a restart: {answer}"
+        );
         server.abort();
     }
 

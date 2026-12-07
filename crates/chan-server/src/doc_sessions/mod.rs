@@ -3362,13 +3362,15 @@ impl DocRegistry {
     /// map). Callers hold the registry map lock, which is what makes
     /// the closed check race-free against the reaper and `close_all`.
     ///
-    /// A resume is answered incrementally only inside the log and only by
-    /// the object it names, or by any object when it names none: a version
-    /// named with another object's id gets the snapshot. A resume that
-    /// named this object opens with an `updates` frame even when it has
+    /// A resume is answered incrementally only inside the log and only when
+    /// it names this object: a version named with another object's id, or
+    /// with none, gets the snapshot. A version read from another object can
+    /// sit inside this one's log and name text this object never held, as a
+    /// page of the previous release, which names no object, holds one from
+    /// before a restart; that page takes a snapshot as it takes any. An
+    /// incremental answer opens with an `updates` frame even when it has
     /// nothing to catch up on, so the client reads the object's id before
-    /// it sends anything. A resume that named none gets no such frame: it
-    /// is answered as the previous release answers it.
+    /// it sends anything.
     fn register_attach(
         self: &Arc<Self>,
         session: Arc<DocSession>,
@@ -3382,20 +3384,18 @@ impl DocRegistry {
             return None;
         }
         let incremental = resume.filter(|resume| {
-            resume.epoch.is_none_or(|named| named == session.epoch)
+            resume.epoch == Some(session.epoch.as_str())
                 && resume.version >= st.log_base
                 && resume.version <= st.version
         });
         match incremental {
-            Some(Resume { version: v, epoch }) => {
-                if v < st.version || epoch.is_some() {
-                    let frame = updates_frame(
-                        &session.epoch,
-                        v,
-                        st.log.iter().skip((v - st.log_base) as usize),
-                    );
-                    let _ = tx.send(frame);
-                }
+            Some(Resume { version: v, .. }) => {
+                let frame = updates_frame(
+                    &session.epoch,
+                    v,
+                    st.log.iter().skip((v - st.log_base) as usize),
+                );
+                let _ = tx.send(frame);
                 for (id, c) in &st.cursors {
                     let _ = tx.send(serialize(&ServerFrame::Cursor {
                         id: *id,
@@ -5068,8 +5068,7 @@ mod tests {
     }
 
     /// Attach as a client that names no session object: a first attach, or
-    /// with `version` a resume the session answers as the previous release
-    /// answers it.
+    /// with `version` a resume, which, naming no object, gets a snapshot.
     async fn attach(
         fx: &Fixture,
         path: &str,
@@ -5100,6 +5099,21 @@ mod tests {
             .expect("attach");
         let frames = handle.take_frames();
         (handle, frames)
+    }
+
+    /// Resume `path` from `version` as a client of this release does, naming
+    /// the session object that holds the path.
+    async fn resume(
+        fx: &Fixture,
+        path: &str,
+        window: &str,
+        version: u64,
+    ) -> (DocAttachHandle, mpsc::UnboundedReceiver<String>) {
+        let epoch = fx
+            .registry
+            .get(path)
+            .map(|session| session.epoch().to_string());
+        attach_naming(fx, path, window, Some(version), epoch.as_deref()).await
     }
 
     #[tokio::test]
@@ -6489,12 +6503,15 @@ mod tests {
         // conflict entry) must still learn about the conflict: the
         // transition bumped no version, so the catch-up would
         // otherwise be silent.
-        let (_hb, mut rx2) = attach(&fx, "a.md", "w2", Some(version)).await;
+        let (_hb, mut rx2) = resume(&fx, "a.md", "w2", version).await;
         let frames = drain(&mut rx2);
-        assert_eq!(frames.len(), 2, "{frames:?}");
-        assert_eq!(frames[0]["type"], "conflict");
-        assert_eq!(frames[0]["active"], true);
-        assert_eq!(frames[1]["type"], "flush");
+        assert_eq!(
+            types(&frames),
+            ["updates", "conflict", "flush"],
+            "{frames:?}"
+        );
+        assert_eq!(frames[0]["updates"], json!([]));
+        assert_eq!(frames[1]["active"], true);
     }
 
     #[tokio::test]
@@ -7020,7 +7037,7 @@ mod tests {
 
         // A reconnect that confirmed v1 gets exactly v1..v3 plus the
         // conflict + flush state, not a snapshot.
-        let (_hb, mut rxb) = attach(&fx, "a.md", "w2", Some(1)).await;
+        let (_hb, mut rxb) = resume(&fx, "a.md", "w2", 1).await;
         let frames = drain(&mut rxb);
         assert_eq!(frames.len(), 3, "{frames:?}");
         assert_eq!(frames[0]["type"], "updates");
@@ -7359,14 +7376,18 @@ mod tests {
             assert_eq!(frames[0]["epoch"], epoch.as_str());
         }
 
-        // No id: the previous release's answers, with no opening frame for
-        // a client that is current.
-        let (_h, mut rx) = attach(&fx, "a.md", "w5", Some(2)).await;
-        assert_eq!(types(&drain(&mut rx)), ["conflict", "flush"]);
-        let (_h, mut rx) = attach(&fx, "a.md", "w6", Some(1)).await;
-        assert_eq!(types(&drain(&mut rx)), ["updates", "conflict", "flush"]);
-        let (_h, mut rx) = attach(&fx, "a.md", "w7", Some(9)).await;
-        assert_eq!(types(&drain(&mut rx)), ["snapshot"]);
+        // No id, wherever the version is: a snapshot of this object.
+        for (window, version) in [("w5", 2), ("w6", 1), ("w7", 9)] {
+            let (_h, mut rx) = attach(&fx, "a.md", window, Some(version)).await;
+            let frames = drain(&mut rx);
+            assert_eq!(
+                types(&frames),
+                ["snapshot"],
+                "version {version}: {frames:?}"
+            );
+            assert_eq!(frames[0]["doc"], "ab");
+            assert_eq!(frames[0]["epoch"], epoch.as_str());
+        }
     }
 
     #[tokio::test]
@@ -7546,7 +7567,7 @@ mod tests {
         backdate_dirty(ha.session());
         fx.registry.flush_pass(&fx.workspace, &fx.self_writes).await;
         let saved = drain(&mut rxa);
-        let (_hb, mut rxb) = attach(&fx, "a.md", "w2", Some(1)).await;
+        let (_hb, mut rxb) = resume(&fx, "a.md", "w2", 1).await;
         let frames = drain(&mut rxb);
         let flush = frames.iter().find(|f| f["type"] == "flush").unwrap();
         assert_eq!(flush["dirty"], false);
@@ -7721,14 +7742,18 @@ mod tests {
         assert_eq!(fx.workspace.read_text("a.md").unwrap(), "typed");
 
         // Within grace the session survives, so a versioned reattach
-        // takes the incremental path (here: already current, so just
-        // the conflict/flush state restate, no snapshot).
-        let (hb, mut rxb) = attach(&fx, "a.md", "w2", Some(1)).await;
+        // takes the incremental path (here: already current, so an empty
+        // opening frame and the conflict/flush state restate, no snapshot).
+        let epoch = session.epoch().to_string();
+        let (hb, mut rxb) = resume(&fx, "a.md", "w2", 1).await;
         let frames = drain(&mut rxb);
-        assert_eq!(frames.len(), 2, "{frames:?}");
-        assert_eq!(frames[0]["type"], "conflict");
-        assert_eq!(frames[0]["active"], false);
-        assert_eq!(frames[1]["type"], "flush");
+        assert_eq!(
+            types(&frames),
+            ["updates", "conflict", "flush"],
+            "{frames:?}"
+        );
+        assert_eq!(frames[0]["updates"], json!([]));
+        assert_eq!(frames[1]["active"], false);
         assert!(Arc::ptr_eq(hb.session(), &session), "same session reused");
         drop(hb);
 
@@ -7745,7 +7770,7 @@ mod tests {
         fx.registry.reap_pass();
         assert_eq!(fx.registry.lock_sessions().len(), 0);
         assert!(session.closed.load(Ordering::Relaxed));
-        let (hc, mut rxc) = attach(&fx, "a.md", "w3", Some(1)).await;
+        let (hc, mut rxc) = attach_naming(&fx, "a.md", "w3", Some(1), Some(&epoch)).await;
         let frames = drain(&mut rxc);
         assert_eq!(frames[0]["type"], "snapshot");
         assert_eq!(frames[0]["doc"], "typed");
