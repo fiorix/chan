@@ -806,15 +806,16 @@ impl RootedFs {
         Ok((text, stat))
     }
 
-    /// Stream UTF-8 text chunks after the open-handle stat. `Done` says the
-    /// chunks are the whole file the stat announced: a file another program
-    /// changes in place while it is read (truncated or grown, whatever its
-    /// modification time says, or rewritten at its size, which moves that
-    /// time) ends the read in an error instead, after whatever chunks it
-    /// streamed, so no reader takes a part, or a mix of two versions, for
-    /// the file; so does a file that holds more than the size it reports (a
-    /// kernel pseudo-file). A file replaced by a rename is not changed under
-    /// the open handle, and reads whole.
+    /// Stream UTF-8 text chunks after the open-handle stat, to the end of the
+    /// file. `Done` never follows fewer bytes than the stat announced: a file
+    /// another program truncates in place while it is read ends the read in
+    /// an error instead, after whatever chunks it streamed, so no reader
+    /// takes a part of the file for the file. A read that finds more than the
+    /// stat announced (a log appended to meanwhile, a kernel pseudo-file that
+    /// reports no size) says `Done` over everything it read: what was read is
+    /// a whole file, and the stat's modification time, which no longer names
+    /// it, refuses a save made from it. A file replaced by a rename is not
+    /// changed under the open handle, and reads whole.
     pub(crate) fn read_text_with_stat_chunked<F>(
         &self,
         rel: &str,
@@ -851,21 +852,15 @@ impl RootedFs {
                 break;
             }
             streamed += n as u64;
-            if streamed > stat.size {
-                // More than the stat announced: none of it is streamed.
-                break;
-            }
             pending.extend_from_slice(&read_buf[..n]);
             if !emit_valid_utf8_chunks(rel, &mut pending, &mut on_event)? {
                 return Ok(());
             }
         }
-        // The bytes tell a change of size, even one whose writer kept the
-        // modification time; the time tells a rewrite at the same size.
-        if streamed != stat.size || mtime_ns_cap(&f.metadata()?) != stat.mtime_ns {
+        if streamed < stat.size {
             return Err(ChanError::Io(format!(
-                "{rel} changed while it was read, or does not report its size: it held {} bytes \
-                 when the read began and the read found {streamed}; read it again",
+                "{rel} was cut short while it was read: it held {} bytes when the read began and \
+                 {streamed} were read; read it again",
                 stat.size
             )));
         }
@@ -2172,35 +2167,19 @@ mod loaded_text_tests {
         (streamed, done, result.is_err())
     }
 
-    /// Run `change` on `file`, then put its modification time back, as a
-    /// writer that keeps the time, or a clock coarser than the change, leaves
-    /// it: only the bytes tell the change.
-    fn keeping_mtime(file: &std::path::Path, change: impl FnOnce()) {
-        let mtime = std::fs::metadata(file).unwrap().modified().unwrap();
-        change();
-        std::fs::OpenOptions::new()
-            .write(true)
-            .open(file)
-            .unwrap()
-            .set_modified(mtime)
-            .unwrap();
-    }
-
-    /// A read never says `done` over less than the file its meta announced:
-    /// a file truncated in place after the meta, by another program, ends
-    /// the read early, and the read fails instead, so no reader takes the
-    /// prefix for the whole file.
+    /// A read never says `done` over fewer bytes than its meta announced: a
+    /// file another program truncates in place after the meta ends the read
+    /// early, and the read fails instead, so no reader takes the prefix for
+    /// the whole file.
     #[test]
     fn a_chunked_read_of_a_file_truncated_after_its_meta_fails_rather_than_says_done() {
         let (streamed, done, failed) = read_changed_in_place(|file| {
-            keeping_mtime(file, || {
-                std::fs::OpenOptions::new()
-                    .write(true)
-                    .open(file)
-                    .unwrap()
-                    .set_len(3)
-                    .unwrap();
-            });
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(file)
+                .unwrap()
+                .set_len(3)
+                .unwrap();
         });
         assert_eq!(
             (done, failed),
@@ -2209,71 +2188,52 @@ mod loaded_text_tests {
         );
     }
 
-    /// Nor over more: bytes appended in place after the meta are not the
-    /// file the meta announced, and the read fails, having streamed none of
-    /// the bytes past the size it announced.
+    /// A read that finds more than its meta announced, a file appended to
+    /// while it was read, reads to the end and says `done` over all of it:
+    /// it is a whole file, which a log being written always is, and the
+    /// meta's modification time no longer names it, so a save made from it
+    /// is refused.
     #[test]
-    fn a_chunked_read_of_a_file_grown_after_its_meta_fails_rather_than_says_done() {
+    fn a_chunked_read_of_a_file_grown_after_its_meta_reads_it_whole_and_says_done() {
         let (streamed, done, failed) = read_changed_in_place(|file| {
             use std::io::Write;
-            keeping_mtime(file, || {
-                std::fs::OpenOptions::new()
-                    .append(true)
-                    .open(file)
-                    .unwrap()
-                    .write_all(b" and more")
-                    .unwrap();
-            });
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(file)
+                .unwrap()
+                .write_all(b" and more")
+                .unwrap();
         });
         assert_eq!(
-            (done, failed, streamed.len() <= "important text".len()),
-            (false, true, true),
-            "(said done, failed, streamed no more than announced) over a grown file; streamed \
-             {streamed:?}"
+            (streamed.as_str(), done, failed),
+            ("important text and more", true, false),
+            "(streamed, said done, failed) over a grown file"
         );
     }
 
-    /// Nor over a file that holds more than the size it reports, as a kernel
-    /// pseudo-file reports none: the read fails rather than say that the
-    /// file is empty, or take bytes no size announced for the whole file.
+    /// So does a read of a kernel pseudo-file, which reports no size and
+    /// holds text: it loads whole.
     #[cfg(target_os = "linux")]
     #[test]
-    fn a_chunked_read_of_a_file_that_holds_more_than_its_size_fails_rather_than_says_done() {
+    fn a_chunked_read_of_a_file_that_holds_more_than_its_size_reads_it_whole_and_says_done() {
         let root = std::path::PathBuf::from(format!("/proc/{}", std::process::id()));
         let rooted = RootedFs::open(root, 1024).unwrap();
         let mut size = None;
+        let mut streamed = String::new();
         let mut done = false;
         let result = rooted.read_text_with_stat_chunked("status", 64, |event| {
             match event {
                 TextReadEvent::Meta(stat) => size = Some(stat.size),
+                TextReadEvent::Chunk(chunk) => streamed.push_str(chunk),
                 TextReadEvent::Done => done = true,
-                TextReadEvent::Chunk(_) => {}
             }
             true
         });
         assert_eq!(
-            (size, done, result.is_err()),
-            (Some(0), false, true),
-            "(the size the meta announced, said done, failed) over a pseudo-file: {result:?}"
-        );
-    }
-
-    /// Nor over bytes rewritten in place at the same size while it read:
-    /// the file's modification time moved, so what was streamed may mix two
-    /// versions of the file, and the read fails.
-    #[test]
-    fn a_chunked_read_of_a_file_rewritten_in_place_after_its_meta_fails_rather_than_says_done() {
-        let (streamed, done, failed) = read_changed_in_place(|file| {
-            use std::io::Write;
-            let mut handle = std::fs::OpenOptions::new().write(true).open(file).unwrap();
-            handle.write_all(b"IMPORTANT TEXT").unwrap();
-            let later = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
-            handle.set_modified(later).unwrap();
-        });
-        assert_eq!(
-            (done, failed),
-            (false, true),
-            "(said done, failed) over a file rewritten at its size; streamed {streamed:?}"
+            (size, done, result.is_err(), streamed.contains("Pid:")),
+            (Some(0), true, false, true),
+            "(the size the meta announced, said done, failed, read its text) over a pseudo-file: \
+             {result:?}"
         );
     }
 }
