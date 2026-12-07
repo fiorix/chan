@@ -230,10 +230,6 @@ export async function sha256Text(text: string): Promise<string> {
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
   return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
-
-/// The SHA-256 of the empty text, which a page without WebCrypto can name.
-const EMPTY_TEXT_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
-
 /// Query suffix for a workspace or standalone Files mutation. `w` names
 /// the writing window so the server can tell every window whose request
 /// made a change. `app=files` selects the standalone contract when asked.
@@ -1234,23 +1230,14 @@ const calls = {
         { ...draftSource(path), target },
       ),
     ),
-  /// `baseText` makes the delete conditional where the window's files route
-  /// is a workspace's: the file is removed only while its text, with its line
-  /// ends as LF, is that text (`base_sha256`, the hash a write names), and is
-  /// kept otherwise, which the route answers as the write conflict. Where the
-  /// page cannot hash a text (no WebCrypto, a plain-HTTP origin) only an
-  /// empty one is named, whose hash is known; any other refuses here, so
-  /// nothing is deleted on a guess.
-  remove: async (path: string, baseText?: string) => {
+  /// `ifEmpty` makes the delete conditional where the window's files route
+  /// is a workspace's (`if_empty=1`): the route removes the file only while
+  /// it is a regular file of size 0 that no live session holds text for, and
+  /// otherwise keeps it and answers 409 `file_not_empty`. The standalone
+  /// surface's delete names nothing.
+  remove: (path: string, opts: { ifEmpty?: boolean } = {}) => {
     let suffix = filesMutationSuffix(false);
-    if (baseText !== undefined && !usesStandaloneFiles()) {
-      const base = baseText.replace(/\r\n?/g, "\n");
-      const hash = typeof crypto !== "undefined" && crypto.subtle
-        ? await sha256Text(base)
-        : base === "" ? EMPTY_TEXT_SHA256 : null;
-      if (hash === null) throw new Error("the page cannot hash the text this delete is based on");
-      suffix += `${suffix === "" ? "?" : "&"}base_sha256=${hash}`;
-    }
+    if (opts.ifEmpty && !usesStandaloneFiles()) suffix += `${suffix === "" ? "?" : "&"}if_empty=1`;
     return mutate<void>("DELETE", `/api/fs/${encPath(path)}${suffix}`);
   },
   downloadUrl: (path: string, root?: TransferRoot) =>

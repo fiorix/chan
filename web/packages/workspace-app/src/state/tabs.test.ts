@@ -1053,14 +1053,14 @@ describe("tab close confirmation", () => {
     });
   });
 
-  // The delete names the text the tab is based on, so the files route keeps
-  // a file another writer changed since (tabs.writeGuards pins the route).
+  // The delete asks for an empty file, so the files route keeps a file that
+  // holds text (tabs.writeGuards pins the route's answers).
   describe("auto-discard empty files on close", () => {
     test("discards an empty file even when its earlier save failed", async () => {
       const remove = vi.spyOn(api, "remove").mockResolvedValue(undefined);
       const pane = resetLayout([fileTab({ content: "", saved: "old", saveError: "the save request failed (disk full)" })]);
       await closeTab(pane.id, "file-1");
-      expect(remove).toHaveBeenCalledWith("notes/a.md", "old");
+      expect(remove).toHaveBeenCalledWith("notes/a.md", { ifEmpty: true });
       expect(confirmState.open).toBe(false);
       expect(activePane().tabs).toHaveLength(0);
     });
@@ -1070,7 +1070,7 @@ describe("tab close confirmation", () => {
         fileTab({ path: "notes/a.md", content: "", saved: "old", openedEmpty: false }),
       ]);
       await closeTab(pane.id, "file-1");
-      expect(remove).toHaveBeenCalledWith("notes/a.md", "old");
+      expect(remove).toHaveBeenCalledWith("notes/a.md", { ifEmpty: true });
       expect(activePane().tabs).toHaveLength(0);
     });
 
@@ -1080,7 +1080,7 @@ describe("tab close confirmation", () => {
         fileTab({ path: "notes/a.md", content: "", saved: "", openedEmpty: true }),
       ]);
       await closeTab(pane.id, "file-1");
-      expect(remove).toHaveBeenCalledWith("notes/a.md", "");
+      expect(remove).toHaveBeenCalledWith("notes/a.md", { ifEmpty: true });
       expect(activePane().tabs).toHaveLength(0);
     });
 
@@ -1167,7 +1167,7 @@ describe("tab close confirmation", () => {
         fileTab({ path: "notes/a.md", content: "", saved: "had content" }),
       ]);
       await closeTab(pane.id, "file-1");
-      expect(remove).toHaveBeenCalledWith("notes/a.md", "had content");
+      expect(remove).toHaveBeenCalledWith("notes/a.md", { ifEmpty: true });
       remove.mockClear();
 
       reopenClosedTab();
@@ -1175,6 +1175,22 @@ describe("tab close confirmation", () => {
         activePane().tabs.some((t) => t.kind === "file" && t.path === "notes/a.md"),
       ).toBe(false);
       expect(remove).not.toHaveBeenCalled();
+    });
+
+    test("a file the discard kept because it is not empty closes its tab and can be reopened", async () => {
+      const remove = vi.spyOn(api, "remove").mockRejectedValue(new ApiError(409, "the file is not empty, so it was kept", {
+        error: "the file is not empty, so it was kept", code: "file_not_empty",
+      }));
+      const pane = resetLayout([
+        fileTab({ path: "notes/a.md", content: "", saved: "had content" }),
+      ]);
+      await closeTab(pane.id, "file-1");
+      const closed = { asked: remove.mock.calls.length, open: activePane().tabs.length };
+      remove.mockClear();
+
+      reopenClosedTab();
+      expect({ closed, reopened: activePane().tabs.some((t) => t.kind === "file" && t.path === "notes/a.md") })
+        .toEqual({ closed: { asked: 1, open: 0 }, reopened: true });
     });
   });
 

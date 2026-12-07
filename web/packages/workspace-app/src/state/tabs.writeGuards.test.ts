@@ -101,7 +101,8 @@ let tokenless = false;
 let session: { version: number; epoch: string } | null = null;
 /// The authority version every write names, in order (null where none).
 let versions: (string | null)[] = [];
-/// The base hash every delete names, in order (null where none).
+/// What every delete asks of the file (`if_empty`), in order (null where it
+/// asks nothing).
 let deletes: (string | null)[] = [];
 
 function json(status: number, body: unknown): Response {
@@ -196,14 +197,14 @@ function serve(): void {
       return answer;
     }
     if (init?.method === "DELETE") {
-      // The files route's delete: one that names a base hash removes the
-      // file only while its text hashes to it, and keeps it otherwise.
-      const base = url.searchParams.get("base_sha256");
-      deletes.push(base);
-      if (file === null) return json(404, { error: `not found: ${PATH}` });
-      if (base !== null && sha256(lf(file.text)) !== base) {
-        return json(409, { error: "file changed on disk since it was read", code: "write_conflict",
-          current_mtime: 1, current_mtime_ns: file.token, disk_conflicted: false });
+      // The files route's delete. One that asks for an empty file removes a
+      // regular file of size 0 only, keeps any other (409 file_not_empty),
+      // and finds a missing one gone (404).
+      const ifEmpty = url.searchParams.get("if_empty");
+      deletes.push(ifEmpty);
+      if (file === null) return json(404, { error: `io error: not found: ${PATH}` });
+      if (ifEmpty !== null && file.text !== "") {
+        return json(409, { error: "the file is not empty, so it was kept", code: "file_not_empty" });
       }
       file = null;
       return new Response(null, { status: 204 });
@@ -1211,28 +1212,45 @@ describe("a resolution of a session's disk conflict that fails", () => {
 });
 
 describe("the close's discard of an empty file", () => {
-  test("a tab that read an empty file another program has filled since is closed: the delete names the empty text's hash, so the filled file is kept and the tab closes", async () => {
+  let notes: string[] = [];
+  beforeEach(() => {
+    notes = [];
+    setNotifyHandler((msg) => notes.push(msg));
+  });
+  afterEach(() => setNotifyHandler(() => {}));
+
+  test("a tab that read an empty file another program has filled since is closed: the delete asks for an empty file, so the filled file is kept, the tab closes and the status line says so", async () => {
     file = { text: "", token: "100" };
     await loadedTab();
     file = { text: "theirs", token: "101" };
     await closeTab("pane-test", TAB);
-    expect({ deletes, file: file?.text ?? null, open: readTab(TAB) !== undefined })
-      .toEqual({ deletes: [sha256("")], file: "theirs", open: false });
+    expect({ deletes, file: file?.text ?? null, open: readTab(TAB) !== undefined, notes })
+      .toEqual({ deletes: ["1"], file: "theirs", open: false, notes: ["Closed a.md without deleting the file: it is not empty"] });
   });
 
-  test("a tab that read an empty file still empty is closed: the delete names the empty text's hash and removes the file", async () => {
+  test("a tab that read an empty file still empty is closed: the delete asks for an empty file and removes it", async () => {
     file = { text: "", token: "100" };
     await loadedTab();
     await closeTab("pane-test", TAB);
-    expect({ deletes, file, open: readTab(TAB) !== undefined }).toEqual({ deletes: [sha256("")], file: null, open: false });
+    expect({ deletes, file, open: readTab(TAB) !== undefined, notes })
+      .toEqual({ deletes: ["1"], file: null, open: false, notes: ["Discarded empty file a.md"] });
   });
 
-  test("a tab emptied by the person, whose file another program changed since it was read, is closed: the delete names the hash of the text the tab read, so the changed file is kept", async () => {
+  test("a tab the person emptied is closed: the file holds the text it read, so it is kept, the tab closes and the status line says so", async () => {
     file = { text: "read", token: "100" };
     await loadedTab();
     readTab(TAB)!.content = "";
-    file = { text: "theirs", token: "101" };
     await closeTab("pane-test", TAB);
-    expect({ deletes, file: file?.text ?? null }).toEqual({ deletes: [sha256("read")], file: "theirs" });
+    expect({ deletes, file: file?.text ?? null, puts: puts.length, open: readTab(TAB) !== undefined, notes })
+      .toEqual({ deletes: ["1"], file: "read", puts: 0, open: false, notes: ["Closed a.md without deleting the file: it is not empty"] });
+  });
+
+  test("a tab that read an empty file another program deleted since is closed: the file is gone already, and the tab closes", async () => {
+    file = { text: "", token: "100" };
+    await loadedTab();
+    file = null;
+    await closeTab("pane-test", TAB);
+    expect({ deletes, file, open: readTab(TAB) !== undefined, notes })
+      .toEqual({ deletes: ["1"], file: null, open: false, notes: ["Discarded empty file a.md"] });
   });
 });

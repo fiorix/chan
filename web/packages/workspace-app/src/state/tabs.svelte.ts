@@ -4625,6 +4625,7 @@ async function closeTabOnce(
   const movingOut = tab.kind === "terminal" && terminalsMovingOut.has(tabId);
   const movedSession = tab.kind === "terminal" ? (tab.terminalSessionId ?? null) : null;
   let discarded = false;
+  let emptyDiscard: EmptyFileDiscard = "failed";
   // Draft and empty-file closes inspect the buffer before the save funnel.
   if (tab.kind === "file" && !opts?.force) pendingEditFlushes.get(tab.id)?.();
   // A forced close runs no draft flow, so the draft's file is where it was
@@ -4643,13 +4644,14 @@ async function closeTabOnce(
   } else if (
     !opts?.force &&
     shouldDiscardEmptyFileOnClose(tab) &&
-    (await discardEmptyFileOnClose(tab))
+    (emptyDiscard = await discardEmptyFileOnClose(tab)) !== "failed"
   ) {
-    // An empty editable file was auto-discarded; fall through to remove its
-    // tab. Skipping confirmCloseTabs is deliberate: it autosaves dirty tabs,
-    // which would write the empty buffer to disk before the close. The sync
-    // predicate short-circuits non-files so their close timing is unchanged.
-    discarded = true;
+    // An empty editable file was auto-discarded, or kept because it is not
+    // empty; fall through to remove its tab. Skipping confirmCloseTabs is
+    // deliberate: it autosaves dirty tabs, which would write the empty buffer
+    // to disk before the close. The sync predicate short-circuits non-files
+    // so their close timing is unchanged. A kept file can be reopened.
+    discarded = emptyDiscard === "deleted";
   } else if (!(await confirmCloseTabs([tab], opts))) {
     return;
   }
@@ -4889,32 +4891,41 @@ function shouldDiscardEmptyFileOnClose(tab: Tab): tab is FileTab {
   );
 }
 
+/// How the close's discard of an empty file ended: the file deleted (or gone
+/// already), kept because it is not empty, or the delete failed.
+type EmptyFileDiscard = "deleted" | "kept" | "failed";
+
 /// Delete an empty editable file on close -- the generalization of the draft
 /// empty-discard above -- silently (no confirm prompt, a brief toast). Deletes
 /// via `api.remove` directly, not fileOps.remove (which prompts and recursively
-/// closes path-matching tabs). The delete names the text the tab's buffer is
-/// based on (the empty text of a file that opened empty, or the text a person
-/// emptied), so the files route keeps a file another writer filled or changed
-/// since and the close does not delete that writer's text. Returns true when
-/// it discarded -- the caller then skips confirmCloseTabs and removes the tab
-/// -- or false when the delete failed or was refused, so the close falls back
-/// to a normal path and the tab is not trapped.
-async function discardEmptyFileOnClose(tab: FileTab): Promise<boolean> {
+/// closes path-matching tabs). The delete asks for an empty file, so the files
+/// route keeps a file that holds text (one another writer filled since, or the
+/// one a person emptied the buffer of) and the close deletes no one's text;
+/// the tab closes all the same and the status line says the file was kept.
+/// Answers "deleted" or "kept" -- the caller then skips confirmCloseTabs and
+/// removes the tab, a deleted file leaving nothing to reopen -- or "failed",
+/// so the close falls back to a normal path and the tab is not trapped.
+async function discardEmptyFileOnClose(tab: FileTab): Promise<EmptyFileDiscard> {
   // Detach the doc session BEFORE the remove: a live session's detach
   // flush racing the delete could resurrect the file (the server's
   // reconciler stops the flush clock on Removed, but only if the detach
   // has landed by then).
   releaseDocSessionForTab(tab.id, true);
+  const name = basename(tab.path);
   try {
-    await api.remove(tab.path, tab.saved);
-  } catch {
-    return false;
+    await api.remove(tab.path, { ifEmpty: true });
+  } catch (e) {
+    if (e instanceof ApiError && e.status === 409 && apiErrorCode(e) === "file_not_empty") {
+      notify(`Closed ${name} without deleting the file: it is not empty`);
+      return "kept";
+    }
+    // A file already gone is as discarded.
+    if (!(e instanceof ApiError && e.status === 404)) return "failed";
   }
   clearCaretsUnder(tab.path);
   forgetLinkKinds();
-  const name = basename(tab.path);
   notify(`Discarded empty file ${name}`);
-  return true;
+  return "deleted";
 }
 
 export async function saveDraftTabToWorkspace(tab: FileTab): Promise<boolean> {
