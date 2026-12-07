@@ -1086,7 +1086,7 @@ describe("create-only through Hybrid Nav goes with the base the committed tab na
     return node.tabs.find((t) => t.id === TAB) as FileTab;
   }
 
-  test("a load gives the live tab the file's token while text typed into the shown copy is committed: the committed tab keeps its base and stays create-only", async () => {
+  test("text typed in the mode, then a Reload: the Reload gives the tab the file's text and token, so the committed tab names that token, not create-only, and its save writes the file's text with nothing asked", async () => {
     file = { text: "theirs", token: "300" };
     resetLayout([missingTab({ savedMtime: null, savedMtimeNs: null })]);
     await saveMissingTabHere(TAB);
@@ -1100,17 +1100,17 @@ describe("create-only through Hybrid Nav goes with the base the committed tab na
     await saveTab(t);
 
     expect({ committed, put: puts.at(-1), file: file?.text, prompt: prompt() }).toEqual({
-      committed: { content: `${TYPED} and typed in nav`, token: null },
-      put: { token: null, base: null, ifAbsent: "1", body: `${TYPED} and typed in nav` },
+      committed: { content: "theirs", token: "300" },
+      put: { token: "300", base: sha256("theirs"), ifAbsent: null, body: "theirs" },
       file: "theirs",
-      prompt: { open: true, tab: TAB, current: "300" },
+      prompt: { open: false, tab: null, current: null },
     });
   });
 
-  // A classic write waits for the mode's end, so a save asked for during the
-  // mode writes nothing: the live tab names no token at the commit, and the
-  // committed tab stays create-only.
-  test("a save of the tab asked for during the mode is held to the mode's end, nothing typed into the shown copy: the committed tab stays create-only, and its write creates the file", async () => {
+  // A classic write runs during the mode as it does outside it: the save
+  // creates the file, create only, and the tab takes that write's token, which
+  // ends create-only on the tab the commit keeps.
+  test("a save of the tab asked for during the mode writes then, create only, and creates the file: the committed tab names the token that write gave it, and its next write names that token", async () => {
     resetLayout([missingTab()]);
     failNextPut = true;
     await saveMissingTabHere(TAB);
@@ -1118,22 +1118,25 @@ describe("create-only through Hybrid Nav goes with the base the committed tab na
     const before = puts.length;
     await saveTab(readTab(TAB)!);
     const during = puts.length - before;
+    const created = puts.at(-1);
     commitPaneMode();
     const t = readTab(TAB)!;
     t.content = `${TYPED}!`;
     await saveTab(t);
 
-    expect({ during, put: puts.at(-1), prompt: conflictDialog.open, file: file?.text }).toEqual({
-      during: 0,
-      put: { token: null, base: null, ifAbsent: "1", body: `${TYPED}!` },
+    expect({ during, created, put: puts.at(-1), prompt: conflictDialog.open, file: file?.text }).toEqual({
+      during: 1,
+      created: { token: null, base: null, ifAbsent: "1", body: TYPED },
+      put: { token: "1", base: sha256(TYPED), ifAbsent: null, body: `${TYPED}!` },
       prompt: false,
       file: `${TYPED}!`,
     });
   });
 
-  // Guards: where the committed tab takes the live tab's base, it takes
-  // create-only's end with it.
-  test("a load gives the live tab the file's text and token, nothing typed into the shown copy: the committed tab names its token, not create-only", async () => {
+  // Guards: the committed tab is the tab a load or a rename wrote during the
+  // mode. Where a load gave it a token, create-only ended with it; where a
+  // rename moved it, it is on the new path, create-only still.
+  test("a load during the mode gives the tab the file's text and token, nothing typed: the committed tab names its token, not create-only", async () => {
     file = { text: "theirs", token: "300" };
     resetLayout([missingTab({ savedMtime: null, savedMtimeNs: null })]);
     await saveMissingTabHere(TAB);
@@ -1152,7 +1155,7 @@ describe("create-only through Hybrid Nav goes with the base the committed tab na
     });
   });
 
-  test("a rename on the live tree during the mode: the committed tab is on the file's new path, create-only, and its save meets that file as the write conflict", async () => {
+  test("a rename during the mode: the committed tab is on the file's new path, create-only, and its save meets that file as the write conflict", async () => {
     resetLayout([missingTab()]);
     afterRead = () => (file = { text: "theirs", token: "300" });
     await saveMissingTabHere(TAB);

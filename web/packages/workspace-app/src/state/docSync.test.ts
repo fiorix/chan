@@ -3559,11 +3559,10 @@ describe("a session follows its tab through a move", () => {
   });
 
   test("a status change during Hybrid Nav reaches the committed tab", async () => {
-    // A commit replaces the tree with a clone of the draft taken at entry,
-    // so a status the session mirrored while the draft was up lands on a
-    // tab the commit throws away. The committed tab then keeps the
-    // "attached" it entered with, and that frozen mirror is what tells the
-    // classic save path to stand down.
+    // The draft's panes hold the tab the layout holds, and the commit keeps
+    // it, so a status the session mirrored while the draft was up is on the
+    // committed tab. A tab left at "attached" over a session that has
+    // stopped owning saves would tell the classic save path to stand down.
     const write = vi.spyOn(api, "write").mockResolvedValue({ mtime: 2, mtime_ns: "2" });
     const tab = fileTab();
     resetLayout([tab]);
@@ -3588,11 +3587,11 @@ describe("a session follows its tab through a move", () => {
   });
 
   test("a conflict frame during Hybrid Nav reaches the committed tab", async () => {
-    // The session writes the conflict flag through the live tree, and the
-    // commit replaces that tree with the draft's entry-time clone. The
-    // server sends the transition once, so a flag lost here is not resent:
-    // the banner never shows, the tab still reads attached so autosave
-    // stands down, and the authority accepts pushes it will not flush.
+    // The session writes the conflict flag on the tab the layout holds,
+    // which the commit keeps. The server sends the transition once, so a
+    // flag lost at the commit would not be resent: the banner would never
+    // show, the tab would still read attached so autosave would stand down,
+    // and the authority would accept pushes it will not flush.
     const tab = fileTab();
     resetLayout([tab]);
     const { sock, cleanup } = await attached(tab);

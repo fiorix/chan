@@ -970,17 +970,16 @@ describe("save funnel", () => {
     expect(isDirty(tab)).toBe(true);
   });
 
-  test("a save timeout marks the tab committed by pane mode", async () => {
+  test("a save timeout marks the tab a move put in the layout", async () => {
     vi.useFakeTimers();
     const write = vi.spyOn(api, "write");
-    const [tab] = installTabs([sceneTab()]);
+    const [tab] = installTabs([sceneTab(), sceneTab()]);
     const { session } = attached(tab);
     session.pushScene([elem("moved", 2)]);
     tab.content = sceneBufferWith("moved");
     const saving = saveTab(tab);
     await vi.advanceTimersByTimeAsync(SCENE_FLUSH_TIMEOUT_MS);
-    enterPaneMode();
-    commitPaneMode();
+    reorderTab("pane-scene-test", tab.id, 1);
     const moved = readTab(tab.id)!;
     expect(moved).not.toBe(tab);
     await vi.advanceTimersByTimeAsync(SCENE_FALLBACK_SETTLE_MS);
@@ -1407,10 +1406,10 @@ describe("a degraded session has exactly one writer", () => {
 
 // ---- a session whose tab was replaced under it -------------------------------
 //
-// A move rebuilds a tab as a clone and a Hybrid Nav commit replaces the whole
-// tree, while the session survives both without rebinding. Everything the
-// session writes has to land on the object the layout holds, or the canvas
-// reads a status its session left behind.
+// A move rebuilds a tab as a clone, and a Hybrid Nav commit rebuilds the
+// panes around the tab the layout holds, while the session survives both
+// without rebinding. Everything the session writes has to land on the object
+// the layout holds, or the canvas reads a status its session left behind.
 
 describe("a scene session follows its tab through a move", () => {
   test("a status change after a reorder reaches the tab in the layout", () => {
@@ -1428,9 +1427,10 @@ describe("a scene session follows its tab through a move", () => {
   });
 
   test("a status change during Hybrid Nav reaches the committed tab", async () => {
-    // A commit replaces the tree with a clone of the draft taken at entry, so
-    // a status mirrored while the draft was up lands on a tab the commit
-    // throws away, and the committed tab keeps the "attached" it entered with.
+    // The draft's panes hold the tab the layout holds, and the commit keeps
+    // it, so a status mirrored while the draft was up is on the committed
+    // tab. A tab left at "attached" over a session that has stopped owning
+    // saves would swallow the classic save.
     const write = vi.spyOn(api, "write").mockResolvedValue({ mtime: 2, mtime_ns: "2" });
     const [tab] = installTabs([sceneTab()]);
     const { session } = attached(tab!);
@@ -1553,11 +1553,12 @@ describe("the saved mark after the canvas mirrors its board", () => {
   });
 });
 
-// While Hybrid Nav is up the app renders the draft, so a board mirrors into
-// the draft's tab, and the commit puts that buffer over the saved text of the
-// tab the session marked meanwhile, the one the mode was entered with.
+// While Hybrid Nav is up the app renders the draft, whose panes hold the tab
+// the layout holds: a board mirrors into that tab, the session marks it, and
+// the commit keeps it.
 describe("the saved mark through a Hybrid Nav commit", () => {
-  /// The tab the app renders while the mode is up: the draft's copy.
+  /// The tab the app renders while the mode is up: the one the draft's panes
+  /// hold, which is the layout's.
   function renderedTab(id: string): FileTab {
     for (const node of Object.values(activeLayout().nodes)) {
       if (node.kind !== "leaf") continue;

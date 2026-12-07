@@ -23,9 +23,10 @@ import {
   isDocSavePaused,
   overwriteConflictedTab,
   overwriteDiskConflict,
+  paneMode,
   reloadConflictedTab,
-  shownFileTabById,
   type FileTab,
+  type LeafNode,
 } from "./tabs.svelte";
 import { confirmState, resolveConfirm } from "./confirm.svelte";
 import { setNotifyHandler } from "./notify.svelte";
@@ -237,12 +238,12 @@ describe("a resolution's caller adopts the answer on the tab the layout holds af
 });
 
 describe("the dialog's Reload answered while Hybrid Nav is up", () => {
-  // The mode is entered while the Reload's request is out: the shown copy is
-  // the tab as it was then, and the answer replaces the layout's copy. The
-  // person then sees the shown copy, and what they type goes there. A disk
-  // conflict's Reload goes through the resolve route, which answers with the
-  // file, or 404 where no session holds the path, so the file is read; a
-  // write conflict's Reload reads the file.
+  // The mode is entered while the Reload's request is out. Its draft's pane
+  // holds the tab the layout holds, so the answer replaces the text the
+  // person sees, and what they type next goes over it. A disk conflict's
+  // Reload goes through the resolve route, which answers with the file, or
+  // 404 where no session holds the path, so the file is read; a write
+  // conflict's Reload reads the file.
   const RELOADS = [
     ["a disk conflict's Reload, through the resolve route", true, "answers"],
     ["a disk conflict's Reload the resolve route answers 404, by a read of the file", true, "404"],
@@ -253,7 +254,7 @@ describe("the dialog's Reload answered while Hybrid Nav is up", () => {
     ["more typed, then Enter", " more"],
   ] as const).map(([then, typed]) => [how, then, diskConflicted, route, typed] as const));
 
-  test.each(CASES)("%s, then %s: the shown copy takes the file's text at once, and the committed tab holds that text and its base, not the text the shown copy held", async (_how, _then, diskConflicted, route, typed) => {
+  test.each(CASES)("%s, then %s: the tab the mode shows takes the file's text at once, and the committed tab holds that text and its base, not the text the tab held before the Reload", async (_how, _then, diskConflicted, route, typed) => {
     const k = KINDS.document;
     resetLayout([{ ...conflicted("document", k.mine), diskConflicted }]);
     vi.spyOn(api, "resolveSessionConflict").mockImplementation(async () => {
@@ -269,7 +270,7 @@ describe("the dialog's Reload answered while Hybrid Nav is up", () => {
     dialogFor("document");
     conflictDialog.diskConflicted = diskConflicted;
     await reloadConflictedTab();
-    const shown = shownFileTabById(TAB)!;
+    const shown = (paneMode.draft!.nodes["pane-test"] as LeafNode).tabs.find((t) => t.id === TAB) as FileTab;
     const shownAtOnce = { content: shown.content, saved: shown.saved, token: shown.savedMtimeNs ?? null };
     shown.content += typed;
     commitPaneMode();

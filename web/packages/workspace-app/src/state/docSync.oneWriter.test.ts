@@ -32,8 +32,8 @@ import {
   activeLayout, cancelPaneMode, clearRecentlyClosedTabsForTest, closeTab, commitPaneMode, conflictDialog,
   dismissConflict, DOC_SAVE_SENTENCES, enterPaneMode, forceReloadFromDisk, isDirty, isDocSavePaused, isDocUnflushed,
   liveFileTabById, overwriteConflictedTab, overwriteDiskConflict, refreshTabFromDisk, registerPendingEditFlush,
-  reconcileLayout, rekeyTabsForRename, reloadConflictedTab, reloadTabFromDisk, saveMissingTabHere, saveTab, scheduleAutosave,
-  scheduleMissingFileCheck, serializeLayout, type FileTab, type SerLeaf, type Tab,
+  reconcileLayout, rekeyTabsForRename, reloadConflictedTab, reloadTabFromDisk, reorderTab, saveMissingTabHere, saveTab,
+  scheduleAutosave, scheduleMissingFileCheck, serializeLayout, type FileTab, type SerLeaf, type Tab,
 } from "./tabs.svelte";
 import { confirmState, resolveConfirm } from "./confirm.svelte";
 import * as notifications from "./notify.svelte";
@@ -1485,8 +1485,9 @@ describe("every caller of a save, while the session keeps it", () => {
     await vi.advanceTimersByTimeAsync(1000);
     last().drop();
     append(f.view, "X"); await micro();
-    // A copy from before the session mirrored onto the tab, as a Hybrid Nav
-    // draft holds one: the session is asked by the tab's id.
+    // A copy from before the session mirrored onto the tab, as a holder of
+    // the object a move replaced has one: the session is asked by the tab's
+    // id.
     const copy: FileTab = { ...writer(), doc: undefined };
     await saveTab(copy);
     expect({ writes, state: writer().doc?.state, ...kept() }).toEqual({
@@ -2786,31 +2787,33 @@ describe("a tab that carries the unsaved mark an earlier session's held save lef
 });
 
 describe("a tab object that carries no mirror of its session", () => {
-  const draft = () => {
-    const node = Object.values(activeLayout().nodes).find(n => n.kind === "leaf" && n.tabs.some(t => t.id === "writer"));
-    return (node?.kind === "leaf" ? node.tabs.find(t => t.id === "writer") : undefined) as FileTab;
-  };
-  /// Hybrid Nav entered over a tab with no session yet, which then gets one:
-  /// the session mirrors onto the layout's tab and the draft's copy has none.
-  async function attachedUnderDraft(over: Partial<FileTab> = {}, initial = "hello") {
-    resetLayout([fileTab({ id: "writer", mode: "source", content: initial, saved: initial, ...over })]);
-    enterPaneMode();
+  /// The object the layout held for the writer until a move put a copy in
+  /// its place: a holder handed it before the move still has it.
+  let replaced: FileTab;
+  /// A tab with no session yet, moved within its pane, which then gets one:
+  /// the session mirrors onto the tab the layout holds, and the object the
+  /// move replaced has none.
+  async function attachedAfterAMove(over: Partial<FileTab> = {}, initial = "hello") {
+    resetLayout([fileTab({ id: "writer", mode: "source", content: initial, saved: initial, ...over }),
+      fileTab({ id: "beside", path: "notes/b.md" })]);
+    replaced = readTab("writer")!;
+    reorderTab("pane-test", "writer", 1);
     const authority = new Authority(initial);
     server = authority;
     const session = acquireDocSession(liveFileTabById("writer")!)!;
     const socket = last();
     await micro();
     authority.attach(socket); await socket.drain();
-    expect({ copy: draft().doc ?? null, live: liveFileTabById("writer")!.doc !== undefined }).toEqual({ copy: null, live: true });
+    expect({ held: liveFileTabById("writer") === replaced, copy: replaced.doc ?? null,
+      live: liveFileTabById("writer")!.doc !== undefined }).toEqual({ held: false, copy: null, live: true });
     return { authority, session, socket };
   }
 
-  test("a save handed the draft's copy of a clean attached tab asks the session and marks nothing", async () => {
-    const f = await attachedUnderDraft();
-    await saveTab(draft());
+  test("a save handed the object a move replaced, of a clean attached tab, asks the session and marks nothing", async () => {
+    const f = await attachedAfterAMove();
+    await saveTab(replaced);
     expect({ writes, line: liveFileTabById("writer")!.saveError ?? null, mark: liveFileTabById("writer")!.unresolvedLiveSave === true })
       .toEqual({ writes: [], line: null, mark: false });
-    commitPaneMode();
     f.authority.closed = true;
     f.socket.inbound.push({ type: "closed", reason: "reset" });
     await f.socket.drain();
@@ -2823,11 +2826,11 @@ describe("a tab object that carries no mirror of its session", () => {
     ["a choice between two texts is open", { content: "local", saved: "base" }, "server", SENTENCES.choosing],
     ["the tab's text waits for an editor to push from", { content: "local", saved: "hello" }, "hello", SENTENCES.waitingForEditor],
   ] as const)("a save refused because %s says so on the layout's tab", async (_why, over, initial, sentence) => {
-    await attachedUnderDraft(over, initial);
+    await attachedAfterAMove(over, initial);
     const live = liveFileTabById("writer")!;
     live.saveError = null;
-    await saveTab(draft());
-    expect({ live: live.saveError, copy: draft().saveError ?? null }).toEqual({ live: sentence, copy: null });
+    await saveTab(replaced);
+    expect({ live: live.saveError, copy: replaced.saveError ?? null }).toEqual({ live: sentence, copy: null });
   });
 });
 
@@ -6944,10 +6947,9 @@ describe("the choices, the attach and the end with no editor carrying the text",
   });
 });
 
-/// The writer's copy in Hybrid Nav's draft: what the app shows while the mode
-/// is up, what an editor mounted then writes, and what the commit keeps. The
-/// layout's copy keeps the text it held when the mode was entered, and a
-/// cancel keeps that copy.
+/// The writer's tab as the layout the app shows holds it. While Hybrid Nav is
+/// up that layout is the draft, whose panes hold the object the layout holds:
+/// the tab an editor mounted then writes is the tab `writer()` reads.
 function drafted(): FileTab {
   const node = Object.values(activeLayout().nodes).find(n => n.kind === "leaf" && n.tabs.some(t => t.id === "writer"));
   return (node?.kind === "leaf" ? node.tabs.find(t => t.id === "writer") : undefined) as FileTab;
@@ -6956,8 +6958,8 @@ function drafted(): FileTab {
 describe("under Hybrid Nav the session reads and replaces the text the person sees", () => {
   /// Hybrid Nav entered over the writer alone, attached at hello; another
   /// writer's "!" taken and heard while the writer's editor carries the text,
-  /// so it lands in the draft's copy; where `typed`, the socket lost and Z
-  /// typed; then the editor swapped out, with none bound in its place yet.
+  /// so it lands in the tab; where `typed`, the socket lost and Z typed; then
+  /// the editor swapped out, with none bound in its place yet.
   async function swappedAfterAPeerEdit(f: Fixture, typed: boolean) {
     releaseDocSession("observer", { immediate: true });
     enterPaneMode();
@@ -6969,7 +6971,8 @@ describe("under Hybrid Nav the session reads and replaces the text the person se
     }
     unmount(f);
     expect({ draft: drafted().content, layout: writer().content, ...named() }).toEqual({
-      draft: typed ? "hello!Z" : "hello!", layout: "hello", saved: "hello!", version: 1, epoch: f.authority.epoch, mtime: "1000000000",
+      draft: typed ? "hello!Z" : "hello!", layout: typed ? "hello!Z" : "hello!", saved: "hello!", version: 1,
+      epoch: f.authority.epoch, mtime: "1000000000",
     });
   }
   /// The other writer's "!" deleted again and the deletion written, heard on
@@ -6991,7 +6994,7 @@ describe("under Hybrid Nav the session reads and replaces the text the person se
     ["a release", async () => { releaseDocSession("writer", { immediate: true }); }],
   ];
 
-  test.each(ENDS)("another writer's edit taken in the draft's copy, the editor swapped out, that edit deleted again and written, then %s and the commit: the tab names the text its own descends from, so its save meets the deletion as a conflict, both texts kept", async (_how, end) => {
+  test.each(ENDS)("another writer's edit taken while the mode is up, the editor swapped out, that edit deleted again and written, then %s and the commit: the tab names the text its own descends from, so its save meets the deletion as a conflict, both texts kept", async (_how, end) => {
     const f = await setup();
     await swappedAfterAPeerEdit(f, false);
     await deletedAndWritten(f, false);
@@ -7007,7 +7010,7 @@ describe("under Hybrid Nav the session reads and replaces the text the person se
     });
   });
 
-  test.each(ENDS)("another writer's edit taken in the draft's copy, the socket lost, Z typed and the editor swapped out, that edit deleted again, written and heard on the redial, then %s and the commit: the tab names the text its own descends from, so its save meets the deletion as a conflict, both texts kept", async (_how, end) => {
+  test.each(ENDS)("another writer's edit taken while the mode is up, the socket lost, Z typed and the editor swapped out, that edit deleted again, written and heard on the redial, then %s and the commit: the tab names the text its own descends from, so its save meets the deletion as a conflict, both texts kept", async (_how, end) => {
     const f = await setup();
     await swappedAfterAPeerEdit(f, true);
     await deletedAndWritten(f, true);
@@ -7021,7 +7024,7 @@ describe("under Hybrid Nav the session reads and replaces the text the person se
     });
   });
 
-  test("another writer's edit taken in the draft's copy, the editor swapped out and that edit deleted again, then a release, the commit and a session that takes the tab again: the tab holds nothing of its own past the deletion, so it takes the server's text with nothing asked or sent", async () => {
+  test("another writer's edit taken while the mode is up, the editor swapped out and that edit deleted again, then a release, the commit and a session that takes the tab again: the tab holds nothing of its own past the deletion, so it takes the server's text with nothing asked or sent", async () => {
     const f = await setup();
     await swappedAfterAPeerEdit(f, false);
     f.authority.take("hello");
@@ -7039,7 +7042,7 @@ describe("under Hybrid Nav the session reads and replaces the text the person se
     });
   });
 
-  test.each(ENDS)("another writer's edit taken in the draft's copy, the editor swapped out, that edit deleted, made again and written, then %s and the mode cancelled: the layout's copy takes the draft's text, which is the server's, so its save writes that text and loses nothing of the other writer's", async (_how, end) => {
+  test.each(ENDS)("another writer's edit taken while the mode is up, the editor swapped out, that edit deleted, made again and written, then %s and the mode cancelled: the tab's text is the server's, so the session's end names the server's text and file time on it, and its save writes that text with nothing asked and loses nothing of the other writer's", async (_how, end) => {
     const f = await setup();
     await swappedAfterAPeerEdit(f, false);
     f.authority.take("hello");
@@ -7050,16 +7053,16 @@ describe("under Hybrid Nav the session reads and replaces the text the person se
     const ended = named();
     cancelPaneMode();
     await save();
-    // After the closed frame the files route writes the file itself, which
-    // holds the text the tab names as its base and takes the save whatever
-    // time it names; the live object takes a text it holds already.
+    // After the closed frame the files route writes the file itself, under
+    // the file time the tab names; the live object takes a text it holds
+    // already.
     expect({ ended, saved: met(f) }).toEqual({
-      ended: { saved: "hello!", version: 1, epoch: f.authority.epoch, mtime: "1000000000" },
+      ended: { saved: "hello!", version: 3, epoch: f.authority.epoch, mtime: "2000000000" },
       saved: { dialog: false, tab: "hello!", unsaved: false, server: "hello!", disk: "hello!", writes: ["hello!"] },
     });
   });
 
-  /// Hybrid Nav entered, Y typed in the draft's copy, taken and not written,
+  /// Hybrid Nav entered, Y typed, taken and not written,
   /// the editor swapped out, the socket lost and the server's object built
   /// again from the file without Y: the redial's snapshot of hello comes
   /// while no editor carries the tab's text.
@@ -7073,10 +7076,10 @@ describe("under Hybrid Nav the session reads and replaces the text the person se
     server = f.authority;
     await vi.advanceTimersByTimeAsync(500);
     await redial(f);
-    expect({ draft: drafted().content, layout: writer().content }).toEqual({ draft: "helloY", layout: "hello" });
+    expect({ draft: drafted().content, layout: writer().content }).toEqual({ draft: "helloY", layout: "helloY" });
   }
 
-  test("Y typed in the draft's copy, taken and not written, the editor swapped out, the socket lost and the server's object built again from the file without Y, then the commit: the tab keeps Y and reads unsaved, and a close asks", async () => {
+  test("Y typed while the mode is up, taken and not written, the editor swapped out, the socket lost and the server's object built again from the file without Y, then the commit: the tab keeps Y and reads unsaved, and a close asks", async () => {
     const f = await setup();
     await rebuiltWithoutYInTheDraft(f);
     const asked = { choice: f.session.firstAttachChoicePending(), reason: writer().doc?.choiceReason ?? null };
@@ -7105,19 +7108,19 @@ describe("under Hybrid Nav the session reads and replaces the text the person se
     });
   });
 
-  /// Hybrid Nav entered over the writer alone, the socket lost, Z typed in the
-  /// draft's copy, and the editor swapped out with none bound in its place: Z
-  /// is in the draft's copy alone, and nothing has carried it to the server.
+  /// Hybrid Nav entered over the writer alone, the socket lost, Z typed, and
+  /// the editor swapped out with none bound in its place: Z is in the tab,
+  /// and nothing has carried it to the server.
   async function typedThenSwapped(f: Fixture) {
     releaseDocSession("observer", { immediate: true });
     enterPaneMode();
     f.authority.lose(f.socket); f.socket.drop();
     append(f.view, "Z"); await micro();
     unmount(f);
-    expect({ draft: drafted().content, layout: writer().content }).toEqual({ draft: "helloZ", layout: "hello" });
+    expect({ draft: drafted().content, layout: writer().content }).toEqual({ draft: "helloZ", layout: "helloZ" });
   }
 
-  test("Z typed in the draft's copy while the socket was down and the editor swapped out, then the redial and a save: Z counts as unflushed, the save is held waiting for an editor, and an editor bound to the draft's copy sends Z once and the server's write ends the mark", async () => {
+  test("Z typed while the mode is up with the socket down, and the editor swapped out, then the redial and a save: Z counts as unflushed, the save is held waiting for an editor, and an editor bound to the tab sends Z once and the server's write ends the mark", async () => {
     const f = await setup();
     await typedThenSwapped(f);
     await vi.advanceTimersByTimeAsync(500);
@@ -7136,7 +7139,7 @@ describe("under Hybrid Nav the session reads and replaces the text the person se
     });
   });
 
-  test("Z typed in the draft's copy while the socket was down and the editor swapped out, a save held and a release, then the commit: the tab stays unsaved, and the line says the server has not confirmed Z", async () => {
+  test("Z typed while the mode is up with the socket down, and the editor swapped out, a save held and a release, then the commit: the tab stays unsaved, and the line says the server has not confirmed Z", async () => {
     const f = await setup();
     await typedThenSwapped(f);
     await save(drafted());
@@ -7149,7 +7152,7 @@ describe("under Hybrid Nav the session reads and replaces the text the person se
     });
   });
 
-  test("another writer's edit taken in the draft's copy, then the editor remounted on that copy by a swap: the editor attaches with nothing asked or sent, and what is typed next goes out once", async () => {
+  test("another writer's edit taken while the mode is up, then the editor remounted on the tab by a swap: the editor attaches with nothing asked or sent, and what is typed next goes out once", async () => {
     const f = await setup();
     enterPaneMode();
     append(f.observer, "!"); await micro();
@@ -7167,7 +7170,7 @@ describe("under Hybrid Nav the session reads and replaces the text the person se
     converged(f, "hello!X");
   });
 
-  test("Hybrid Nav entered over a tab with no session yet, which gets one, and Y typed in the draft's editor before the first snapshot: the snapshot takes Y as the tab's own edit, which goes out once", async () => {
+  test("Hybrid Nav entered over a tab with no session yet, which gets one, and Y typed in its editor before the first snapshot: the snapshot takes Y as the tab's own edit, which goes out once", async () => {
     resetLayout([fileTab({ id: "writer", mode: "source", content: "hello", saved: "hello" })]);
     enterPaneMode();
     const authority = new Authority("hello");
@@ -7186,7 +7189,7 @@ describe("under Hybrid Nav the session reads and replaces the text the person se
     });
   });
 
-  test("Hybrid Nav entered over a tab with no session yet and no editor bound, whose first snapshot holds another writer's edit: the draft's copy takes the server's text, a save then waits for the server's write and not for an editor, and an editor bound to it sends nothing", async () => {
+  test("Hybrid Nav entered over a tab with no session yet and no editor bound, whose first snapshot holds another writer's edit: the tab takes the server's text, a save then waits for the server's write and not for an editor, and an editor bound to it sends nothing", async () => {
     resetLayout([fileTab({ id: "writer", mode: "source", content: "hello", saved: "hello" })]);
     enterPaneMode();
     const authority = new Authority("hello");
@@ -7209,13 +7212,13 @@ describe("under Hybrid Nav the session reads and replaces the text the person se
     commitPaneMode();
     expect({ judged, waiting, saved, editor: text(view), pushes: socket.pushes().length, server: authority.text.toString(),
       ...clean() }).toEqual({
-      judged: { draft: "hello!", layout: "hello" }, waiting: { line: null, mark: false }, saved: { line: null, mark: false, writes: [] },
+      judged: { draft: "hello!", layout: "hello!" }, waiting: { line: null, mark: false }, saved: { line: null, mark: false, writes: [] },
       editor: "hello!", pushes: 0, server: "hello!",
       line: null, unsaved: false, mark: false, pushUnanswered: false, state: "attached",
     });
   });
 
-  test("Y typed while the socket was down, then a redial that meets the server's object built again with another writer's text: the session holds the editor's text and asks, leaving the layout's copy as it was, so the commit raises no change from outside", async () => {
+  test("Y typed while the socket was down, then a redial that meets the server's object built again with another writer's text: the session holds the editor's text and asks, and the commit raises no change from outside", async () => {
     const f = await setup();
     releaseDocSession("observer", { immediate: true });
     enterPaneMode();
@@ -7229,7 +7232,7 @@ describe("under Hybrid Nav the session reads and replaces the text the person se
     commitPaneMode();
     expect({ asked, committed: { tab: writer().content, external: writer().externalChange === true,
       mark: writer().unresolvedLiveSave === true } }).toEqual({
-      asked: { choice: true, draft: "helloY", layout: "hello" },
+      asked: { choice: true, draft: "helloY", layout: "helloY" },
       committed: { tab: "helloY", external: false, mark: true },
     });
   });
@@ -7266,10 +7269,10 @@ async function exclaimedElsewhere(f: Fixture) {
   await f.observerSocket.drain(); await f.socket.drain();
 }
 /// What the pane does at either end of Hybrid Nav: it keys the editor's
-/// component by tab id, so the component stays and is handed the copy of its
-/// tab the app now shows, and the component's value effect applies that
-/// copy's text to its editor through `createValueSync`, as `Source.svelte` and
-/// `Wysiwyg.svelte` run it. It runs the same whenever that copy's text
+/// component by tab id, so the component stays and is handed its tab from
+/// the layout the app now shows, and the component's value effect applies
+/// the tab's text to its editor through `createValueSync`, as `Source.svelte`
+/// and `Wysiwyg.svelte` run it. It runs the same whenever the tab's text
 /// changes. With collab installed on the editor, a text the effect applies is
 /// an edit of the tab's own.
 function handedTheShownCopy(view: EditorView) {
@@ -7281,16 +7284,16 @@ const SESSION_ENDS: [name: string, end: (f: Fixture) => Promise<void>][] = [
 ];
 
 describe("a cancel of Hybrid Nav keeps the text the person sees", () => {
-  // The test hook leaves nothing of the sessions it ends: a test that resets
-  // them while the mode is up leaves no carry for a later tab of the same id.
-  test("the sessions reset while the mode is up, Z typed before: Escape gives the layout's copy nothing the reset forgot", async () => {
+  // The test hook ends the sessions and takes nothing from the tab: what an
+  // editor writes while the mode is up is the tab's text.
+  test("the sessions reset while the mode is up, Z typed before: the tab holds Z, and Escape keeps it", async () => {
     const f = await twoWindows();
     enterPaneMode();
     append(f.view, "Z"); await micro();
     const typed = drafted().content;
     resetDocSyncForTests();
     cancelPaneMode();
-    expect({ typed, tab: writer().content }).toEqual({ typed: "helloZ", tab: "hello" });
+    expect({ typed, tab: writer().content, unsaved: isDirty(writer()) }).toEqual({ typed: "helloZ", tab: "helloZ", unsaved: true });
   });
 
   test("another writer's edit heard while the mode is up, then Escape: the tab keeps that edit under the base named for it, the editor has nothing to apply, and nothing is pushed, so the server and the other writer keep it", async () => {
@@ -7303,7 +7306,7 @@ describe("a cancel of Hybrid Nav keeps the text the person sees", () => {
     const escaped = { tab: writer().content, editor: text(f.view), unsaved: isDirty(writer()), ...named() };
     await f.authority.settle();
     expect({ heard, escaped, pushes: f.socket.pushes().length, ...clean() }).toEqual({
-      heard: { draft: "hello!", layout: "hello", saved: "hello!", version: 1, epoch: f.authority.epoch, mtime: "1000000000" },
+      heard: { draft: "hello!", layout: "hello!", saved: "hello!", version: 1, epoch: f.authority.epoch, mtime: "1000000000" },
       escaped: { tab: "hello!", editor: "hello!", unsaved: false, saved: "hello!", version: 1, epoch: f.authority.epoch, mtime: "1000000000" },
       pushes: 0, line: null, unsaved: false, mark: false, pushUnanswered: false, state: "attached",
     });
@@ -7359,7 +7362,7 @@ describe("a cancel of Hybrid Nav keeps the text the person sees", () => {
     await f.authority.settle();
     expect({ judged, escaped, choice: f.session.firstAttachChoicePending(), pushes: f.socket.pushes().length,
       ...clean() }).toEqual({
-      judged: { draft: "hello!", layout: "hello", saved: "hello!", version: 1, epoch: f.authority.epoch, mtime: "1000000000" },
+      judged: { draft: "hello!", layout: "hello!", saved: "hello!", version: 1, epoch: f.authority.epoch, mtime: "1000000000" },
       escaped: { tab: "hello!", unsaved: false, saved: "hello!", version: 1, epoch: f.authority.epoch, mtime: "1000000000" },
       choice: false, pushes: 0, line: null, unsaved: false, mark: false, pushUnanswered: false, state: "attached",
     });
@@ -7386,13 +7389,13 @@ describe("a cancel of Hybrid Nav keeps the text the person sees", () => {
     expect({ asked, chosen, tab: writer().content, editor: text(f.view), pushes: f.socket.pushes().length,
       server: f.authority.text.toString(), disk: f.authority.disk, ...clean() }).toEqual({
       asked: { choice: true, draft: "helloY", layout: "helloY" },
-      chosen: { draft: "hello", layout: "helloY", editor: "hello" },
+      chosen: { draft: "hello", layout: "hello", editor: "hello" },
       tab: "hello", editor: "hello", pushes: 0, server: "hello", disk: "hello",
       line: null, unsaved: false, mark: false, pushUnanswered: false, state: "attached",
     });
   });
 
-  test.each(SESSION_ENDS)("another writer's edit taken in the draft's copy and written, the editor swapped out, then %s and the mode cancelled: the layout's copy takes the draft's text under the base the session named for it, so a save writes nothing over that edit", async (_how, end) => {
+  test.each(SESSION_ENDS)("another writer's edit taken while the mode is up and written, the editor swapped out, then %s and the mode cancelled: the tab holds that edit under the base the session named for it, so a save writes nothing over that edit", async (_how, end) => {
     const f = await setup();
     releaseDocSession("observer", { immediate: true });
     enterPaneMode();
@@ -7405,12 +7408,12 @@ describe("a cancel of Hybrid Nav keeps the text the person sees", () => {
     cancelPaneMode();
     await save();
     expect({ ended, saved: met(f) }).toEqual({
-      ended: { layout: "hello", saved: "hello!", version: 1, epoch: f.authority.epoch, mtime: "2000000000" },
+      ended: { layout: "hello!", saved: "hello!", version: 1, epoch: f.authority.epoch, mtime: "2000000000" },
       saved: { dialog: false, tab: "hello!", unsaved: false, server: "hello!", disk: "hello!", writes: ["hello!"] },
     });
   });
 
-  test("a session that named a base on the layout's copy while the mode was up and then ended, and a save of a sibling tab of its file, sent before the mode was entered, that lands after the end and mirrors its text into that copy: Escape keeps the sibling's text, which the draft's does not replace", async () => {
+  test("a session that named a base on the tab while the mode was up and then ended, and a save of a sibling tab of its file, sent before the mode was entered, that lands after the end and mirrors its text into the tab: Escape keeps the sibling's text and base", async () => {
     const sibling = fileTab({ id: "sibling", mode: "source", content: "hello?", saved: "hello", savedMtimeNs: "2000000000" });
     const f = await twoWindows(true, [sibling]);
     let land!: () => void;
@@ -7422,7 +7425,7 @@ describe("a cancel of Hybrid Nav keeps the text the person sees", () => {
     const saving = saveTab(readTab("sibling")!);
     enterPaneMode();
     // The server writes the text it holds: the file's time moves, and the
-    // session names it on the layout's copy for the text the editor carries.
+    // session names it on the tab for the text the editor carries.
     f.authority.dirty = true;
     f.authority.flush();
     await f.socket.drain(); await f.observerSocket.drain();
@@ -7436,12 +7439,12 @@ describe("a cancel of Hybrid Nav keeps the text the person sees", () => {
     expect({ renamed, mirrored, tab: writer().content, unsaved: isDirty(writer()), dialog: conflictDialog.open,
       writes, disk: f.authority.disk }).toEqual({
       renamed: { saved: "hello", version: 0, epoch: f.authority.epoch, mtime: "2000000000" },
-      mirrored: { draft: "hello", layout: "hello?", saved: "hello?" },
+      mirrored: { draft: "hello?", layout: "hello?", saved: "hello?" },
       tab: "hello?", unsaved: false, dialog: false, writes: ["hello?"], disk: "hello?",
     });
   });
 
-  test("a tab with no session, which a save of a sibling tab of its file, sent before the mode was entered, wrote while it was up, then Escape: the tab keeps the sibling's text and base, as before, and autosave writes nothing", async () => {
+  test("a tab with no session, which a save of a sibling tab of its file, sent before the mode was entered, wrote while it was up, then Escape: the tab keeps the sibling's text and base, and autosave writes nothing", async () => {
     resetLayout([fileTab({ id: "writer", mode: "source", content: "hello", saved: "hello" }),
       fileTab({ id: "sibling", mode: "source", content: "hello!", saved: "hello" })]);
     const saving = saveTab(readTab("sibling")!);
@@ -7452,31 +7455,31 @@ describe("a cancel of Hybrid Nav keeps the text the person sees", () => {
     scheduleAutosave("pane-test", "writer");
     await vi.advanceTimersByTimeAsync(SETTLE_MS);
     expect({ mirrored, tab: writer().content, saved: writer().saved, unsaved: isDirty(writer()), writes }).toEqual({
-      mirrored: { draft: "hello", layout: "hello!", saved: "hello!" },
+      mirrored: { draft: "hello!", layout: "hello!", saved: "hello!" },
       tab: "hello!", saved: "hello!", unsaved: false, writes: ["hello!"],
     });
   });
 
-  test("a tab with no session whose draft's copy alone took a change while the mode was up, then Escape: the layout's copy keeps its text and base, as before", async () => {
+  test("a tab with no session whose text took a change while the mode was up, then Escape: the tab keeps that text over its base and reads unsaved", async () => {
     resetLayout([fileTab({ id: "writer", mode: "source", content: "hello", saved: "hello" })]);
     enterPaneMode();
-    // What an editor's value write leaves on the copy it shows.
+    // What an editor's value write leaves on the tab it shows.
     drafted().content = "helloZ";
     cancelPaneMode();
     expect({ tab: writer().content, saved: writer().saved, unsaved: isDirty(writer()), writes }).toEqual({
-      tab: "hello", saved: "hello", unsaved: false, writes: [],
+      tab: "helloZ", saved: "hello", unsaved: true, writes: [],
     });
   });
 
-  test("a tab whose session stopped for good before the mode was entered, whose draft's copy alone took a change while it was up, then Escape: the layout's copy keeps its text and base, as a tab with no session's does", async () => {
+  test("a tab whose session stopped for good before the mode was entered, whose text took a change while it was up, then Escape: the tab keeps that text over its base and reads unsaved, as a tab with no session's does", async () => {
     const f = await twoWindows();
     await closedByServer(f);
     enterPaneMode();
-    // What an editor's value write leaves on the copy it shows.
+    // What an editor's value write leaves on the tab it shows.
     drafted().content = "helloZ";
     cancelPaneMode();
     expect({ tab: writer().content, saved: writer().saved, unsaved: isDirty(writer()), writes }).toEqual({
-      tab: "hello", saved: "hello", unsaved: false, writes: [],
+      tab: "helloZ", saved: "hello", unsaved: true, writes: [],
     });
   });
 
@@ -7486,7 +7489,7 @@ describe("a cancel of Hybrid Nav keeps the text the person sees", () => {
     ["not read yet, then the server's closed frame", false, closedByServer],
   ] as const;
 
-  test.each(ENDED_IN_THE_MODE)("Z typed while the mode is up, its push %s, with no base named in the mode, then Escape: the layout's copy takes Z, so the editor has nothing to apply and the tab keeps Z, unsaved, with its push unanswered", async (_how, taken, end) => {
+  test.each(ENDED_IN_THE_MODE)("Z typed while the mode is up, its push %s, then Escape: the tab holds Z, so the editor has nothing to apply and the tab keeps Z, unsaved, with its push unanswered", async (_how, taken, end) => {
     const f = await twoWindows();
     enterPaneMode();
     append(f.view, "Z"); await micro();
@@ -7497,7 +7500,7 @@ describe("a cancel of Hybrid Nav keeps the text the person sees", () => {
     handedTheShownCopy(f.view); await micro();
     expect({ ended, tab: writer().content, editor: text(f.view), unsaved: isDirty(writer()),
       pushUnanswered: writer().unresolvedLivePush === true, server: f.authority.text.toString(), writes }).toEqual({
-      ended: { draft: "helloZ", layout: "hello", saved: "hello", version: 0, epoch: f.authority.epoch, mtime: "1000000000" },
+      ended: { draft: "helloZ", layout: "helloZ", saved: "hello", version: 0, epoch: f.authority.epoch, mtime: "1000000000" },
       tab: "helloZ", editor: "helloZ", unsaved: true, pushUnanswered: true, server: taken ? "helloZ" : "hello", writes: [],
     });
   });
@@ -7527,11 +7530,10 @@ describe("a cancel of Hybrid Nav keeps the text the person sees", () => {
 describe("a resolution answered while Hybrid Nav is up", () => {
   /// Y taken and not written, then Use disk text over a disk conflict, chosen
   /// with the socket down past its grace and answered after the mode was
-  /// entered, then the redial: both copies of the tab hold the disk's text,
-  /// and the editor shows it. Where `heardFirst`, the mode is entered before
-  /// the conflict and another writer's "?" is heard in it, so the session
-  /// names a base on the layout's copy before the resolution replaces its
-  /// text.
+  /// entered, then the redial: the tab holds the disk's text, and the editor
+  /// shows it. Where `heardFirst`, the mode is entered before the conflict
+  /// and another writer's "?" is heard in it, so the session names a base on
+  /// the tab before the resolution replaces its text.
   async function diskTextChosenInTheMode(f: Fixture, heardFirst = false) {
     await confirmed(f, "Y");
     if (heardFirst) {
@@ -7540,7 +7542,7 @@ describe("a resolution answered while Hybrid Nav is up", () => {
       f.authority.process(f.observerSocket);
       await f.observerSocket.drain(); await f.socket.drain();
       expect({ draft: drafted().content, layout: writer().content, saved: writer().saved }).toEqual({
-        draft: "helloY?", layout: "helloY", saved: "helloY?",
+        draft: "helloY?", layout: "helloY?", saved: "helloY?",
       });
     }
     // Another program wrote the file, and the server could not merge it.
@@ -7573,19 +7575,18 @@ describe("a resolution answered while Hybrid Nav is up", () => {
     const redialed = { pushes: f.socket.pushes().length, server: f.authority.text.toString(), disk: f.authority.disk };
     return { answered, redialed };
   }
-  /// Another writer's "!" on the disk's text, heard by the writer's editor in
-  /// the draft's copy and written: the session names its base on the layout's
-  /// copy, which still holds the disk's text the resolution gave it.
+  /// Another writer's "!" on the disk's text, heard by the writer's editor
+  /// and written: the session names that text's base on the tab.
   async function exclaimedOverTheDisksText(f: Fixture) {
     await exclaimedElsewhere(f);
     f.authority.flush(); await f.socket.drain(); await f.observerSocket.drain();
     expect({ draft: drafted().content, layout: writer().content, ...named() }).toEqual({
-      draft: "from disk!", layout: "from disk", saved: "from disk!", version: f.authority.version, epoch: f.authority.epoch,
+      draft: "from disk!", layout: "from disk!", saved: "from disk!", version: f.authority.version, epoch: f.authority.epoch,
       mtime: "3000000000",
     });
   }
 
-  test.each([["Enter", commitPaneMode], ["Escape", cancelPaneMode]] as const)("Use disk text over a disk conflict, chosen with the socket down past its grace and answered after the mode was entered, then the redial and %s: the disk's text reaches the copy the person sees, nothing of the old buffer is pushed, and the tab keeps the disk's text with no change from outside", async (_key, end) => {
+  test.each([["Enter", commitPaneMode], ["Escape", cancelPaneMode]] as const)("Use disk text over a disk conflict, chosen with the socket down past its grace and answered after the mode was entered, then the redial and %s: the disk's text reaches the tab the person sees, nothing of the old buffer is pushed, and the tab keeps the disk's text with no change from outside", async (_key, end) => {
     const f = await twoWindows();
     const { answered, redialed } = await diskTextChosenInTheMode(f);
     end();
@@ -7606,7 +7607,7 @@ describe("a resolution answered while Hybrid Nav is up", () => {
     ["live", null, false, 3],
     ["live, a base named in the mode before the resolution too", null, true, 4],
     ["stopped by the server's closed frame", closedByServer, false, 3],
-  ] as const)("Use disk text answered in the mode, then another writer's edit heard and written, then Escape with the session %s and a save: the layout's copy takes the draft's text under the base named for it, so nothing pushes or writes the disk's text back over that edit", async (_how, end, heardFirst, version) => {
+  ] as const)("Use disk text answered in the mode, then another writer's edit heard and written, then Escape with the session %s and a save: the tab holds that edit under the base named for it, so nothing pushes or writes the disk's text back over that edit", async (_how, end, heardFirst, version) => {
     const f = await twoWindows();
     await diskTextChosenInTheMode(f, heardFirst);
     await exclaimedOverTheDisksText(f);
@@ -7641,7 +7642,7 @@ describe("a resolution answered while Hybrid Nav is up", () => {
     converged(f, "from disk!");
   });
 
-  test.each([["Escape", cancelPaneMode], ["Enter", commitPaneMode]] as const)("Use disk text answered in the mode, another writer's edit heard and written, the server's closed frame, then another program writes the text the mode was entered with and the tab reloads it, confirmed, then %s: the Reload gives both copies that text and its base, so no save writes the draft's older text over it", async (_key, end) => {
+  test.each([["Escape", cancelPaneMode], ["Enter", commitPaneMode]] as const)("Use disk text answered in the mode, another writer's edit heard and written, the server's closed frame, then another program writes the text the mode was entered with and the tab reloads it, confirmed, then %s: the Reload gives the tab that text and its base, so its save writes that text and no older one over it", async (_key, end) => {
     const f = await twoWindows();
     await diskTextChosenInTheMode(f);
     await exclaimedOverTheDisksText(f);
@@ -7667,7 +7668,7 @@ describe("a resolution answered while Hybrid Nav is up", () => {
     });
   });
 
-  test("another writer's edit heard in the mode, a disk conflict ended by Overwrite disk, whose answer the session takes over the copies' texts and whose flush and snapshot name the server's text on the layout's copy, then another writer's edit heard, then Escape: the layout's copy takes the draft's text under the base named for it, so nothing pushes a removal of that edit", async () => {
+  test("another writer's edit heard in the mode, a disk conflict ended by Overwrite disk, whose answer the session takes over the tab's text and whose flush and snapshot name the server's text on the tab, then another writer's edit heard, then Escape: the tab holds that edit under the base named for it, so nothing pushes a removal of that edit", async () => {
     const f = await twoWindows();
     enterPaneMode();
     await exclaimedElsewhere(f);
@@ -7688,14 +7689,14 @@ describe("a resolution answered while Hybrid Nav is up", () => {
     handedTheShownCopy(f.view); await micro();
     await f.authority.settle();
     expect({ overwritten, tab: writer().content, editor: text(f.view), pushes: f.socket.pushes().length }).toEqual({
-      overwritten: { draft: "hello!", layout: "hello", saved: "hello!", version: 1, epoch: f.authority.epoch,
+      overwritten: { draft: "hello!", layout: "hello!", saved: "hello!", version: 1, epoch: f.authority.epoch,
         mtime: "3000000000" },
       tab: "hello!?", editor: "hello!?", pushes: 0,
     });
     converged(f, "hello!?");
   });
 
-  test("another writer's edit heard and written in the mode, the server's closed frame, then the tab reloads the file, which holds that edit, then Enter: both copies hold that text, so the tab takes the load's base with no change from outside, and a save writes that text with nothing asked", async () => {
+  test("another writer's edit heard and written in the mode, the server's closed frame, then the tab reloads the file, which holds that edit, then Enter: the tab holds that text under the load's base with no change from outside, and a save writes that text with nothing asked", async () => {
     const f = await twoWindows();
     enterPaneMode();
     await exclaimedElsewhere(f);
@@ -7753,7 +7754,7 @@ describe("a resolution answered while Hybrid Nav is up", () => {
     expect({ answered, asked, ended, server: f.authority.text.toString(), editor: text(f.view), ...clean() }).toEqual({
       answered: { draft: "from disk", layout: "from disk", saved: "from disk", version: 2, epoch: f.authority.epoch,
         mtime: "2000000000" },
-      asked: { choice: true, draft: "from diskZ", layout: "from disk" },
+      asked: { choice: true, draft: "from diskZ", layout: "from diskZ" },
       ended: { tab: "from diskZ", editor: "from diskZ", external: false, saved: "from disk", version: 2,
         epoch: f.authority.epoch, mtime: "2000000000" },
       server: "from diskZ", editor: "from diskZ",
@@ -7768,7 +7769,7 @@ describe("a tmux window's commit, which keeps the layout as a cancel does", () =
   /// staged.
   const tmuxPane = () => terminalTab({ id: "tmux-1", terminalSessionId: "tmux-session", tmuxPane: { connection: 1, pane: "%1" } });
 
-  test("another writer's edit heard while the mode is up, then Enter: the layout's copy takes the draft's text, the editor has nothing to apply, and nothing is pushed, so the server and the other writer keep that edit", async () => {
+  test("another writer's edit heard while the mode is up, then Enter: the tab keeps that edit under the base named for it, the editor has nothing to apply, and nothing is pushed, so the server and the other writer keep that edit", async () => {
     const f = await twoWindows(true, [tmuxPane()]);
     enterPaneMode();
     await exclaimedElsewhere(f);
@@ -7778,7 +7779,7 @@ describe("a tmux window's commit, which keeps the layout as a cancel does", () =
     const committed = { tab: writer().content, editor: text(f.view), unsaved: isDirty(writer()), ...named() };
     await f.authority.settle();
     expect({ heard, committed, pushes: f.socket.pushes().length, ...clean() }).toEqual({
-      heard: { draft: "hello!", layout: "hello", saved: "hello!", version: 1, epoch: f.authority.epoch, mtime: "1000000000" },
+      heard: { draft: "hello!", layout: "hello!", saved: "hello!", version: 1, epoch: f.authority.epoch, mtime: "1000000000" },
       committed: { tab: "hello!", editor: "hello!", unsaved: false, saved: "hello!", version: 1, epoch: f.authority.epoch,
         mtime: "1000000000" },
       pushes: 0, line: null, unsaved: false, mark: false, pushUnanswered: false, state: "attached",
@@ -7786,7 +7787,7 @@ describe("a tmux window's commit, which keeps the layout as a cancel does", () =
     converged(f, "hello!");
   });
 
-  test.each(SESSION_ENDS)("another writer's edit heard and written, then %s while the mode is up and autosave held, then Enter: the tab shows that edit, clean, and the save that runs again writes nothing over it", async (_how, end) => {
+  test.each(SESSION_ENDS)("another writer's edit heard and written, then %s while the mode is up and autosave due in it, then Enter: the tab shows that edit, clean, so autosave writes nothing while the mode is up or after Enter", async (_how, end) => {
     const f = await twoWindows(true, [tmuxPane()]);
     enterPaneMode();
     await exclaimedElsewhere(f);
@@ -7805,8 +7806,8 @@ describe("a tmux window's commit, which keeps the layout as a cancel does", () =
   });
 });
 
-describe("no classic write while Hybrid Nav is up", () => {
-  test.each(SESSION_ENDS)("another writer's edit taken by the bound editor and written, then %s while the mode is up: autosave writes nothing while it is up, and after Enter the tab shows that edit, clean, with nothing written", async (_how, end) => {
+describe("a classic save while Hybrid Nav is up runs as it does outside it", () => {
+  test.each(SESSION_ENDS)("another writer's edit taken by the bound editor and written, then %s while the mode is up: the tab holds that edit, clean, so autosave writes nothing while the mode is up or after Enter", async (_how, end) => {
     const f = await twoWindows();
     enterPaneMode();
     await exclaimedElsewhere(f);
@@ -7820,13 +7821,13 @@ describe("no classic write while Hybrid Nav is up", () => {
     await vi.advanceTimersByTimeAsync(SETTLE_MS);
     expect({ ended, during, tab: writer().content, unsaved: isDirty(writer()), writes, disk: f.authority.disk,
       observer: text(f.observer) }).toEqual({
-      ended: { layout: "hello", unsaved: true, saved: "hello!", version: 1, epoch: f.authority.epoch, mtime: "2000000000" },
+      ended: { layout: "hello!", unsaved: false, saved: "hello!", version: 1, epoch: f.authority.epoch, mtime: "2000000000" },
       during: { writes: [], disk: "hello!", server: "hello!" },
       tab: "hello!", unsaved: false, writes: [], disk: "hello!", observer: "hello!",
     });
   });
 
-  test.each([["Enter", commitPaneMode], ["Escape", cancelPaneMode]] as const)("a tab with no session, unsaved before the mode, whose autosave falls due while it is up: nothing is written then, and after %s the save runs again and writes the tab's text", async (_key, end) => {
+  test.each([["Enter", commitPaneMode], ["Escape", cancelPaneMode]] as const)("a tab with no session, unsaved before the mode, whose autosave falls due while it is up: the save writes the tab's text then, and %s writes nothing more", async (_key, end) => {
     resetLayout([fileTab({ id: "writer", mode: "source", content: "hello!", saved: "hello" })]);
     enterPaneMode();
     scheduleAutosave("pane-test", "writer");
@@ -7835,11 +7836,11 @@ describe("no classic write while Hybrid Nav is up", () => {
     end();
     await vi.advanceTimersByTimeAsync(SETTLE_MS);
     expect({ during, writes, tab: writer().content, saved: writer().saved, unsaved: isDirty(writer()) }).toEqual({
-      during: { writes: [], unsaved: true }, writes: ["hello!"], tab: "hello!", saved: "hello!", unsaved: false,
+      during: { writes: ["hello!"], unsaved: false }, writes: ["hello!"], tab: "hello!", saved: "hello!", unsaved: false,
     });
   });
 
-  test("a tab with no session, unsaved, closed while the mode is up: the close stops, writes nothing and says why", async () => {
+  test("a tab with no session, unsaved, closed while the mode is up: the close saves the tab's text and closes the tab, with nothing asked or said", async () => {
     resetLayout([fileTab({ id: "writer", mode: "source", content: "hello!", saved: "hello" })]);
     const notice = vi.spyOn(notifications, "notify");
     enterPaneMode();
@@ -7847,13 +7848,13 @@ describe("no classic write while Hybrid Nav is up", () => {
     await vi.advanceTimersByTimeAsync(SETTLE_MS);
     await closing;
     expect({ open: readTab("writer") !== undefined, asked: confirmState.open, writes, notices: notice.mock.calls }).toEqual({
-      open: true, asked: false, writes: [], notices: [["a.md was not saved because Hybrid Nav is up; it saves when Hybrid Nav ends."]],
+      open: false, asked: false, writes: ["hello!"], notices: [],
     });
   });
 });
 
 describe("a save a session's end hands to the classic path while Hybrid Nav is up", () => {
-  test.each(SESSION_ENDS)("the first snapshot, holding another writer's edit, judged with no editor bound while the mode is up, a save waiting on the server's write, then %s before it lands: nothing goes over the files route while the mode is up, and after Enter the file holds the text the tab shows, which the server's closing write put there or the save writes", async (how, end) => {
+  test.each(SESSION_ENDS)("the first snapshot, holding another writer's edit, judged with no editor bound while the mode is up, a save waiting on the server's write, then %s before it lands: the file holds the text the tab shows while the mode is up, which the server's closing write put there or the classic path writes, and Enter writes nothing more", async (how, end) => {
     resetLayout([fileTab({ id: "writer", mode: "source", content: "hello", saved: "hello" })]);
     enterPaneMode();
     const authority = new Authority("hello");
@@ -7878,12 +7879,12 @@ describe("a save a session's end hands to the classic path while Hybrid Nav is u
     await vi.advanceTimersByTimeAsync(SETTLE_MS);
     expect({ during, tab: writer().content, unsaved: isDirty(writer()), writes, server: authority.text.toString(),
       disk: authority.disk }).toEqual({
-      during: { writes: [], server: "hello!", disk: released ? "hello" : "hello!", mark: released },
+      during: { writes: released ? ["hello!"] : [], server: "hello!", disk: "hello!", mark: false },
       tab: "hello!", unsaved: false, writes: released ? ["hello!"] : [], server: "hello!", disk: "hello!",
     });
   });
 
-  test("Z typed while the socket was down in the mode and the editor swapped out, a save waiting, then a release: nothing is written while the mode is up and the mark stays, and after Enter the save writes Z, which ends the mark", async () => {
+  test("Z typed while the socket was down in the mode and the editor swapped out, a save waiting, then a release: the classic path writes Z while the mode is up, which ends the mark, and Enter writes nothing more", async () => {
     const f = await setup();
     releaseDocSession("observer", { immediate: true });
     enterPaneMode();
@@ -7901,7 +7902,7 @@ describe("a save a session's end hands to the classic path while Hybrid Nav is u
     await vi.advanceTimersByTimeAsync(SETTLE_MS);
     expect({ during, committed, tab: writer().content, writes, disk: f.authority.disk,
       mark: writer().unresolvedLiveSave === true, unsaved: isDirty(writer()) }).toEqual({
-      during: { writes: [], mark: true, unsaved: true }, committed: { tab: "helloZ", mark: true },
+      during: { writes: ["helloZ"], mark: false, unsaved: false }, committed: { tab: "helloZ", mark: false },
       tab: "helloZ", writes: ["helloZ"], disk: "helloZ", mark: false, unsaved: false,
     });
   });
@@ -8327,7 +8328,7 @@ describe("another writer's same edit leaves the tab nothing to ask", () => {
     });
   });
 
-  test("Y on the wire under Hybrid Nav, in the draft's copy alone, the editor swapped out and another writer's same Y heard and written, then Y's stale answer and the commit: nothing is asked, and the tab reads saved", async () => {
+  test("Y on the wire under Hybrid Nav, the editor swapped out and another writer's same Y heard and written, then Y's stale answer and the commit: nothing is asked, and the tab reads saved", async () => {
     const f = await setup();
     enterPaneMode();
     append(f.view, "Y"); await micro();
@@ -8341,7 +8342,7 @@ describe("another writer's same edit leaves the tab nothing to ask", () => {
       draft: drafted().content, layout: writer().content };
     commitPaneMode();
     expect({ answered, tab: writer().content, ...clean() }).toEqual({
-      answered: { choice: false, stale: 1, draft: "helloY", layout: "hello" },
+      answered: { choice: false, stale: 1, draft: "helloY", layout: "helloY" },
       tab: "helloY", line: null, unsaved: false, mark: false, pushUnanswered: false, state: "attached",
     });
   });
@@ -8643,9 +8644,9 @@ describe("Save here's create only and a session that names the file", () => {
     });
   });
 
-  // A guard: a session names its bases on the layout's copy while Hybrid Nav
-  // is up, and the commit that takes that base takes create-only's end too.
-  test("Save here finds a file the tab holds no token for, Hybrid Nav entered, then a session takes the tab and names the server's text with its file time on the layout's copy, then Enter: the committed tab names that token, and its later saves create only no longer", async () => {
+  // A guard: a base a session names while Hybrid Nav is up ends create only
+  // on the tab the mode shows, and the commit keeps that tab.
+  test("Save here finds a file the tab holds no token for, Hybrid Nav entered, then a session takes the tab and names the server's text with its file time, then Enter: the committed tab names that token, and its later saves create only no longer", async () => {
     resetLayout([fileTab({ id: "writer", mode: "source", content: "helloZ", saved: "hello", savedMtime: null,
       fileMissing: { path: "notes/a.md", fragment: null } })]);
     const authority = new Authority("hello");
@@ -8674,13 +8675,13 @@ describe("Save here's create only and a session that names the file", () => {
     await saveTab(writer());
     const call = vi.mocked(api.write).mock.calls.at(-1)!;
     expect({ asked, named, committed, createOnly: call[7] ?? false, body: call[1] }).toEqual({
-      asked: true, named: { draft: true, layout: false, token: true, disk: "helloZ" },
+      asked: true, named: { draft: false, layout: false, token: true, disk: "helloZ" },
       committed: { tab: "helloZ", createOnly: false, token: true }, createOnly: false, body: "helloZ!",
     });
   });
 });
 
-describe("Hybrid Nav over a tab whose session has ended, with text typed into the shown copy alone", () => {
+describe("Hybrid Nav over a tab whose session has ended, with text typed while the mode is up", () => {
   /// The ways the writer's session ends in the mode: it stops for good and
   /// stays registered, or it leaves the registry.
   const ENDS: [name: string, end: (f: Fixture) => Promise<void>][] = [
@@ -8716,7 +8717,7 @@ describe("Hybrid Nav over a tab whose session has ended, with text typed into th
     const ended = { tab: writer().content, editor: text(f.view), unsaved: isDirty(writer()) };
     await save();
     expect({ typed, ended, saved: met(f) }).toEqual({
-      typed: { draft: "helloZ", layout: "hello", owns: false, conflicted: true },
+      typed: { draft: "helloZ", layout: "helloZ", owns: false, conflicted: true },
       ended: { tab: "helloZ", editor: "helloZ", unsaved: true },
       saved: { dialog: true, tab: "helloZ", unsaved: true, server: "hello!", disk: "hello!", writes: ["helloZ"] },
     });
@@ -8745,7 +8746,7 @@ describe("Hybrid Nav over a tab whose session has ended, with text typed into th
     });
   });
 
-  test.each(CASES)("%s, Z typed, then Reload from disk of a file another program wrote, confirmed, then %s: the shown copy takes the file's text at once, and the tab keeps it", async (_name, _key, endSession, endMode) => {
+  test.each(CASES)("%s, Z typed, then Reload from disk of a file another program wrote, confirmed, then %s: the tab takes the file's text at once, and keeps it", async (_name, _key, endSession, endMode) => {
     const f = await twoWindows();
     enterPaneMode();
     f.authority.closed = true;
@@ -8771,10 +8772,10 @@ describe("Hybrid Nav over a tab whose session has ended, with text typed into th
   });
 });
 
-describe("Hybrid Nav's shown copy wherever the tab's text is judged", () => {
+describe("text typed under Hybrid Nav wherever the tab's text is judged", () => {
   /// The writer alone in the mode, its socket lost past the reconnect grace,
   /// so its session is degraded and still the tab's writer, and `typed`
-  /// typed into the shown copy, which the layout's copy lacks.
+  /// typed.
   async function typedWhileDegraded(f: Fixture, typed = "Z") {
     const initial = writer().content;
     releaseDocSession("observer", { immediate: true });
@@ -8787,10 +8788,8 @@ describe("Hybrid Nav's shown copy wherever the tab's text is judged", () => {
     append(f.view, typed); await micro();
     expect({ state: writer().doc?.state, owns: docSessionFor("writer")?.ownsSaves() ?? false, draft: drafted().content,
       layout: writer().content, saved: writer().saved })
-      .toEqual({ state: "degraded", owns: true, draft: initial + typed, layout: initial, saved: initial });
+      .toEqual({ state: "degraded", owns: true, draft: initial + typed, layout: initial + typed, saved: initial });
   }
-  /// What the close of a tab during the mode says, as the status line shows it.
-  const HELD = "a.md was not saved because Hybrid Nav is up; it saves when Hybrid Nav ends.";
   /// Another program replaced the file, and the files route reads it.
   function replacedOnDisk(f: Fixture, content: string) {
     f.authority.disk = content;
@@ -8799,7 +8798,7 @@ describe("Hybrid Nav's shown copy wherever the tab's text is judged", () => {
       mtime_ns: mtime, writable: true } as Awaited<ReturnType<typeof api.readStream>>);
   }
 
-  test("Z typed into the shown copy while the session is degraded, then a refresh from disk after another program replaced the file, then Escape: the refresh reads nothing, and the tab and its editor keep Z", async () => {
+  test("Z typed while the mode is up and the session is degraded, then a refresh from disk after another program replaced the file, then Escape: the refresh reads nothing, and the tab and its editor keep Z", async () => {
     const f = await setup();
     await typedWhileDegraded(f);
     const read = replacedOnDisk(f, "theirs");
@@ -8811,7 +8810,7 @@ describe("Hybrid Nav's shown copy wherever the tab's text is judged", () => {
       .toEqual({ ended: "unsaved", reads: 0, tab: "helloZ", editor: "helloZ", unsaved: true });
   });
 
-  test("Z typed into the shown copy while the session is degraded, then a watcher's missing-file check that finds the file another program replaced, then Escape: the check only asks whether the file is there, and the tab and its editor keep Z", async () => {
+  test("Z typed while the mode is up and the session is degraded, then a watcher's missing-file check that finds the file another program replaced, then Escape: the check only asks whether the file is there, and the tab and its editor keep Z", async () => {
     const f = await setup();
     await typedWhileDegraded(f);
     const read = replacedOnDisk(f, "theirs");
@@ -8852,37 +8851,46 @@ describe("Hybrid Nav's shown copy wherever the tab's text is judged", () => {
       .toEqual({ asked: true, resolved: 1, reads: 0, tab: "hello" });
   });
 
-  test("Z typed into the shown copy while the session is degraded, then the tab's close: the close asks nothing, stops, writes nothing and says why, and after Escape the tab and its editor keep Z", async () => {
+  test("Z typed while the mode is up and the session is degraded, then the tab's close: the session holds the close's save and says why, the close asks, and kept open, the tab and its editor keep Z after Escape, with nothing written", async () => {
     const f = await setup();
     await typedWhileDegraded(f);
     const notice = vi.spyOn(notifications, "notify");
-    await closeTab("pane-test", "writer");
-    const closing = { asked: confirmState.open, open: readTab("writer") !== undefined,
-      said: notice.mock.calls.map(call => call[0]) };
+    const closed = closeTab("pane-test", "writer");
+    await vi.advanceTimersByTimeAsync(DOC_FLUSH_TIMEOUT_MS + SETTLE_MS);
+    const asked = confirmState.open ? confirmState.message : null;
+    if (confirmState.open) resolveConfirm(false);
+    await closed;
+    const closing = { asked, open: readTab("writer") !== undefined, said: notice.mock.calls.map(call => call[0]) };
     cancelPaneMode();
     if (readTab("writer") !== undefined) { handedTheShownCopy(f.view); await micro(); }
     expect({ closing, tab: readTab("writer")?.content ?? null, editor: text(f.view), writes }).toEqual({
-      closing: { asked: false, open: true, said: [HELD] }, tab: "helloZ", editor: "helloZ", writes: [],
+      closing: { asked: `a.md: ${SENTENCES.disconnected} Its changes will be lost.`, open: true, said: [] },
+      tab: "helloZ", editor: "helloZ", writes: [],
     });
   });
 
-  test("a tab that opened empty, text typed into the shown copy while the session is degraded, then the tab's close: no delete is sent, the close stops and says why, and after Escape the tab keeps the text", async () => {
+  test("a tab that opened empty, text typed while the mode is up and the session is degraded, then the tab's close: no delete is sent, the session holds the close's save and the close asks, and kept open, the tab keeps the text after Escape", async () => {
     const f = await setup("");
     writer().openedEmpty = true;
     await typedWhileDegraded(f, "important notes");
     const remove = vi.spyOn(api, "remove").mockResolvedValue(undefined);
     const notice = vi.spyOn(notifications, "notify");
-    await closeTab("pane-test", "writer");
-    const closing = { removes: remove.mock.calls.length, open: readTab("writer") !== undefined,
+    const closed = closeTab("pane-test", "writer");
+    await vi.advanceTimersByTimeAsync(DOC_FLUSH_TIMEOUT_MS + SETTLE_MS);
+    const asked = confirmState.open ? confirmState.message : null;
+    if (confirmState.open) resolveConfirm(false);
+    await closed;
+    const closing = { removes: remove.mock.calls.length, asked, open: readTab("writer") !== undefined,
       said: notice.mock.calls.map(call => call[0]) };
     cancelPaneMode();
     if (readTab("writer") !== undefined) { handedTheShownCopy(f.view); await micro(); }
     expect({ closing, tab: readTab("writer")?.content ?? null, editor: text(f.view), writes }).toEqual({
-      closing: { removes: 0, open: true, said: [HELD] }, tab: "important notes", editor: "important notes", writes: [],
+      closing: { removes: 0, asked: `a.md: ${SENTENCES.disconnected} Its changes will be lost.`, open: true, said: [] },
+      tab: "important notes", editor: "important notes", writes: [],
     });
   });
 
-  test("Z typed into the shown copy while the session is degraded, in a tmux window, then a layout from another window that no longer holds the tab, which the window applies while the mode is up: the reconcile keeps the tab, and after Enter the tab and its editor keep Z", async () => {
+  test("Z typed while the mode is up and the session is degraded, in a tmux window, then a layout from another window that no longer holds the tab, which the window applies while the mode is up: the reconcile keeps the tab, and after Enter the tab and its editor keep Z", async () => {
     const tmuxPane = terminalTab({ id: "tmux-1", terminalSessionId: "tmux-session", tmuxPane: { connection: 1, pane: "%1" } });
     const f = await twoWindows(true, [tmuxPane]);
     await typedWhileDegraded(f);
@@ -8897,12 +8905,12 @@ describe("Hybrid Nav's shown copy wherever the tab's text is judged", () => {
   });
 });
 
-describe("the carry where a load brought back the text the layout's copy held", () => {
-  /// The writers that replace the layout's copy of the tab with the file's
-  /// text and base and leave the draft's copy as it is, the file being
-  /// another program's hello at `mtime`: a Reload's read. The conflict
-  /// dialog's Reload, the person's choice of the file's text over the tab's
-  /// edits, gives the draft's copy that text too (below).
+describe("a Reload asked over text typed while Hybrid Nav is up", () => {
+  /// The ways the person takes the file's text over the tab's, the file being
+  /// another program's hello at `mtime`: the changed-on-disk banner's Reload,
+  /// whose read installs it. The classic conflict dialog's Reload does the
+  /// same through its resolution's answer (below). Each replaces the text the
+  /// tab holds when it is asked.
   const WRITERS: [name: string, write: (mtime: string) => Promise<void>][] = [
     ["a Reload's read", async (mtime) => {
       vi.spyOn(api, "readStream").mockResolvedValue({ path: "notes/a.md", content: "hello", mtime: Number(mtime) / 1e9,
@@ -8920,11 +8928,10 @@ describe("the carry where a load brought back the text the layout's copy held", 
   }
 
   /// Hybrid Nav entered over the writer, another writer's "!" heard in it,
-  /// whose base the session names for the draft's text, the socket lost and Z
-  /// typed into the draft's copy, then a release. No session holds the path
-  /// then, and another program writes hello, the text the layout's copy
-  /// holds, back at a new file time, which `write` puts on the layout's copy;
-  /// then Enter.
+  /// whose base the session names on the tab, the socket lost and Z typed,
+  /// then a release. No session holds the path then, and another program
+  /// writes hello, the text the mode was entered with, back at a new file
+  /// time, which `write` gives the tab; then Enter.
   async function revertedUnderTheDraftThenCommitted(f: Fixture, write: (mtime: string) => Promise<void>) {
     enterPaneMode();
     await exclaimedElsewhere(f);
@@ -8941,25 +8948,24 @@ describe("the carry where a load brought back the text the layout's copy held", 
     return { heard, read, mtime };
   }
 
-  test.each(WRITERS)("another writer's edit heard in the mode and Z typed with the socket lost, then a release, the file written back by another program to the text the layout's copy holds and taken by %s, then Enter: the commit keeps the base Z descends from, so the save meets the file as the write conflict, both texts kept", async (_name, write) => {
+  test.each(WRITERS)("another writer's edit heard in the mode and Z typed with the socket lost, then a release, the file written back by another program to the text the mode was entered with and taken by %s, then Enter: the Reload gives the tab the file's text and base, the committed tab holds them, and its save writes the file's text with nothing asked", async (_name, write) => {
     const f = await twoWindows();
     const { heard, read, mtime } = await revertedUnderTheDraftThenCommitted(f, write);
     const committed = { tab: writer().content, saved: writer().saved, mtime: writer().savedMtimeNs ?? null,
       banner: writer().externalChange === true };
     await save();
     expect({ heard, read, committed, saved: met(f) }).toEqual({
-      heard: { draft: "hello!Z", layout: "hello", saved: "hello!" },
+      heard: { draft: "hello!Z", layout: "hello!Z", saved: "hello!" },
       read: { layout: "hello", mtime },
-      committed: { tab: "hello!Z", saved: "hello!", mtime: "1000000000", banner: true },
-      saved: { dialog: true, tab: "hello!Z", unsaved: true, server: "hello!", disk: "hello", writes: ["hello!Z"] },
+      committed: { tab: "hello", saved: "hello", mtime, banner: false },
+      saved: { dialog: false, tab: "hello", unsaved: false, server: "hello!", disk: "hello", writes: ["hello"] },
     });
   });
 
-  test.each(WRITERS)("the same, taken by %s, then a session that takes the tab against a server object built from that file: its first snapshot finds hello, which Z does not descend from, so it asks which text to keep and sends nothing, and the server and the file keep hello", async (_name, write) => {
+  test.each(WRITERS)("the same, taken by %s, then a session that takes the tab against a server object built from that file: its first snapshot finds hello, the text the Reload gave the tab under the file's base, so it asks nothing and sends nothing, and the server and the file keep hello", async (_name, write) => {
     const f = await twoWindows();
     await revertedUnderTheDraftThenCommitted(f, write);
     const committed = { tab: writer().content, ...named() };
-    const first = f.authority.epoch;
     const rebuilt = new Authority("hello");
     rebuilt.mtimeNs = f.authority.mtimeNs;
     server = f.authority = rebuilt;
@@ -8971,12 +8977,12 @@ describe("the carry where a load brought back the text the layout's copy held", 
     await rebuilt.settle();
     expect({ committed, choice: f.session.firstAttachChoicePending(), tab: writer().content, editor: text(f.view),
       pushes: f.socket.pushes().length, server: rebuilt.text.toString(), disk: rebuilt.disk }).toEqual({
-      committed: { tab: "hello!Z", saved: "hello!", version: 1, epoch: first, mtime: "1000000000" },
-      choice: true, tab: "hello!Z", editor: "hello!Z", pushes: 0, server: "hello", disk: "hello",
+      committed: { tab: "hello", saved: "hello", version: null, epoch: null, mtime: "2000000000" },
+      choice: false, tab: "hello", editor: "hello", pushes: 0, server: "hello", disk: "hello",
     });
   });
 
-  test("the same, taken by the conflict dialog's Reload, which discards the tab's edits: the draft's copy takes the file's text at once, the commit holds it at the file's time, and a session that takes the tab against a server object built from that file takes it with nothing asked or sent", async () => {
+  test("the same, taken by the conflict dialog's Reload, which discards the tab's edits: the tab takes the file's text at once, the commit holds it at the file's time, and a session that takes the tab against a server object built from that file takes it with nothing asked or sent", async () => {
     const f = await twoWindows();
     let shownAtOnce: { tab: string; saved: string; mtime: string | null } | null = null;
     const { heard, mtime } = await revertedUnderTheDraftThenCommitted(f, async (at) => {
@@ -8997,17 +9003,16 @@ describe("the carry where a load brought back the text the layout's copy held", 
     expect({ heard, shownAtOnce, committed, choice: f.session.firstAttachChoicePending(), tab: writer().content,
       editor: text(f.view), unsaved: isDirty(writer()), pushes: f.socket.pushes().length, server: rebuilt.text.toString(),
       disk: rebuilt.disk }).toEqual({
-      heard: { draft: "hello!Z", layout: "hello", saved: "hello!" },
+      heard: { draft: "hello!Z", layout: "hello!Z", saved: "hello!" },
       shownAtOnce: { tab: "hello", saved: "hello", mtime },
       committed: { tab: "hello", saved: "hello", mtime, banner: false },
       choice: false, tab: "hello", editor: "hello", unsaved: false, pushes: 0, server: "hello", disk: "hello",
     });
   });
 
-  /// Z typed into the draft's copy, then another program writes `back` at a
-  /// new file time with no session to hold the path, a Reload's read puts it
-  /// on the layout's copy, and Enter: what the committed tab names, and what
-  /// its save meets.
+  /// Z typed, then another program writes `back` at a new file time with no
+  /// session to hold the path, a Reload's read gives it to the tab, and
+  /// Enter: what the committed tab names, and what its save meets.
   async function revertedThenSaved(back: string) {
     drafted().content = `${drafted().content}Z`;
     server!.closed = true;
@@ -9041,22 +9046,21 @@ describe("the carry where a load brought back the text the layout's copy held", 
       draft: { saved: drafted().saved, version: drafted().authorityVersion ?? null } };
   }
 
-  test("a tab with no session, its save of \"!\" sent before the mode was entered and taken while it is up, then Z typed into the draft's copy, the file written back by another program to the text that save replaced and taken by a Reload's read, then Enter: the draft's copy names the base the save wrote, so the next save meets the file as the write conflict, both texts kept", async () => {
+  test("a tab with no session, its save of \"!\" sent before the mode was entered and taken while it is up, then Z typed, the file written back by another program to the text that save replaced and taken by a Reload's read, then Enter: the save's answer names the base it wrote on the tab the mode shows, the Reload gives the tab the file's text and base, and the next save writes the file's text with nothing asked", async () => {
     const authority = new Authority("hello");
     authority.closed = true;
     server = authority;
     const answered = await writtenAcrossTheEntry((content, mtimeNs, mtime, _version, _epoch, loaded) =>
       authority.diskWrite(content, mtimeNs, mtime, baseSha256(loaded)));
-    const written = authority.mtimeNs;
     expect({ answered, ...await revertedThenSaved("hello") }).toEqual({
       answered: { layout: { saved: "hello!", version: null }, draft: { saved: "hello!", version: null } },
       read: "hello",
-      committed: { tab: "hello!Z", saved: "hello!", version: null, epoch: null, mtime: written },
-      dialog: true, tab: "hello!Z", disk: "hello",
+      committed: { tab: "hello", saved: "hello", version: null, epoch: null, mtime: "3000000000" },
+      dialog: false, tab: "hello", disk: "hello",
     });
   });
 
-  test("a tab with no session, its save of \"!\" sent before the mode was entered and taken while it is up by a session that could not write it (503), then Z typed into the draft's copy, the session gone, the file written back by another program and taken by a Reload's read, then Enter: the draft's copy names the text and version the session held, so the next save meets the file as the write conflict, both texts kept", async () => {
+  test("a tab with no session, its save of \"!\" sent before the mode was entered and taken while it is up by a session that could not write it (503), then Z typed, the session gone, the file written back by another program and taken by a Reload's read, then Enter: the answer names the text and version the session held on the tab the mode shows, the Reload gives the tab the file's text and base, and the next save writes the file's text with nothing asked", async () => {
     const authority = new Authority("hello");
     authority.failing = "disk full";
     server = authority;
@@ -9065,12 +9069,12 @@ describe("the carry where a load brought back the text the layout's copy held", 
     expect({ answered, ...await revertedThenSaved("hello") }).toEqual({
       answered: { layout: { saved: "hello!", version: 1 }, draft: { saved: "hello!", version: 1 } },
       read: "hello",
-      committed: { tab: "hello!Z", saved: "hello!", version: 1, epoch: authority.epoch, mtime: "1000000000" },
-      dialog: true, tab: "hello!Z", disk: "hello",
+      committed: { tab: "hello", saved: "hello", version: null, epoch: null, mtime: "2000000000" },
+      dialog: false, tab: "hello", disk: "hello",
     });
   });
 
-  test("the file removed while the mode is up, Z typed into the draft's copy after a release, then the file put back by another program and taken by a Reload's read, then Enter: the draft's copy names no token for the file that went, so its save asks to create only and names no base", async () => {
+  test("the file removed while the mode is up, Z typed after a release, then the file put back by another program and taken by a Reload's read, then Enter: the tab the mode shows names no token for the file that went, the Reload gives the tab the file's text and token, and its save names that token and the file's text as its base, not create only", async () => {
     const f = await twoWindows();
     enterPaneMode();
     f.authority.gone = true;
@@ -9081,13 +9085,13 @@ describe("the carry where a load brought back the text the layout's copy held", 
     const call = vi.mocked(api.write).mock.calls.at(-1)!;
     expect({ removed, committed, createOnly: call[7] ?? false, base: call[5] ?? null }).toEqual({
       removed: { draft: null, version: null },
-      committed: { tab: "helloZ", saved: "hello", version: null, epoch: null, mtime: null },
-      createOnly: true, base: null,
+      committed: { tab: "hello", saved: "hello", version: null, epoch: null, mtime: "2000000000" },
+      createOnly: false, base: "hello",
     });
   });
 });
 
-describe("the draft's copy names a base only for its own text", () => {
+describe("a base named while Hybrid Nav is up is named on the tab the mode shows", () => {
   /// A write the page sends now, whose answer `land` hands back: the files
   /// route writes the file itself, judged and written when the request
   /// arrives.
@@ -9104,7 +9108,7 @@ describe("the draft's copy names a base only for its own text", () => {
   const missingTab = () => fileTab({ id: "writer", mode: "source", content: "helloZ", saved: "hello", savedMtime: null,
     fileMissing: { path: "notes/a.md", fragment: null } });
 
-  test("a tab missing its file when the mode was entered, whose file a missing-file check finds back on the layout's copy, then a session that takes the tab and names its text there: the draft's copy, still marked missing, names nothing", async () => {
+  test("a tab missing its file when the mode was entered, whose file a missing-file check finds back, then a session that takes the tab and names its text: the tab the mode shows is not missing and names that base", async () => {
     resetLayout([missingTab()]);
     enterPaneMode();
     const authority = new Authority("hello");
@@ -9124,13 +9128,13 @@ describe("the draft's copy names a base only for its own text", () => {
     expect({ found, layout: { saved: writer().saved, token: writer().savedMtimeNs != null },
       draft: { saved: drafted().saved, mtime: drafted().savedMtimeNs ?? null, version: drafted().authorityVersion ?? null } })
       .toEqual({
-        found: { layout: false, draft: true },
+        found: { layout: false, draft: false },
         layout: { saved: "helloZ", token: true },
-        draft: { saved: "hello", mtime: null, version: null },
+        draft: { saved: "helloZ", mtime: "2000000000", version: 1 },
       });
   });
 
-  test("Save here of a tab missing its file, sent before the mode was entered and taken while it is up: the draft's copy, still marked missing, names nothing of the answer", async () => {
+  test("Save here of a tab missing its file, sent before the mode was entered and taken while it is up: the tab the mode shows names the answer's base and is not missing", async () => {
     resetLayout([missingTab()]);
     const authority = new Authority("hello");
     authority.closed = true;
@@ -9147,11 +9151,11 @@ describe("the draft's copy names a base only for its own text", () => {
       .toEqual({
         sent: 1,
         layout: { saved: "helloZ", mtime: "2000000000", missing: false },
-        draft: { saved: "hello", mtime: null, missing: true },
+        draft: { saved: "helloZ", mtime: "2000000000", missing: false },
       });
   });
 
-  test("a tab with no session, its save of \"!\" sent, then another program's text installed by a Reload's read before the mode was entered, and the save's answer heard while it is up: the draft's copy holds the read's text and keeps the read's base, which the save's answer does not name", async () => {
+  test("a tab with no session, its save of \"!\" sent, then another program's text installed by a Reload's read before the mode was entered, and the save's answer heard while it is up: the answer names the base it wrote on the tab the mode shows, over the read's text, so the tab reads unsaved, and its next save meets the file as the write conflict, both texts kept", async () => {
     resetLayout([fileTab({ id: "writer", mode: "source", content: "hello!", saved: "hello", savedMtimeNs: "1000000000" })]);
     const authority = new Authority("hello");
     authority.closed = true;
@@ -9166,8 +9170,13 @@ describe("the draft's copy names a base only for its own text", () => {
     await reloadTabFromDisk("writer");
     enterPaneMode();
     land(); await saving;
-    expect({ draft: { content: drafted().content, saved: drafted().saved, mtime: drafted().savedMtimeNs ?? null } }).toEqual({
-      draft: { content: "theirs", saved: "theirs", mtime },
+    const answered = { content: drafted().content, saved: drafted().saved, mtime: drafted().savedMtimeNs ?? null,
+      unsaved: isDirty(drafted()) };
+    await save();
+    expect({ read: mtime, answered, dialog: conflictDialog.open, tab: writer().content, disk: authority.disk }).toEqual({
+      read: "3000000000",
+      answered: { content: "theirs", saved: "hello!", mtime: "2000000000", unsaved: true },
+      dialog: true, tab: "theirs", disk: "theirs",
     });
   });
 });

@@ -121,7 +121,7 @@ describe("a tab left unsaved by a session that ended, its buffer equal to its sa
   });
 });
 
-describe("text typed into Hybrid Nav's shown copy over a clean layout copy", () => {
+describe("text typed while Hybrid Nav is up, into the tab its draft's pane holds", () => {
   test("an unforced pane close is blocked for the typed text, and a pane query reports the tab dirty", async () => {
     resetLayout([left({ content: "hello", saved: "hello", unresolvedLiveSave: false, saveError: null })]);
     enterPaneMode();

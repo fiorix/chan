@@ -4391,9 +4391,9 @@ describe("autosave", () => {
   });
 
   test("the commit keeps what was written to the draft, not only the live tree", async () => {
-    // The other half of the carry. Editors stay mounted on the draft's tabs
-    // while the mode is up, so a remote edit applied then writes `content`
-    // there; carrying the live tree's fields wholesale would discard it.
+    // Editors stay mounted on the tabs the draft's panes hold while the mode
+    // is up, so a remote edit applied then writes `content` there. Those are
+    // the layout's own tabs, and the commit keeps them.
     vi.spyOn(api, "write").mockResolvedValue({ mtime: 2, mtime_ns: "2000000002" });
     resetLayout([fileTab({ path: "notes/a.md", content: "body", saved: "body" })]);
 
@@ -4423,12 +4423,11 @@ describe("autosave", () => {
   });
 
   test("the commit adopts a reload that finished while the mode was up", async () => {
-    // A load resolves through the live tree, and its `content`, `saved`,
-    // version and `loading` move together. The commit keeps the draft's
-    // buffer, so a tab whose load finished during the mode comes back stuck
-    // at `loading` with an empty buffer, no controller and no way out but
-    // closing it. Nothing was typed into the draft, so the live tree holds
-    // what the user would have been looking at and the commit takes it.
+    // A load resolves through the layout, and its `content`, `saved`,
+    // version and `loading` move together on the tab the layout holds, which
+    // the draft's pane holds too and the commit keeps. A committed tab left
+    // at `loading` after its load ended would have no controller and no way
+    // out but closing it.
     let resolveRead: (value: Awaited<ReturnType<typeof api.readStream>>) => void = () => {};
     vi.spyOn(api, "readStream").mockReturnValue(
       new Promise((resolve) => {
@@ -4531,10 +4530,10 @@ describe("autosave", () => {
   });
 
   test("a save that lands during Hybrid Nav stamps the committed tab", async () => {
-    // The save writes the live tree, which is right while the draft is up,
-    // and the commit then throws that tree away. The next autosave sends
-    // the token the save replaced, so the server answers 409 and the user
-    // is asked to resolve a conflict with their own save.
+    // The save stamps the tab the layout holds, which the commit keeps. A
+    // committed tab without that stamp would send, at its next autosave, the
+    // token the save replaced: the server would answer 409 and the user
+    // would be asked to resolve a conflict with their own save.
     let land: (r: { mtime: number; mtime_ns: string }) => void = () => {};
     vi.spyOn(api, "write").mockReturnValue(
       new Promise<{ mtime: number; mtime_ns: string }>((resolve) => {

@@ -1,11 +1,11 @@
 // @vitest-environment jsdom
 //
 // Escape drops Hybrid Nav's draft, and the pane hands each file tab's editor
-// the layout's copy of its tab, keyed by tab id, so the editor stays and its
-// value sync applies that copy's text. A document whose live session holds
-// its saves keeps the text the editor shows: the layout's copy takes the
-// draft's text first, so the value sync has nothing to apply and nothing goes
-// back to the server over another writer's edit.
+// its tab from the layout, keyed by tab id, so the editor stays and its value
+// sync applies the tab's text. The draft held that same tab, so a document
+// whose live session holds its saves keeps the text the editor shows: the
+// value sync has nothing to apply and nothing goes back to the server over
+// another writer's edit.
 
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
 import { ChangeSet } from "@codemirror/state";
@@ -109,7 +109,7 @@ describe("Escape over a document a live session holds", () => {
     await turns();
     expect({ heard, active: paneMode.active, editor: editor().state.doc.toString(), tab: readTab("doc")!.content,
       pushes: socket.pushes() }).toEqual({
-      heard: { editor: "hello!", layout: "hello" },
+      heard: { editor: "hello!", layout: "hello!" },
       active: false, editor: "hello!", tab: "hello!", pushes: [],
     });
   });

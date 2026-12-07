@@ -310,13 +310,12 @@ describe("a watcher reload that lands during Hybrid Nav", () => {
   }
 
   test("does not let the draft's buffer overwrite the new file", async () => {
-    // The check runs while the mode is up, over text typed into the draft,
-    // which the live tree lacks. It reloads nothing under that text, as it
-    // reloads nothing under a dirty tab outside the mode: had the live tab
-    // adopted the writer's bytes and version, a cancel would drop the typed
-    // text. The commit keeps the draft's buffer on the base it was typed
-    // over, so the next save meets the writer's bytes as the write conflict,
-    // which asks, and nothing is overwritten.
+    // The check runs while the mode is up, over text typed into the tab the
+    // draft's pane holds, which is the layout's tab. It reloads nothing under
+    // that text, as it reloads nothing under a dirty tab outside the mode.
+    // The commit keeps the tab on the base its text was typed over, so the
+    // next save meets the writer's bytes as the write conflict, which asks,
+    // and nothing is overwritten.
     const seed = reloadSeed();
     resetLayout([seed]);
     armReload();
@@ -339,11 +338,9 @@ describe("a watcher reload that lands during Hybrid Nav", () => {
   });
 
   test("adopts the reload when nothing was typed into the draft", async () => {
-    // Same reload with nothing typed into the draft. The draft has no claim
-    // on the buffer, the check already decided a clean buffer is safe to
-    // replace, and the live tree holds what the user would have been looking
-    // at: the commit takes the whole tuple rather than pairing the old bytes
-    // with the new version.
+    // Same reload with nothing typed. The check finds a clean buffer safe
+    // to replace and installs the whole tuple on the tab, which the commit
+    // keeps: the old bytes are never paired with the new version.
     const seed = reloadSeed();
     resetLayout([seed]);
     armReload();

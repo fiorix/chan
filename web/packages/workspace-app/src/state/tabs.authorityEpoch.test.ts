@@ -253,7 +253,7 @@ describe("every read that carries the version carries the id to the tab", () => 
   });
 });
 
-describe("the id travels with the version wherever the tab object is replaced", () => {
+describe("the id stays with the version through a move and a Hybrid Nav commit", () => {
   test("a move to another pane carries both", () => {
     const pane = resetLayout([dirtyTab(HELD), fileTab({ id: "file-2", path: "notes/b.md" })]);
     const before = readTab("file-1")!;
@@ -272,21 +272,22 @@ describe("the id travels with the version wherever the tab object is replaced", 
     expect(saved).not.toMatch(/authority/i);
   });
 
-  test("a Hybrid Nav commit takes the live tab's pair, as a save during the mode left it", () => {
+  test("a Hybrid Nav commit keeps the tab, with the pair a save during the mode left on it", () => {
     resetLayout([dirtyTab(HELD)]);
     enterPaneMode();
     const live = readTab("file-1")!;
-    // A save made during the mode wrote the buffer both trees started with.
+    // A save made during the mode names its answer's version and id on the
+    // tab.
     live.saved = live.content;
     live.authorityVersion = 8;
     live.authorityEpoch = OTHER;
     commitPaneMode();
     const committed = readTab("file-1")!;
-    expect(committed).not.toBe(live);
+    expect(committed).toBe(live);
     expect({ version: committed.authorityVersion, epoch: committed.authorityEpoch }).toEqual({ version: 8, epoch: OTHER });
   });
 
-  test("a Hybrid Nav commit over a buffer another writer replaced takes the whole tuple", () => {
+  test("a Hybrid Nav commit over a buffer another writer replaced keeps the whole tuple that writer left on the tab", () => {
     resetLayout([fileTab({ ...dirtyTab(HELD), content: "saved" })]);
     enterPaneMode();
     const live = readTab("file-1")!;

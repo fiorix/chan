@@ -6,12 +6,13 @@
 //
 // The load resolves its tab on every chunk, because a Svelte 5 mutation
 // through the object it started with does not reach the array element. Moving
-// a tab to another pane, to the other side, or through a Hybrid Nav commit
-// each replaces that element, so what the load resolves through decides
-// whether it can still find it. Only the cross-pane move defeats a lookup
-// scoped to one pane; the side switch is found because such a lookup searches
-// both sides of its pane node, and a commit is found because the pane id
-// outlives the tab object. The two that were never broken are here as guards,
+// a tab to another pane or to the other side replaces that element, and a
+// Hybrid Nav commit rebuilds the panes around the same tab object, so what
+// the load resolves through decides whether it can still find it. Only the
+// cross-pane move defeats a lookup scoped to one pane; the side switch is
+// found because such a lookup searches both sides of its pane node, and a
+// commit is found because the pane id outlives the pane object and the tab
+// object is kept. The two that were never broken are here as guards,
 // each with an assertion that it really happened, so they cannot pass by not
 // happening.
 //
@@ -219,14 +220,17 @@ describe("a file tab that moves mid-load still finishes loading", () => {
     const { release } = pausedRead();
     const { tabId, opened } = await startLoad();
 
-    // The commit rebuilds the layout from its draft, so the tab the load
-    // started against is replaced even though it never left its pane.
+    // The commit rebuilds the layout's panes from its draft and puts the tab
+    // the layout held in them, so the pane the load started in is replaced
+    // and the tab it started against is not.
     const before = liveTab(tabId);
+    const paneBefore = layout.nodes[PANE_ID];
     enterPaneMode();
     commitPaneMode();
-    // Non-vacuity: a commit that handed back the same object would make this
-    // case a second copy of the plain-load test.
-    expect(liveTab(tabId)).not.toBe(before);
+    // Non-vacuity: the commit rebuilt the pane, or this case would be a
+    // second copy of the plain-load test. It kept the tab.
+    expect(layout.nodes[PANE_ID]).not.toBe(paneBefore);
+    expect(liveTab(tabId)).toBe(before);
     release();
     await opened;
 

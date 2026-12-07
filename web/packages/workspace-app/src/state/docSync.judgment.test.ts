@@ -15,7 +15,7 @@ import {
 import {
   activeLayout, cancelPaneMode, commitPaneMode, conflictDialog, DOC_SAVE_SENTENCES, enterPaneMode,
   isDirty, liveFileTabById, overwriteConflictedTab, rekeyTabsForRename,
-  reloadConflictedTab, saveTab, type FileTab,
+  reloadConflictedTab, reorderTab, saveTab, type FileTab,
 } from "./tabs.svelte";
 
 Range.prototype.getClientRects = () => [] as unknown as DOMRectList;
@@ -1429,7 +1429,8 @@ describe("discarded save ownership", () => {
     const prior = readTab(f.tab.id)!;
     const saving = saveTab(prior);
     await micro();
-    enterPaneMode(); commitPaneMode(); await micro();
+    // A move puts a copy in the tab's place in the layout.
+    reorderTab("pane-test", f.tab.id, 1); await micro();
     expect(readTab(f.tab.id)).not.toBe(prior);
     await vi.advanceTimersByTimeAsync(4001); await saving;
     expect(readTab(f.tab.id)!.saveError).toBe("Saving resumes when the server's document changes: your next edit, another writer's edit or the last sent edits arriving ends the wait.");

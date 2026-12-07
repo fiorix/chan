@@ -56,7 +56,6 @@ import {
   clearUnresolvedLiveSave,
   noteSavedStat,
   registerLiveSessionKind,
-  registerPaneModeSettledSink,
   setTabDocState,
   withholdUnresolvedLiveSave,
   type DocSyncStatus,
@@ -881,30 +880,6 @@ export class SceneSession {
     }
   }
 
-  /// Re-apply the mirror onto whatever tab the layout holds now.
-  ///
-  /// A Hybrid Nav commit replaces every tab object with a clone taken when
-  /// the draft was entered, so a status mirrored while the draft was up
-  /// sits on an object the commit discarded and the tab that replaced it
-  /// reads the status this session had at entry. Nothing else corrects it:
-  /// `mirror` runs on a status change, a cursor frame or a snapshot, and a
-  /// re-acquire only retains. A tab frozen at `attached` over a session
-  /// that has stopped owning saves swallows the classic PUT, so this is a
-  /// save loss and not a stale label.
-  ///
-  /// The saved mark needs the same. While the draft is up the board mirrors
-  /// into the draft's tab and this session marks the layout's, whose buffer
-  /// is the one the mode was entered with, so the commit puts the draft's
-  /// buffer over a saved text that mark never reached. The tab would read
-  /// unsaved, and refuse its close, until the next mirror or ack. The mark
-  /// is derived again here from what the session holds now, as a mirror
-  /// derives it. Only under a bound canvas: with none, nothing mirrors a
-  /// board into the buffer and the session cannot speak for it.
-  resyncMirror(): void {
-    this.mirror();
-    if (this.binding !== null) this.bufferMirrored();
-  }
-
   /// Tear the session down. `linger` keeps the socket + shadow alive for
   /// SCENE_RELEASE_LINGER_MS so a canvas remount (cross-pane move) can
   /// re-acquire; an immediate release (tab close, rename rekey, file
@@ -1659,14 +1634,4 @@ registerLiveSessionKind({
   tookResolution() {
     return false;
   },
-});
-
-// Hybrid Nav settles by swapping the whole tree, which replaces the tab
-// object every live session mirrors onto. Re-apply each mirror against the
-// tree that won. After a commit that is the draft's clone, which no session
-// wrote to. After a cancel it is the live tree, where the status is the one
-// the sessions wrote all along and the saved mark is derived again, as it is
-// after a commit.
-registerPaneModeSettledSink(() => {
-  for (const session of registry.values()) session.resyncMirror();
 });

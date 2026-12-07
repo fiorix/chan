@@ -275,7 +275,9 @@ describe("a pane keeps a board's first stroke across a copy of its tab", () => {
       .toEqual({ side: "b", onB: [BOARD], stroke: true });
   });
 
-  test("a first stroke waiting at Hybrid Nav entry survives in both trees", async () => {
+  // Hybrid Nav's entry copies no file tab: the draft's pane holds the tab the
+  // layout holds.
+  test("a first stroke waiting at Hybrid Nav entry is on the one tab both trees hold", async () => {
     try {
       const { held, shown, boardHasStroke } = await strokeThenCopy(() => enterPaneMode());
 
@@ -284,7 +286,7 @@ describe("a pane keeps a board's first stroke across a copy of its tab", () => {
         live: held?.content.includes("last-stroke"),
         draft: shown?.content.includes("last-stroke"),
         copied: held !== shown,
-      }).toEqual({ boardHasStroke: true, live: true, draft: true, copied: true });
+      }).toEqual({ boardHasStroke: true, live: true, draft: true, copied: false });
     } finally {
       cancelPaneMode();
     }

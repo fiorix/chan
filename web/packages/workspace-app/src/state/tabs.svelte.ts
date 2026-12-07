@@ -443,10 +443,9 @@ export type FileTab = {
   /// other classic write that holds no token sets it too, missing or not,
   /// except one that names a live session's version, by which the tab names
   /// its base with the hash of its text. It stands in for the token the tab
-  /// lacks, so it goes with the base the tab names (Hybrid Nav carries it
-  /// with the saved text and tokens) and with the tab to another path (a
-  /// rename, a rename back, a promotion, a re-open): the file there is one
-  /// the tab holds no token for either. It stays through a Save here the gate
+  /// lacks, so it goes with the tab to another path (a rename, a rename back,
+  /// a promotion, a re-open): the file there is one the tab holds no token
+  /// for either. It stays through a Save here the gate
   /// holds or refuses and through any answer that names no file time. It ends
   /// only where the tab takes a token for the file (an accepted write, a
   /// load's install, a resolution's adoption, a live session's base with the
@@ -1529,52 +1528,6 @@ export function registerPaneModeSettledSink(
 
 function notifyPaneModeSettled(pendingRemoteLayout: SerNode | null = null): void {
   for (const sink of paneModeSettledSinks) sink(pendingRemoteLayout);
-}
-
-/// How many times a writer other than the tab's own editor replaced each
-/// tab's buffer on the layout's copy (a load's install, a resolution that
-/// took a text, a sibling's mirror), by tab id. Such a writer moves the text
-/// and the base together, and can put back the very text the layout's copy
-/// held under a newer base: Hybrid Nav's carry reads this count beside the
-/// text, so a buffer that came back is not taken for the one a base was
-/// named over.
-const bufferReplacements = new Map<string, number>();
-
-/// How many times `tabId`'s buffer was replaced so far.
-export function bufferGeneration(tabId: string): number {
-  return bufferReplacements.get(tabId) ?? 0;
-}
-
-function noteBufferReplaced(tabId: string): void {
-  bufferReplacements.set(tabId, bufferGeneration(tabId) + 1);
-}
-
-/// The layout's copy of a tab as a live session left it when it last named
-/// a base on it in the mode: its text and how many times its buffer had been
-/// replaced by then.
-export type CarriedBuffer = { text: string; generation: number };
-
-type PaneModeCarry = () => ReadonlyMap<string, CarriedBuffer | null>;
-let paneModeCarry: PaneModeCarry | null = null;
-
-/// Register the query, asked as Hybrid Nav ends, for the file tabs whose
-/// text the draft's copy holds rather than the layout's: a live session read
-/// and replaced their text there, and may have named its base on the
-/// layout's copy. Each id maps to the layout's copy as it was when a session
-/// last named a base on it in the mode, or null where none did. An end that
-/// keeps the layout gives each one's layout copy the draft's text, and a
-/// commit takes the layout's base for the draft's text where the layout's
-/// copy is still the buffer it was named over. Returns the unregister
-/// function.
-export function registerPaneModeCarry(query: PaneModeCarry): () => void {
-  paneModeCarry = query;
-  return () => {
-    if (paneModeCarry === query) paneModeCarry = null;
-  };
-}
-
-function paneModeCarried(): ReadonlyMap<string, CarriedBuffer | null> {
-  return paneModeCarry?.() ?? new Map();
 }
 
 /// Single-fire wobble bus. Each pane's entry holds a monotonic
@@ -3643,13 +3596,13 @@ function endLoadKeepingText(t: FileTab, why: string): void {
 
 /// Follow a promoted draft's tab to `path`, the file the draft became: a
 /// clean buffer is read again from there, and one that holds unsaved text,
-/// loading or not, on its own copy or on the one Hybrid Nav shows, moves
-/// with that text (`followKeepingText`). The test runs before the first
-/// await, so a caller that loops over tabs decides each one as it calls.
+/// loading or not, moves with that text (`followKeepingText`). The test runs
+/// before the first await, so a caller that loops over tabs decides each
+/// one as it calls.
 async function reloadPromotedDraftTab(tab: FileTab, path: string): Promise<void> {
   const found = findFileTabById(tab.id);
   if (!found) return;
-  if (holdsUnsavedTextOnEitherCopy(found.tab)) {
+  if (holdsUnsavedText(found.tab)) {
     followKeepingText(found.tab, path);
     return;
   }
@@ -3727,25 +3680,17 @@ async function confirmCloseTabs(
     // A load reads into a buffer of its own, so a loading tab still holds
     // its text until the install, and a read that fails leaves it there. It
     // runs no save, since a save over a load writes nothing, and its close
-    // asks as for a save that left the tab unsaved. Text typed into Hybrid
-    // Nav's shown copy counts, which the layout's copy does not hold.
+    // asks as for a save that left the tab unsaved.
     if (tab.loading) {
-      if (holdsUnsavedTextOnEitherCopy(tab)) refused.push(tab);
+      if (holdsUnsavedText(tab)) refused.push(tab);
       continue;
     }
-    if (!isDirty(tab)) {
-      // Only the shown copy holds the typed text, and no save writes it
-      // while the mode is up: the close stops as for a save the mode held.
-      if (!shownCopyHoldsUnsavedText(tab)) continue;
-      notify(`${tabLabel(tab)} was not saved because ${unsavedReason("hybridNav")}.`);
-      return false;
-    }
+    if (!isDirty(tab)) continue;
     // The save takes a turn or more, so `tab` is not necessarily the object
     // the layout holds afterwards: a message written on the old one is never
     // shown, and the dirtiness re-read asks a copy the save never stamped.
-    let held: SaveHold = null;
     try {
-      held = await performSave(tab);
+      await performSave(tab);
     } catch (e) {
       const live = liveFileTabById(tab.id) ?? tab;
       live.saveError = classicSaveFailure(e);
@@ -3754,15 +3699,10 @@ async function confirmCloseTabs(
     if (!isDirty(live)) continue;
     // Still dirty with no refusal once the tab's save has ended: a conflict
     // opened its own dialog, a live session refused the buffer and wrote no
-    // reason, the save was paused by an outage or held while Hybrid Nav is
-    // up, or an edit landed during the write. The close is refused, as for
-    // any tab a save leaves dirty; Hybrid Nav's hold leaves no line on the
-    // tab, so the close says it. A tab whose file is gone has nowhere to
-    // save to, which the question names.
-    if (!live.saveError && !live.fileMissing) {
-      if (held === "hybridNav") notify(`${tabLabel(live)} was not saved because ${unsavedReason(held)}.`);
-      return false;
-    }
+    // reason, the save was paused by an outage, or an edit landed during the
+    // write. The close is refused, as for any tab a save leaves dirty. A tab
+    // whose file is gone has nowhere to save to, which the question names.
+    if (!live.saveError && !live.fileMissing) return false;
     refused.push(live);
   }
   const risky = tabs.filter((t) => closeRisk(t) !== null);
@@ -3827,29 +3767,9 @@ function holdsBuffer(t: FileTab): boolean {
 /// would remove a tab or put a read over its text asks this too, loading or
 /// not: a close (a draft's included), a move to another window, a layout
 /// reconcile, a draft's promotion, a rename, a replace's reload, and the
-/// missing panel's choice between Save here and the re-opens. Those that can
-/// run while Hybrid Nav is up ask `holdsUnsavedTextOnEitherCopy`.
+/// missing panel's choice between Save here and the re-opens.
 export function holdsUnsavedText(t: FileTab): boolean {
   return t.content !== t.saved || t.unresolvedLiveSave === true;
-}
-
-/// Whether the copy of `t` Hybrid Nav shows holds text past the base the
-/// layout's copy names, or the unsaved mark. While the mode is up the person
-/// types into that copy alone: the layout's copy keeps the text the mode was
-/// entered with, and a session that ended in the mode no longer reports
-/// what was typed. Outside the mode the shown copy is `t` itself, which
-/// `holdsUnsavedText` answers for.
-function shownCopyHoldsUnsavedText(t: FileTab): boolean {
-  const seen = shownFileTabById(t.id);
-  return seen !== null && seen !== t && (seen.content !== t.saved || seen.unresolvedLiveSave === true);
-}
-
-/// Whether `t` holds unsaved text on either copy: its own (`holdsUnsavedText`)
-/// or, while Hybrid Nav is up, the copy the person sees and types into. What
-/// would read over a tab's text, remove the tab or delete its file asks this,
-/// since typing during the mode leaves the layout's copy reading clean.
-export function holdsUnsavedTextOnEitherCopy(t: FileTab): boolean {
-  return holdsUnsavedText(t) || shownCopyHoldsUnsavedText(t);
 }
 
 /// How a load ended: it installed the file's text, found the file gone,
@@ -3904,9 +3824,8 @@ function endTabLoad(tabId: string): void {
 /// loading: its editor is read-only and shows progress over the text it
 /// had, and a first open shows progress over no text. A read that receives
 /// nothing for `TAB_LOAD_STALL_MS` fails the same way. A tab whose text
-/// changed while it read, to text past the base it names (typed into Hybrid
-/// Nav's shown copy and committed), takes nothing either: that text descends
-/// from the tab's base, not from the read.
+/// changed while it read, to text past the base it names, takes nothing
+/// either: that text descends from the tab's base, not from the read.
 ///
 /// A re-open (`reopen`) reads another path than the tab's: the tab keeps its
 /// own path, kind, mode and missing state while it reads, and the install
@@ -3935,8 +3854,8 @@ async function loadTabContent(
   //
   // Every touch has to re-resolve: a Svelte 5 mutation through the object the
   // load started with does not reach the array element, and moving a tab to
-  // another pane, to the other side or through a Hybrid Nav commit each
-  // replaces that element. Only a pane holds a tab loosely enough to lose it,
+  // another pane or to the other side each replaces that element. Only a
+  // pane holds a tab loosely enough to lose it,
   // so a pane is the one thing this must not resolve through. A tab id is
   // unique across the layout and has nothing for a pane to disambiguate.
   //
@@ -3952,8 +3871,7 @@ async function loadTabContent(
   // complete then leaves it and says so, where a tab with none shows the
   // error in place of the editor.
   let kept = false;
-  // The text the person saw in the tab when the load began: the shown copy's
-  // while Hybrid Nav is up, which is the one typed into.
+  // The tab's text when the load began.
   let began: string | undefined;
   // What the status line calls this load.
   const verb = reopen ? "Re-open" : "Reload";
@@ -3984,15 +3902,10 @@ async function loadTabContent(
       // what its end leaves on the tab (the marks of a push it sent, the text
       // that push carried, its line) is what a read that fails leaves, and
       // what the install replaces; nothing re-marks the text the load brings.
-      // During Hybrid Nav the shown copy takes those marks too, since the
-      // push may be of its text. A drawing's session is released by its
-      // mount, with the linger.
-      if (!isExcalidraw(start.path)) {
-        releaseDocSessionForTab(tabId, true);
-        carryReleaseMarksToShownCopy(tabId);
-      }
+      // A drawing's session is released by its mount, with the linger.
+      if (!isExcalidraw(start.path)) releaseDocSessionForTab(tabId, true);
       kept = holdsBuffer(start);
-      began = (shownFileTabById(tabId) ?? start).content;
+      began = start.content;
       start.loading = true;
       start.loadProgress = { loadedBytes: 0, totalBytes: null };
       start.error = null;
@@ -4027,19 +3940,14 @@ async function loadTabContent(
     }))]);
     const t = live();
     if (!t) return "ended";
-    // The text the person sees now: the shown copy's while the mode is up,
-    // the tab's own once a commit made the shown copy the tab.
-    const seen = shownFileTabById(tabId) ?? t;
-    if (began !== undefined && seen.content !== began && seen.content !== t.saved) {
-      // Text past the tab's base reached it while the read ran: typed into
-      // Hybrid Nav's shown copy, which the mode's end keeps or a commit made
-      // the tab's. It descends from that base, not from the read, so nothing
-      // is installed: the tab keeps its text and base, the banner says the
-      // file changed where the read found other text, and the next save
-      // meets that file as a write or a conflict. A re-open read another
-      // file than the tab's, which says nothing of the tab's own. A save
-      // asked for during the read ("file is still loading") left nothing to
-      // say once it ends.
+    if (began !== undefined && t.content !== began && t.content !== t.saved) {
+      // Text past the tab's base reached it while the read ran. It descends
+      // from that base, not from the read, so nothing is installed: the tab
+      // keeps its text and base, the banner says the file changed where the
+      // read found other text, and the next save meets that file as a write
+      // or a conflict. A re-open read another file than the tab's, which
+      // says nothing of the tab's own. A save asked for during the read
+      // ("file is still loading") left nothing to say once it ends.
       if (!reopen && r.content !== t.saved) t.externalChange = true;
       t.error = null;
       notify(`${verb} of ${path} was not applied: the tab was edited while it read. The tab keeps its text.`);
@@ -4050,7 +3958,6 @@ async function loadTabContent(
       t.fileKind = reopen.fileKind;
       t.mode = reopen.mode;
     }
-    noteBufferReplaced(tabId);
     t.content = r.content;
     t.saved = r.content;
     t.openedEmpty = r.content === "";
@@ -4658,9 +4565,8 @@ async function closeTabOnce(
       // The draft's file stays, so the draft flow has nothing to decide. A
       // load reading over text the tab has not saved holds that text until
       // its install, and a save over a load writes nothing: the close asks
-      // as it does of any loading tab that holds unsaved text, Hybrid Nav's
-      // shown copy included.
-      if (tab.loading && holdsUnsavedTextOnEitherCopy(tab) && !(await confirmCloseWithoutSaving([tab]))) return;
+      // as it does of any loading tab that holds unsaved text.
+      if (tab.loading && holdsUnsavedText(tab) && !(await confirmCloseWithoutSaving([tab]))) return;
     } else if (!(await handleDraftTabClose(tab))) return;
   } else if (
     !opts?.force &&
@@ -4780,10 +4686,9 @@ const NEW_DIAGRAM_SEED =
 /// on text the user has not seen. A loading tab is never dirty, and its
 /// editor is read-only; one that holds unsaved text is asked about by the
 /// close. A failed read's tab takes typing only once a sibling's save has
-/// replaced its buffer, and the ordinary close saves that typing, or stops
-/// where it was typed into the copy Hybrid Nav shows (`handleDraftTabClose`).
+/// replaced its buffer, and the ordinary close saves that typing.
 function closeKeepsDraftFile(tab: FileTab): boolean {
-  return tab.loading || (tabLoadFailures.has(tab.id) && !holdsUnsavedTextOnEitherCopy(tab));
+  return tab.loading || (tabLoadFailures.has(tab.id) && !holdsUnsavedText(tab));
 }
 
 /// Whether a close that runs no draft flow leaves a draft's file behind
@@ -4798,14 +4703,6 @@ async function handleDraftTabClose(tab: FileTab): Promise<boolean> {
   // any missing-file tab instead of 404-ing on inspectDraft and
   // trapping the tab open (no Cmd+W / Ctrl+D / X would dismiss it).
   if (tab.fileMissing) return true;
-  // While Hybrid Nav is up the person types into the copy it shows, which
-  // the layout's copy judged below lacks, and no save writes it while the
-  // mode is up: the close stops as for a save the mode held, before it
-  // discards, saves or promotes the layout's text.
-  if (!isDirty(tab) && shownCopyHoldsUnsavedText(tab)) {
-    notify(`${tabLabel(tab)} was not saved because ${unsavedReason("hybridNav")}.`);
-    return false;
-  }
   try {
     const contentIsEmpty = tab.content.trim().length === 0;
     const isPristineSeed =
@@ -4899,7 +4796,6 @@ export async function saveTabEdits(tab: FileTab): Promise<boolean> {
 function unsavedReason(held: SaveHold): string {
   if (held === "refused") return "its live session refused the save";
   if (held === "paused") return "the connection to the server is down";
-  if (held === "hybridNav") return "Hybrid Nav is up; it saves when Hybrid Nav ends";
   return "its save did not finish";
 }
 
@@ -4913,8 +4809,7 @@ function unsavedReason(held: SaveHold): string {
 /// writer changed since meets that save as the write conflict and is never
 /// deleted under a buffer that does not name it. A file that is mid-load,
 /// failed to load, or is missing is excluded (it may be non-empty on disk and
-/// merely shown blank), and so is one whose Hybrid Nav shown copy holds text
-/// typed during the mode. Synchronous so a terminal / non-empty file short-
+/// merely shown blank). Synchronous so a terminal / non-empty file short-
 /// circuits in the close branch BEFORE any await, preserving the same-tick
 /// confirm-dialog timing the close path relies on.
 function shouldDiscardEmptyFileOnClose(tab: Tab): tab is FileTab {
@@ -4925,7 +4820,7 @@ function shouldDiscardEmptyFileOnClose(tab: Tab): tab is FileTab {
     !tab.fileMissing &&
     tab.openedEmpty === true &&
     tab.content === "" &&
-    !holdsUnsavedTextOnEitherCopy(tab)
+    !holdsUnsavedText(tab)
   );
 }
 
@@ -5140,6 +5035,7 @@ export function reorderTab(
   tabs.splice(from, 1);
   tabs.splice(clamped, 0, moved);
   setPaneActiveTabId(p, moved.id, side);
+  draftFollowsMove(moved);
 }
 
 /// Keys of every member of a union, rather than the keys they share.
@@ -5151,10 +5047,10 @@ type TabFieldName = KeysOfUnion<Tab>;
 /// type is the point: a field added to any `Tab` type without a line here does
 /// not compile, so the decision has to be written down. The clone itself is a
 /// spread, so an undecided field would be carried in silence; what this table
-/// removes is the silence, not the carry. Cloning runs on every reorder,
-/// cross-pane move and Hybrid Nav commit and it also builds the reopen record,
-/// so one wrong line here reaches live state and the per-window session blob
-/// together.
+/// removes is the silence, not the carry. Cloning runs on every reorder and
+/// cross-pane move, and on every tab that is not a file tab at Hybrid Nav's
+/// entry and commit, and it also builds the reopen record, so one wrong line
+/// here reaches live state and the per-window session blob together.
 ///
 /// Two things it does not decide. It is keyed by field name across the whole
 /// union rather than by kind and field, so the first kind to declare a name
@@ -5260,8 +5156,8 @@ const TAB_CLONE_DECISIONS: Record<TabFieldName, "carry" | "drop"> = {
   terminalSessionId: "carry",
   title: "carry",
   // Dropped on purpose, each for its own reason. A clone is also the reopen
-  // record and the Hybrid Nav draft, and `tabForReopen` clears neither of
-  // these, so carrying the find state would restore a bar holding a match
+  // record, and `tabForReopen` clears neither of these, so carrying the
+  // find state would restore a bar holding a match
   // list scanned against a document that has moved on; the next
   // `app.find.open` rebuilds it. The caret command is a one-shot the
   // mounting editor latches and consumes. A running load re-resolves its tab
@@ -5358,7 +5254,7 @@ function cloneTab(src: Tab): Tab {
   return clone;
 }
 
-function cloneNode(src: Node): Node {
+function cloneNode(src: Node, place: (tab: Tab) => Tab): Node {
   if (src.kind === "split") {
     return {
       kind: "split",
@@ -5372,19 +5268,20 @@ function cloneNode(src: Node): Node {
   return {
     kind: "leaf",
     id: src.id,
-    tabs: src.tabs.map((tab) => cloneTab(tab)),
+    tabs: src.tabs.map((tab) => place(tab)),
     activeTabId: src.activeTabId,
-    ...(src.bTabs ? { bTabs: src.bTabs.map((tab) => cloneTab(tab)) } : {}),
+    ...(src.bTabs ? { bTabs: src.bTabs.map((tab) => place(tab)) } : {}),
     ...(src.bActiveTabId !== undefined ? { bActiveTabId: src.bActiveTabId } : {}),
     ...(src.side ? { side: src.side } : {}),
     ...(src.theme ? { theme: src.theme } : {}),
   };
 }
 
-function cloneLayoutState(src: LayoutState): LayoutState {
+/// A copy of a layout's panes and splits, each tab placed by `place`.
+function cloneLayoutState(src: LayoutState, place: (tab: Tab) => Tab): LayoutState {
   const nodes: Record<string, Node> = {};
   for (const [id, node] of Object.entries(src.nodes)) {
-    nodes[id] = cloneNode(node);
+    nodes[id] = cloneNode(node, place);
   }
   return {
     rootId: src.rootId,
@@ -5403,8 +5300,8 @@ function flushLayoutEdits(src: LayoutState): void {
 export function enterPaneMode(): void {
   if (paneMode.active) return;
   flushLayoutEdits(layout);
-  paneMode.draft = cloneLayoutState(layout);
-  notePaneModeEntryBuffers();
+  paneMode.draft = cloneLayoutState(layout, draftTab);
+  paneModeEntryFileTabs = layoutFileTabIds();
   paneMode.active = true;
   paneMode.spawnIntent = null;
   paneMode.stale = false;
@@ -5415,271 +5312,100 @@ export function enterPaneMode(): void {
   notifyPaneModeSettled();
 }
 
-/// What a live session or a save owns on a file tab, as opposed to what the
-/// user and the editor own.
-///
-/// While Hybrid Nav is up the app renders the DRAFT, but a session resolves
-/// its tab through `layout` and a save resolves through `liveFileTabById`,
-/// so both write the live tree. The commit replaces that tree with the
-/// draft, which was cloned when the mode was entered, and without this carry
-/// every one of these reverts to its entry-time value.
-///
-/// `diskConflicted` is the one that is silent. The authority sends that
-/// transition once, to the attachments of that moment, so a lost flag is not
-/// resent: the banner never shows, the tab still reads attached so autosave
-/// stands down, and the server goes on accepting pushes it will not flush.
-/// `externalChange` is silent the same way: the watcher delivers its frame
-/// once, so a raised banner the commit drops never comes back, and a banner
-/// the user dismissed during the mode comes back at the commit. `fsWritable`
-/// comes from a watcher frame too, and chmod moves no mtime, so nothing
-/// re-samples the bit until the next load. `doc`, `error` and `fileMissing`
-/// are facts about the tab and the path that the draft's clone cannot
-/// restore either. `lastLivePushText` goes with `unresolvedLivePush`: it is
-/// the text of the push that mark is about, and a later session judges that
-/// push by it, so an entry-time text beside a mark set during the mode would
-/// judge another push. `loading` and `loadProgress` are a load's, which runs
-/// on the live tree and moves them alone while it reads (it touches the
-/// buffer only at its install): a clone taken while a load read keeps
-/// `loading` after the load ended over the same text, and the tab would stay
-/// read-only with nothing left to end it.
-///
-/// Everything else stays the draft's, `content` first of all: the editors
-/// stay mounted on the draft's tabs while the mode is up, so a remote edit
-/// applied then lives there and has to survive the commit. The path, kind
-/// and mode stay the draft's too, unless the live tab moved to another file
-/// during the mode (`carryLiveAuthorityState`). And where the commit keeps
-/// the draft's own buffer and base over a live buffer another writer
-/// replaced, the marks of that buffer stay the draft's
-/// (`PANE_MODE_MARK_FIELDS`).
-const PANE_MODE_SESSION_FIELDS = [
-  "diskConflicted",
-  "externalChange",
-  "fsWritable",
-  "doc",
-  "error",
-  "fileMissing",
-  "saveError",
-  "unresolvedLivePush",
-  "lastLivePushText",
-  "unresolvedLiveSave",
-  "loading",
-  "loadProgress",
-] as const;
+// Hybrid Nav's draft places tabs. It copies none of a file tab.
+//
+// A file tab is one object whichever tree shows it. The layout holds it, the
+// draft's panes hold that same object, and the commit puts it where the draft
+// placed it. Everything that writes a tab's text or the base that text
+// descends from (an editor, a document session, a load's install, a
+// resolution's answer, a save's answer, a rename) resolves the tab through
+// the layout and writes that object, and the editor the mode keeps mounted
+// was handed it too. So the text and its base are in one place for the whole
+// mode, no writer chooses between two copies, and nothing is carried from
+// one to the other when the mode ends: Escape drops the draft's placement
+// and Enter applies it, and the tab is as its writers left it either way.
+//
+// Three things keep it so. The draft is built with the layout's own file
+// tabs (`draftTab`). A move in the layout, which puts a copy in the tab's
+// new place, hands the draft that copy in the place of the object it held
+// (`draftFollowsMove`), and a move inside the draft moves the object. And the
+// commit resolves each file tab by id to the object the layout holds
+// (`committedTab`), so even a draft left with an object of its own could not
+// put it in the layout. A tab of any other kind is the draft's own copy, as
+// a terminal's staged name must be until the commit.
 
-/// The marks a tab's buffer carries: the save a session could not confirm,
-/// a push whose outcome is unknown and the text it sent, and the line that
-/// says why. They describe the buffer they were set over, so the commit takes
-/// the live tab's with the session fields where it takes the live tab's base
-/// or buffer, and keeps the draft's where the draft keeps its own: the live
-/// tab's then describe the buffer the writer that replaced it (a load's
-/// install, a sibling's save) put there, which the commit drops, and the
-/// draft's buffer still holds the text its own marks are about.
-const PANE_MODE_MARK_FIELDS = [
-  "saveError",
-  "unresolvedLivePush",
-  "lastLivePushText",
-  "unresolvedLiveSave",
-] as const;
-
-/// The other half: the bytes the authority holds and the version that names
-/// them. These five and `content` are one tuple, "these bytes, at this
-/// version", and the carry splits it, keeping the draft's `content` and
-/// taking the live tab's version. `createOnly` goes with them: it is what a
-/// tab that holds no token for its file writes by in the token's place, so
-/// it ends where the live tab took a token and stays where the draft keeps
-/// the base it had.
-///
-/// That split is sound only while the live tab's buffer is still the one a
-/// live session last named the live tab's base over while the mode was up,
-/// or, where none was named, the one the draft was cloned from. Then the
-/// live `saved` is bytes the
-/// draft's buffer descends from: a save made during the mode wrote the
-/// buffer both trees started with, and a session names a base for the text
-/// of the copy the person sees, so the draft's later edits belong on top of
-/// the version it returned.
-///
-/// A writer that replaces the live buffer breaks that. `loadTabContent` does
-/// it at its install, and `mirrorToSiblings` does it when another tab of the
-/// same path saves; each moves `content` and `saved` together to bytes the
-/// draft never held. Carrying the version alone would hand the draft's
-/// buffer a version the server accepts, and the next save would overwrite
-/// the other writer with nothing said. The commit leaves the entry-time
-/// saved text, version and file time in place for those tabs instead, so
-/// that save names a base the file no longer holds and is refused as the
-/// write conflict, and the conflict modal asks, with the banner saying so
-/// before it.
-const PANE_MODE_AUTHORITY_FIELDS = [
-  "saved",
-  "savedMtime",
-  "savedMtimeNs",
-  "authorityVersion",
-  "authorityEpoch",
-  "createOnly",
-] as const;
-
-/// The whole buffer, for the case where the draft has no claim on it. A
-/// load's install writes every one of these in one step.
-const PANE_MODE_BUFFER_FIELDS = [
-  "content",
-  "saved",
-  "savedMtime",
-  "savedMtimeNs",
-  "authorityVersion",
-  "authorityEpoch",
-  "createOnly",
-  "openedEmpty",
-] as const;
-
-/// The live file tabs' buffers as they were when the mode was entered, keyed
-/// by tab id: the text and the count of the buffer's replacements. The entry
-/// text is the same string the live tab holds, so a tab whose buffer never
-/// moves costs nothing extra, and a buffer that does move keeps its
-/// predecessor alive only until the commit reads it.
-const paneModeEntryBuffers = new Map<string, CarriedBuffer>();
-
-function notePaneModeEntryBuffers(): void {
-  paneModeEntryBuffers.clear();
-  for (const node of Object.values(layout.nodes)) {
-    if (node.kind !== "leaf") continue;
-    for (const t of allPaneTabs(node)) {
-      if (t.kind === "file") paneModeEntryBuffers.set(t.id, { text: t.content, generation: bufferGeneration(t.id) });
-    }
-  }
+/// What the draft holds for a tab of the layout: the tab itself where it is
+/// a file tab, a copy otherwise.
+function draftTab(tab: Tab): Tab {
+  return tab.kind === "file" ? tab : cloneTab(tab);
 }
 
-/// Whether the live tab's buffer is one the draft's descends from: the one
-/// a live session last named the live tab's base over, for the draft's
-/// text, while the mode was up (`named`, from `paneModeCarried`), or, where
-/// none was named, the buffer the mode was entered with. A writer that
-/// replaced it since (a load, a resolution, a sibling's save) moved its text
-/// and base together to bytes the draft never held, even where those bytes
-/// are that buffer's text again: the base the live tab names then is that
-/// writer's, newer than the one named for the draft's text. The count of the
-/// buffer's replacements tells them apart where the text cannot.
-function liveBufferKept(live: FileTab, named: CarriedBuffer | null | undefined): boolean {
-  const buffer = named ?? paneModeEntryBuffers.get(live.id);
-  return buffer !== undefined && live.content === buffer.text && bufferGeneration(live.id) === buffer.generation;
+/// What the committed layout holds for a tab the draft placed: the object
+/// the layout holds for a file tab, whatever the draft holds for it, and a
+/// copy of the draft's otherwise.
+function committedTab(tab: Tab): Tab {
+  return tab.kind === "file" ? liveFileTabById(tab.id) ?? tab : cloneTab(tab);
 }
 
-/// Copy those fields from the tab the layout holds onto the tab that is
-/// about to replace it. Runs before the swap, while `layout` is still the
-/// live tree; a tab the draft created has no live counterpart and is left
-/// alone.
-function carryLiveAuthorityState(next: LayoutState): void {
-  const live = new Map<string, FileTab>();
-  for (const node of Object.values(layout.nodes)) {
-    if (node.kind !== "leaf") continue;
-    for (const t of allPaneTabs(node)) {
-      if (t.kind === "file") live.set(t.id, t);
-    }
-  }
-  if (live.size === 0) return;
-  const carried = paneModeCarried();
-  for (const node of Object.values(next.nodes)) {
-    if (node.kind !== "leaf") continue;
-    for (const t of allPaneTabs(node)) {
-      if (t.kind !== "file") continue;
-      const from = live.get(t.id);
-      if (!from) continue;
-      // The live tab moved to another file during the mode (a rename, a
-      // pick's re-open that installed, a draft's promotion), which is where
-      // the live tree changes a tab's kind and mode: the path, kind and mode
-      // describe the file the fields below name, and the draft goes there
-      // whichever buffer it keeps. Where both copies' texts moved, it keeps
-      // its own text, base and create-only on that path, and its next save
-      // meets the file there as a write or the conflict.
-      if (from.path !== t.path) {
-        t.path = from.path;
-        t.fileKind = from.fileKind;
-        t.mode = from.mode;
-      }
-      const ownMarks = PANE_MODE_MARK_FIELDS.map((field) => t[field]);
-      for (const field of PANE_MODE_SESSION_FIELDS) {
-        (t as Record<string, unknown>)[field] = from[field];
-      }
-      // No entry buffer means the id reached the live tree after the mode
-      // was entered, so nothing says the draft's buffer descends from what
-      // the authority holds now, unless a live session named the live tab's
-      // base for the draft's text since. Refuse the same way a moved buffer
-      // does.
-      const entryBuffer = paneModeEntryBuffers.get(t.id);
-      if (liveBufferKept(from, carried.get(t.id))) {
-        for (const field of PANE_MODE_AUTHORITY_FIELDS) {
-          (t as Record<string, unknown>)[field] = from[field];
-        }
-        continue;
-      }
-      // The live buffer moved. If nothing was typed into the draft's copy
-      // since the mode was entered, the draft has no claim on it and the
-      // live tree holds what the user would be looking at, so take the
-      // whole buffer.
-      if (entryBuffer !== undefined && t.content === entryBuffer.text) {
-        for (const field of PANE_MODE_BUFFER_FIELDS) {
-          (t as Record<string, unknown>)[field] = from[field];
-        }
-        continue;
-      }
-      // Both copies took the same text, as a resolution answered during the
-      // mode leaves a document a live session holds: the live tuple is that
-      // text's, and nothing came from outside the draft.
-      if (t.content === from.content) {
-        for (const field of PANE_MODE_BUFFER_FIELDS) {
-          (t as Record<string, unknown>)[field] = from[field];
-        }
-        continue;
-      }
-      // Both copies' texts moved: the draft keeps its buffer and base, and
-      // the marks that buffer carries.
-      PANE_MODE_MARK_FIELDS.forEach((field, i) => {
-        (t as Record<string, unknown>)[field] = ownMarks[i];
-      });
-      t.externalChange = true;
-    }
-  }
-}
-
-/// Copy onto the shown copy of `tabId` the marks a release of its session
-/// left on the tab the layout holds, while Hybrid Nav is up. The shown
-/// copy's editor pushes through the tab's session, which marks the layout's
-/// tab, the live tree's: a push of the shown copy's text that the release
-/// leaves in doubt is marked there alone, and a load's install then ends
-/// those marks with the live buffer it replaces. Taken here first, they stay
-/// with the shown copy's text where the commit keeps it, and a commit that
-/// takes the live buffer takes the live tab's marks with it. They are only
-/// added: the sent text goes with the push's mark, and the line with either
-/// mark.
-function carryReleaseMarksToShownCopy(tabId: string): void {
+/// A move within the layout put a copy of `moved` in the tab's new place. A
+/// draft that is up holds the layout's file tabs, so it takes the object the
+/// layout holds now where it held the one the move replaced. That object is
+/// read back from the layout: a tree's state wraps what is put in it, and a
+/// copy handed to both trees would be wrapped apart, one text read two ways.
+function draftFollowsMove(moved: Tab): void {
   const draft = paneMode.active ? paneMode.draft : null;
-  const from = liveFileTabById(tabId);
-  if (!draft || !from) return;
-  if (from.unresolvedLivePush !== true && from.unresolvedLiveSave !== true) return;
+  if (moved.kind !== "file" || !draft) return;
+  const held = liveFileTabById(moved.id);
+  if (!held) return;
   for (const node of Object.values(draft.nodes)) {
     if (node.kind !== "leaf") continue;
-    for (const t of allPaneTabs(node)) {
-      if (t.kind !== "file" || t.id !== tabId) continue;
-      if (from.unresolvedLivePush === true) {
-        t.unresolvedLivePush = true;
-        t.lastLivePushText = from.lastLivePushText;
-      }
-      if (from.unresolvedLiveSave === true) t.unresolvedLiveSave = true;
-      t.saveError = from.saveError ?? t.saveError;
+    for (const tabs of [node.tabs, node.bTabs]) {
+      const at = tabs?.findIndex((t) => t.kind === "file" && t.id === moved.id) ?? -1;
+      if (tabs && at >= 0 && tabs[at] !== held) tabs[at] = held;
     }
   }
+}
+
+/// The ids of the file tabs the layout held when the mode was entered. The
+/// draft places exactly these, so a layout that has since gained or lost one
+/// (a close, a move to another window, a file opened from outside the mode)
+/// is not the layout the draft arranged: the commit would put back a tab
+/// that was closed or drop one that was opened, so the draft is stale and
+/// only Escape ends the mode.
+let paneModeEntryFileTabs = new Set<string>();
+
+function layoutFileTabIds(): Set<string> {
+  const ids = new Set<string>();
+  for (const node of Object.values(layout.nodes)) {
+    if (node.kind !== "leaf") continue;
+    for (const t of allPaneTabs(node)) if (t.kind === "file") ids.add(t.id);
+  }
+  return ids;
+}
+
+function layoutFileTabsMoved(): boolean {
+  const now = layoutFileTabIds();
+  if (now.size !== paneModeEntryFileTabs.size) return true;
+  for (const id of now) if (!paneModeEntryFileTabs.has(id)) return true;
+  return false;
 }
 
 /// Seal the draft. In a tmux window the live tree stays tmux's: the caller
 /// sends what the draft staged (`paneMode.tmux`, read before this call) and
 /// tmux's next layout shows it, so only the focus moves, to the draft's pane
-/// when tmux still shows it. The draft's copies of the tabs go as a cancel's
-/// do, and the layout's take the draft's text as a cancel's do.
+/// when tmux still shows it. A draft whose layout gained or lost a file tab
+/// during the mode is stale and is not sealed.
 export function commitPaneMode(): void {
   if (!paneMode.active || !paneMode.draft || paneMode.stale) return;
   if (paneMode.tmux) {
-    carryDraftTextToLayout(paneMode.draft);
     if (layout.nodes[paneMode.draft.activePaneId]?.kind === "leaf") {
       layout.activePaneId = paneMode.draft.activePaneId;
     }
   } else {
+    if (layoutFileTabsMoved()) {
+      markPaneModeStale();
+      return;
+    }
     // Apply any staged spawn intent into the draft before sealing so the
     // new tab lands as part of the same transaction. Callers that prime
     // side effects for a staged spawn (e.g. `revealAndSelect` for a
@@ -5692,13 +5418,11 @@ export function commitPaneMode(): void {
       else if (kind === "dashboard") paneModeOpenDashboard();
     }
     flushLayoutEdits(paneMode.draft);
-    const next = cloneLayoutState(paneMode.draft);
-    carryLiveAuthorityState(next);
+    const next = cloneLayoutState(paneMode.draft, committedTab);
     layout.rootId = next.rootId;
     layout.nodes = next.nodes;
     layout.activePaneId = next.activePaneId;
   }
-  paneModeEntryBuffers.clear();
   paneMode.active = false;
   paneMode.draft = null;
   paneMode.spawnIntent = null;
@@ -5707,49 +5431,12 @@ export function commitPaneMode(): void {
   paneMode.pendingRemoteLayout = null;
   paneMode.stagedDraftEditors = [];
   paneMode.tmux = null;
-  rearmSavesHeldByPaneMode();
   notifyPaneModeSettled();
 }
 
-/// At an end of the mode that keeps the layout (a cancel, or a commit in a
-/// tmux window), give the layout's copy of each tab a live session read and
-/// replaced on the draft's copy the draft's text, where that copy still holds
-/// the text a session last named its base over, or, where none was named,
-/// the text the mode was entered with. One whose text another writer replaced
-/// since (a load, a resolution, a sibling's save) holds that writer's text
-/// and base together, and keeps them.
-function carryDraftTextToLayout(draft: LayoutState): void {
-  const carried = paneModeCarried();
-  if (carried.size === 0) return;
-  for (const node of Object.values(draft.nodes)) {
-    if (node.kind !== "leaf") continue;
-    for (const shown of allPaneTabs(node)) {
-      if (shown.kind !== "file" || !carried.has(shown.id)) continue;
-      const live = liveFileTabById(shown.id);
-      if (!live || live === shown || !liveBufferKept(live, carried.get(shown.id))) continue;
-      live.content = shown.content;
-    }
-  }
-}
-
-/// The file tabs whose classic save the mode held, saved again once it ends.
-const savesHeldByPaneMode = new Set<string>();
-
-function rearmSavesHeldByPaneMode(): void {
-  for (const tabId of savesHeldByPaneMode) {
-    const found = findFileTabById(tabId);
-    if (found) scheduleAutosave(found.paneId, tabId);
-  }
-  savesHeldByPaneMode.clear();
-}
-
-/// Drop the draft and keep the layout, whose copies of the tabs a live
-/// session holds, or named a base for or ended in while the mode was up,
-/// first take the draft's text.
+/// Drop the draft and keep the layout.
 export function cancelPaneMode(): void {
   killStagedTerminalSessions();
-  if (paneMode.active && paneMode.draft) carryDraftTextToLayout(paneMode.draft);
-  paneModeEntryBuffers.clear();
   const pendingRemoteLayout = paneMode.pendingRemoteLayout;
   paneMode.active = false;
   paneMode.draft = null;
@@ -5759,7 +5446,6 @@ export function cancelPaneMode(): void {
   paneMode.pendingRemoteLayout = null;
   paneMode.stagedDraftEditors = [];
   paneMode.tmux = null;
-  rearmSavesHeldByPaneMode();
   notifyPaneModeSettled(pendingRemoteLayout);
 }
 
@@ -6436,6 +6122,7 @@ export function moveTab(
   if (!paneHasAnyTabs(from) && layout.rootId !== from.id) {
     collapseEmptyPane(from.id);
   }
+  draftFollowsMove(moved);
 }
 
 export function selectTabInPane(paneId: string, tabId: string): void {
@@ -6463,7 +6150,10 @@ export function moveActiveTabToSide(targetSide: PaneSide): boolean {
   if (sourceIndex < 0) return false;
   // The copy takes the board's input first, as in `reorderTab`.
   flushTabEdits([sourceTabs[sourceIndex]!]);
-  const moved = cloneTab(sourceTabs[sourceIndex]!);
+  // Hybrid Nav's draft holds the layout's own file tabs, so a move inside
+  // the draft moves the object and copies nothing.
+  const source = sourceTabs[sourceIndex]!;
+  const moved = current !== layout && source.kind === "file" ? source : cloneTab(source);
   sourceTabs.splice(sourceIndex, 1);
   setPaneActiveTabId(
     p,
@@ -6530,6 +6220,7 @@ export function detachTabToPaneEdge(
     edge === "left" || edge === "top" ? "before" : "after";
   insertSiblingPane(target.id, newPane, direction, placement);
   layout.activePaneId = newPane.id;
+  draftFollowsMove(moved);
 }
 
 function collapseEmptyPane(emptyId: string): void {
@@ -7066,26 +6757,12 @@ function findFileTabById(tabId: string): { paneId: string; tab: FileTab } | null
 /// of the app reads: a holder that outlives a move resolves through here on
 /// each access instead of keeping the tab it was handed.
 ///
-/// While Hybrid Nav is up this is not what the app renders. The draft is
-/// (`activeLayout`), and the commit replaces `layout` with a clone of it, so
-/// a holder that writes through here between entry and commit writes to a
-/// tree that is about to be discarded. The sessions re-apply their mirror
-/// when the mode settles for exactly that reason.
+/// While Hybrid Nav is up the app renders the draft (`activeLayout`), whose
+/// panes hold this same object for a file tab, and the commit keeps it. So
+/// this is the tab the person sees in the mode and out of it, and the one
+/// place its text and base are.
 export function liveFileTabById(tabId: string): FileTab | null {
   return findFileTabById(tabId)?.tab ?? null;
-}
-
-/// The copy of tab `tabId` the app shows: the draft's while Hybrid Nav is up,
-/// the layout's otherwise, or null where neither holds it. The person reads
-/// and types into this copy, and while the mode is up the layout's copy keeps
-/// the text it held when the mode was entered, so a guard over the person's
-/// text reads it here.
-export function shownFileTabById(tabId: string): FileTab | null {
-  for (const node of Object.values(activeLayout().nodes)) {
-    if (node.kind !== "leaf") continue;
-    for (const t of allPaneTabs(node)) if (t.kind === "file" && t.id === tabId) return t;
-  }
-  return null;
 }
 
 /// Whose text a disk conflict's resolution kept: the disk's (a reload) or
@@ -7120,17 +6797,13 @@ export type ResolvedText = {
 /// then keeps its text, the base it descends from and its marks, the status
 /// line says its text was not written, and its next save meets the server,
 /// settled now, as a write or a conflict. A drawing's tab, whose session
-/// takes no answer, does the same. The text past the base is the text the
-/// person sees: while Hybrid Nav is up that is the draft's copy, which the
-/// commit keeps and the cancel carries to the layout's only while the
-/// layout's copy still holds the text and base the draft's descends from.
+/// takes no answer, does the same.
 function adoptConflictResolution(tab: FileTab, response: FileResponse, took: ResolutionTook): void {
   const live = liveFileTabById(tab.id) ?? tab;
   if (resolutionMetNoFile(response)) {
     keepTextOverGoneFile(live, took === "disk" ? "Reload" : "Overwrite");
     return;
   }
-  const seen = shownFileTabById(live.id) ?? live;
   live.diskConflicted = response.disk_conflicted ?? false;
   live.fsWritable = response.writable;
   live.error = null;
@@ -7142,13 +6815,9 @@ function adoptConflictResolution(tab: FileTab, response: FileResponse, took: Res
     epoch: response.authority_epoch ?? null,
     mtimeNs: response.mtime_ns ?? null,
   };
-  // The disk's text replaces the buffer, through the session or here; the
-  // session records its naming of that text after this.
-  if (took === "disk") noteBufferReplaced(live.id);
   if (docResolutionHooks.some((take) => take(live.id, answer, took))) {
     if (took === "disk") live.openedEmpty = response.content === "";
-  } else if (took === "disk" || seen.content === live.saved || seen.content === response.content) {
-    if (took !== "disk") noteBufferReplaced(live.id);
+  } else if (took === "disk" || live.content === live.saved || live.content === response.content) {
     live.content = response.content;
     live.saved = response.content;
     live.openedEmpty = response.content === "";
@@ -7242,11 +6911,6 @@ export async function reloadConflictedTab(): Promise<void> {
   }
   const found = findFileTabById(tabId);
   if (!found) return;
-  // The Reload replaces the layout's copy. While Hybrid Nav is up the person
-  // sees the draft's copy, which takes what the Reload put there, as a Reload
-  // from disk gives it (`mirrorReloadToShownCopy`), counted from before the
-  // request: the mode can come up while it is out.
-  const generation = bufferGeneration(tabId);
   if (diskConflicted) {
     const path = found.tab.path;
     try {
@@ -7255,14 +6919,12 @@ export async function reloadConflictedTab(): Promise<void> {
       // tab and a rename can take it off the path the answer is for.
       const live = liveFileTabById(tabId);
       if (live && live.path === path) adoptDiskResolution(live, response);
-      mirrorReloadToShownCopy(tabId, generation);
     } catch (e) {
       // No session holds the path (404): the file decides, as for a tab
       // with no session. Any other refusal resolved nothing, and the
       // question is asked again.
       if (e instanceof ApiError && e.status === 404) {
         await loadWhereNoSessionResolved(tabId, path);
-        mirrorReloadToShownCopy(tabId, generation);
         return;
       }
       notify(`Reload failed: ${(e as Error).message}`);
@@ -7271,7 +6933,6 @@ export async function reloadConflictedTab(): Promise<void> {
     return;
   }
   await loadTabContent(found.tab.id, found.tab.path);
-  mirrorReloadToShownCopy(tabId, generation);
 }
 
 /// Open again a conflict's question whose resolution the server refused: the
@@ -7680,9 +7341,9 @@ function performSave(t: FileTab): Promise<SaveHold> {
 }
 
 /// Why a save's last pass left the buffer unwritten without a reason on the
-/// tab's save line: a live session refused the buffer, the session's
-/// connection outage paused the save, or Hybrid Nav was up.
-type SaveHold = "refused" | "paused" | "hybridNav" | null;
+/// tab's save line: a live session refused the buffer, or the session's
+/// connection outage paused the save.
+type SaveHold = "refused" | "paused" | null;
 
 async function runSave(t: FileTab): Promise<SaveHold> {
   savingTabActivity[t.id] = true;
@@ -7698,29 +7359,6 @@ async function runSave(t: FileTab): Promise<SaveHold> {
     delete savingTabActivity[t.id];
     saveAgainAfterCurrent.delete(t.id);
   }
-}
-
-/// Give Hybrid Nav's shown copy of `live` the base a classic write's answer
-/// named on `live`, the layout's copy. The mode holds every classic write,
-/// so one answered while it is up was sent before it was entered, and where
-/// no other writer replaced the buffer between the write and the entry
-/// (`generation` counts the replacements when the write was made), the shown
-/// copy was cloned from the buffer the write was made from: its text is that
-/// text with what was typed since, and the answer's base is its base too. The
-/// commit keeps the shown copy's text with its own base where another writer
-/// replaced the layout's text during the mode, and an older base there would
-/// let its save be taken over a file another program put back to that older
-/// text. A shown copy marked missing names nothing, as a session names
-/// nothing on a missing tab.
-function nameWrittenBaseOnShownCopy(live: FileTab, generation: number): void {
-  if (!paneMode.active || paneModeEntryBuffers.get(live.id)?.generation !== generation) return;
-  const shown = shownFileTabById(live.id);
-  if (!shown || shown === live || shown.fileMissing) return;
-  shown.saved = live.saved;
-  shown.savedMtime = live.savedMtime;
-  shown.savedMtimeNs = live.savedMtimeNs;
-  shown.authorityVersion = live.authorityVersion;
-  shown.authorityEpoch = live.authorityEpoch;
 }
 
 async function performSaveOnce(t: FileTab): Promise<SaveHold> {
@@ -7755,10 +7393,9 @@ async function performSaveOnce(t: FileTab): Promise<SaveHold> {
   // is still the tab's keeps its reason on the save line.
   //
   // Whether a session holds the tab's save is the registry's to say, by
-  // the tab's id: the handed object can lack the mirror of one, as a
-  // Hybrid Nav draft's copy of a tab that got its session after the draft
-  // was entered does. A tab with neither a mirror nor a session that
-  // holds its save has no delegate to wait on.
+  // the tab's id: the handed object can lack the mirror of one, as an
+  // object a move has since replaced in the layout does. A tab with neither
+  // a mirror nor a session that holds its save has no delegate to wait on.
   if (t.doc !== undefined || docSavePausedQueries.some((q) => q(t.id))) {
     for (const delegate of docSaveDelegates) {
       const r = await delegate(t);
@@ -7809,14 +7446,6 @@ async function performSaveOnce(t: FileTab): Promise<SaveHold> {
       withholdLiveSave(live, live.doc.saveUnconfirmedReason);
     }
     return "paused";
-  }
-  // While Hybrid Nav is up a live session names its bases on this copy for
-  // the text of the draft's, which this copy may lack, and the draft is the
-  // text the person sees. A classic write waits for the mode's end, which
-  // gives the tab one text under one base and saves it again.
-  if (paneMode.active) {
-    savesHeldByPaneMode.add(live.id);
-    return "hybridNav";
   }
   // A drawing's buffer must parse: a source-mode typo would otherwise
   // write a scene the canvas then refuses to restore.
@@ -7882,8 +7511,6 @@ async function performSaveOnce(t: FileTab): Promise<SaveHold> {
   if (!holdsToken && !overSession && !namesVersionBase) live.createOnly = true;
   const creating = (!holdsToken && !overSession && !namesVersionBase) || (live.createOnly === true && !overwriting);
   const loadedText = (holdsToken || namesVersionBase) && hashable ? live.saved : null;
-  // The buffer this write is made from, by its count of replacements.
-  const generation = bufferGeneration(live.id);
   try {
     // The loaded text is an argument only of a save that has one, and the
     // create only of one that asks for it, so every other save is the same
@@ -7933,7 +7560,6 @@ async function performSaveOnce(t: FileTab): Promise<SaveHold> {
     done.savedMtimeNs = r.mtime_ns ?? null;
     done.authorityVersion = r.authority_version ?? null;
     done.authorityEpoch = r.authority_epoch ?? null;
-    nameWrittenBaseOnShownCopy(done, generation);
     done.diskConflicted = r.disk_conflicted ?? false;
     done.error = null;
     done.refusedUnwritten = false;
@@ -8021,7 +7647,6 @@ async function performSaveOnce(t: FileTab): Promise<SaveHold> {
         current.saved = content;
         current.authorityVersion = data.authority_version;
         current.authorityEpoch = data.authority_epoch ?? null;
-        nameWrittenBaseOnShownCopy(current, generation);
         current.unresolvedLiveSave = true;
         // The session holds the path and the tab's text at that version: a
         // create only, which a session refuses whatever it names, would meet
@@ -8126,9 +7751,8 @@ function mirrorToSiblings(path: string, content: string, originId: string): void
       // step, and a read that fails leaves it as it was, which a mirror
       // written meanwhile would not be.
       if (sib.loading) continue;
-      // Honor an unsaved buffer in the sibling, on its own copy or on the
-      // one Hybrid Nav shows; don't clobber.
-      if (holdsUnsavedTextOnEitherCopy(sib)) continue;
+      // Honor an unsaved buffer in the sibling; don't clobber.
+      if (holdsUnsavedText(sib)) continue;
       // Attached siblings get their sync as authority updates; a mirror
       // write here would fork them from their confirmed shadow.
       if (isDocAttached(sib)) continue;
@@ -8139,7 +7763,6 @@ function mirrorToSiblings(path: string, content: string, originId: string): void
       // where it would be an edit of that tab's to send. A drawing keeps
       // the rule above alone.
       if (!isExcalidraw(sib.path) && isDocSavePaused(sib)) continue;
-      noteBufferReplaced(sib.id);
       sib.content = content;
       sib.saved = content;
       sib.error = null;
@@ -9260,14 +8883,8 @@ export async function closeFileTabAfterMove(
   if (!node || node.kind !== "leaf") return;
   const tab = allPaneTabs(node).find((t) => t.id === tabId);
   if (tab?.kind === "file") pendingEditFlushes.get(tab.id)?.();
-  if (tab?.kind === "file" && tab.loading && holdsUnsavedTextOnEitherCopy(tab)) {
+  if (tab?.kind === "file" && tab.loading && holdsUnsavedText(tab)) {
     notify(`${namedSaveError(tab, "it is still loading from disk")} It stays in this window.`);
-    return;
-  }
-  // Text typed into Hybrid Nav's shown copy alone, which the target reads
-  // from no file and no save writes while the mode is up.
-  if (tab?.kind === "file" && !isDirty(tab) && shownCopyHoldsUnsavedText(tab)) {
-    notify(`${namedSaveError(tab, unsavedReason("hybridNav"))} It stays in this window.`);
     return;
   }
   if (tab?.kind === "file" && isDirty(tab)) {
@@ -9796,15 +9413,12 @@ type TabMatch = {
 /// unsaved content or a write in flight and must survive reconciliation.
 /// The flush can update the buffer and send live scene deltas. A loading
 /// tab holds its text until its load's install, so text it holds past its
-/// base, or its unsaved mark, protects it as a dirty tab's does. So does
-/// text typed into the copy Hybrid Nav shows, which the layout's copy this
-/// reconciles lacks: a tmux window applies a remote layout while the mode is
-/// up, and so does any window whose remote layout is the one it entered with.
+/// base, or its unsaved mark, protects it as a dirty tab's does.
 function reconcileProtectedTab(t: Tab): boolean {
   if (t.kind === "file") pendingEditFlushes.get(t.id)?.();
   return (
     t.kind === "file" &&
-    (savingTabs.has(t.id) || holdsUnsavedTextOnEitherCopy(t))
+    (savingTabs.has(t.id) || holdsUnsavedText(t))
   );
 }
 
@@ -10337,10 +9951,9 @@ async function resolveMissingFileCheck(
   const found = findFileTabById(tabId);
   if (!found) return;
   const tab = found.tab;
-  if (holdsUnsavedText(tab) || shownCopyHoldsUnsavedText(tab)) {
-    // Buffer is dirty, on the tab or on the copy Hybrid Nav shows. Don't
-    // clobber the user's in-flight typing; just probe existence and clear /
-    // set fileMissing.
+  if (holdsUnsavedText(tab)) {
+    // Buffer is dirty. Don't clobber the user's in-flight typing; just
+    // probe existence and clear / set fileMissing.
     try {
       await api.read(path);
       tab.fileMissing = null;
@@ -10518,8 +10131,7 @@ export function endMissingFileReopen(tabId: string): boolean {
 
 /// Refresh a non-dirty tab's content from disk. Used by user-initiated
 /// flows that intend to adopt the new disk content (e.g. file replace).
-/// If the buffer is dirty, it is left alone, and so is a tab whose copy
-/// Hybrid Nav shows holds text past its base. Not used for watcher events;
+/// If the buffer is dirty, it is left alone. Not used for watcher events;
 /// watcher events must not silently reload an open doc (see `flagExternalChange`).
 ///
 /// Answers how the load ended, "unsaved" where the tab holds unsaved text
@@ -10531,7 +10143,7 @@ export async function refreshTabFromDisk(tabId: string): Promise<RefreshEnd | nu
   flushTabEdits([before.tab]);
   const found = findFileTabById(tabId);
   if (!found) return null;
-  if (holdsUnsavedText(found.tab) || shownCopyHoldsUnsavedText(found.tab)) return "unsaved";
+  if (holdsUnsavedText(found.tab)) return "unsaved";
   return loadTabContent(found.tab.id, found.tab.path);
 }
 
@@ -10592,10 +10204,7 @@ export async function forceReloadFromDisk(tabId: string): Promise<void> {
   const found = findFileTabById(tabId);
   if (!found) return;
   let t = found.tab;
-  // While Hybrid Nav is up the person sees, and types into, the draft's copy,
-  // whose text the layout's copy may lack and which a session that ended no
-  // longer reports; the load replaces the layout's.
-  if (holdsUnsavedText(t) || shownCopyHoldsUnsavedText(t) || t.diskConflicted || isDocUnflushed(t.id)) {
+  if (holdsUnsavedText(t) || t.diskConflicted || isDocUnflushed(t.id)) {
     const throughSession = sessionReloads(t);
     const ok = await uiConfirm({
       title: "Reload from disk?",
@@ -10611,9 +10220,7 @@ export async function forceReloadFromDisk(tabId: string): Promise<void> {
     if (!asked) return;
     t = asked;
   }
-  const generation = bufferGeneration(tabId);
   await takeDiskText(t);
-  mirrorReloadToShownCopy(tabId, generation);
 }
 
 /// Whether a Reload from disk of `t` goes through the resolve route: a live
@@ -10650,26 +10257,6 @@ async function takeDiskText(t: FileTab): Promise<void> {
     }
   }
   await loadTabContent(t.id, t.path);
-}
-
-/// Give Hybrid Nav's shown copy of `tabId` the buffer a Reload from disk put
-/// on the layout's copy: the person chose the file's text over the text the
-/// shown copy held, and the shown copy is what they see and what a commit
-/// keeps. `before` counts the buffer's replacements before the Reload, so a
-/// Reload that replaced nothing (a read that failed, an answer that met no
-/// file) leaves the shown copy as it is.
-function mirrorReloadToShownCopy(tabId: string, before: number): void {
-  if (!paneMode.active || bufferGeneration(tabId) === before) return;
-  const live = liveFileTabById(tabId);
-  const shown = shownFileTabById(tabId);
-  if (!live || !shown || shown === live) return;
-  for (const field of [...PANE_MODE_BUFFER_FIELDS, ...PANE_MODE_MARK_FIELDS]) {
-    (shown as Record<string, unknown>)[field] = live[field];
-  }
-  shown.externalChange = live.externalChange;
-  shown.fileMissing = live.fileMissing;
-  shown.diskConflicted = live.diskConflicted;
-  shown.error = live.error;
 }
 
 /// A Reload whose resolve route found no session to resolve (404): the
@@ -10804,19 +10391,18 @@ export function rekeyTabsForRename(from: string, to: string): void {
 }
 
 /// End the load of a tab a rename moved from `before`: its read is of the
-/// path the file left. A tab that holds unsaved text, on its own copy or on
-/// the one Hybrid Nav shows, keeps it with the base it descends from, as
-/// after a read that failed, and the status line says so; any other tab (a
-/// clean buffer, a first open) is read again where the file now is, a load
-/// that supersedes the one reading `before`. A re-open by a pick reads
-/// another file, and a rename of the tab's own path (its folder's) ends it
-/// the same way; the status line names the pick it ended.
+/// path the file left. A tab that holds unsaved text keeps it with the base
+/// it descends from, as after a read that failed, and the status line says
+/// so; any other tab (a clean buffer, a first open) is read again where the
+/// file now is, a load that supersedes the one reading `before`. A re-open by
+/// a pick reads another file, and a rename of the tab's own path (its
+/// folder's) ends it the same way; the status line names the pick it ended.
 function followRenameWhileLoading(t: FileTab, before: string): void {
   const picked = tabLoadReopens.get(t.id);
   const ended = picked === undefined
     ? `Reload of ${before} ended: the file was renamed to ${t.path}.`
     : `Re-open of ${picked} ended: ${before} was renamed to ${t.path}.`;
-  if (holdsUnsavedTextOnEitherCopy(t)) {
+  if (holdsUnsavedText(t)) {
     endLoadKeepingText(t, `${ended} The tab keeps its text.`);
     return;
   }

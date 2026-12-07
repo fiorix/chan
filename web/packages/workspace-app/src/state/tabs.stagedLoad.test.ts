@@ -38,12 +38,10 @@ import {
   overwriteConflictedTab,
   paneMode,
   registerLiveSessionKind,
-  registerPaneModeCarry,
   rekeyTabsForRename,
   reloadTabFromDisk,
   resolveDraftClose,
   saveTab,
-  UNRESOLVED_LIVE_PUSH_REASON,
   withholdUnresolvedLiveSave,
   type FileTab,
   type LeafNode,
@@ -93,8 +91,8 @@ let held: HeldRead | null = null;
 let nextRead: "serve" | "hold" | "silent" | { status: number; error: string } = "serve";
 /// What a document session's release leaves on the tab the layout holds,
 /// where a test gives the tab a session; otherwise a release does nothing. A
-/// session writes its marks through the layout's tab, which during Hybrid Nav
-/// is the live tree's and not the shown copy.
+/// session writes its marks through the layout's tab, which is the tab Hybrid
+/// Nav shows too.
 let onRelease: ((tabId: string) => void) | null = null;
 registerLiveSessionKind({
   save: async () => "classic",
@@ -507,7 +505,7 @@ describe("a Reload during Hybrid Nav", () => {
   test.each([
     ["Enter", commitPaneMode],
     ["Esc", cancelPaneMode],
-  ] as const)("whose read fails keeps the text on both copies, and %s keeps it", async (_key, settleMode) => {
+  ] as const)("whose read fails leaves the tab's text as it was, in the layout and as the mode shows it, and %s keeps it", async (_key, settleMode) => {
     resetLayout([heldTab()]);
     enterPaneMode();
     nextRead = "hold";
@@ -525,8 +523,9 @@ describe("a Reload during Hybrid Nav", () => {
     expect(what(readTab(TAB)!)).toEqual(KEPT);
   });
 
-  // A guard: the load writes `loading` alone on the live copy while it
-  // reads, so the commit must take it from there whatever the buffer did.
+  // A guard: the load writes `loading` on the tab the layout holds while it
+  // reads, which is the tab the mode shows and the commit keeps, so the
+  // load's end reaches the committed tab.
   test("that started before the mode and ends during it over the same text leaves the committed tab out of loading", async () => {
     file = { text: "old", token: "100" };
     resetLayout([heldTab({ content: "old", unresolvedLiveSave: false, saveError: null, externalChange: false })]);
@@ -549,10 +548,9 @@ describe("a Reload during Hybrid Nav", () => {
     });
   });
 
-  // A guard: with nothing typed into the shown copy, the commit takes the
-  // live buffer whole, and the marks the install ended with the buffer they
-  // were about.
-  test("over the marks of an unanswered push, with nothing typed into the shown copy: the commit takes the file's text without those marks, so its save goes out", async () => {
+  // A guard: the install ends the marks with the buffer they were about, and
+  // the commit keeps the tab as the install left it.
+  test("over the marks of an unanswered push, with nothing typed in the mode: the committed tab holds the file's text without those marks, so its save goes out", async () => {
     resetLayout([heldTab({ unresolvedLivePush: true, lastLivePushText: "importantY" })]);
     enterPaneMode();
     await reloadTabFromDisk(TAB);
@@ -869,7 +867,7 @@ describe("a rename while a load reads", () => {
   });
 });
 
-describe("text typed into Hybrid Nav's shown copy while a load reads", () => {
+describe("text typed under Hybrid Nav before a Reload or while it reads", () => {
   function shownCopy(): FileTab {
     const node = paneMode.draft!.nodes["pane-test"] as LeafNode;
     return node.tabs.find((t) => t.id === TAB) as FileTab;
@@ -881,26 +879,21 @@ describe("text typed into Hybrid Nav's shown copy while a load reads", () => {
     enterPaneMode();
     let released = false;
     onRelease = () => { released = true; };
-    const releaseCarry = registerPaneModeCarry(() => released ? new Map([[TAB, null]]) : new Map());
-    try {
-      nextRead = "hold";
-      const reloading = reloadTabFromDisk(TAB);
-      await settle();
-      shownCopy().content = "important plus mine";
-      held!.meta(file!);
-      held!.finish(file!, 0);
-      await reloading;
-      expect(released).toBe(true);
-      cancelPaneMode();
-      expect(readTab(TAB)!.content).toBe("important plus mine");
-    } finally {
-      releaseCarry();
-    }
+    nextRead = "hold";
+    const reloading = reloadTabFromDisk(TAB);
+    await settle();
+    shownCopy().content = "important plus mine";
+    held!.meta(file!);
+    held!.finish(file!, 0);
+    await reloading;
+    expect(released).toBe(true);
+    cancelPaneMode();
+    expect(readTab(TAB)!.content).toBe("important plus mine");
   });
 
-  // A guard: text typed into the shown copy before the read began is the
-  // text the Reload was asked over, so the install goes through.
-  test("typed into the shown copy before a Reload whose read meets nothing typed while it runs: the install takes the file's text on the layout's copy and says nothing", async () => {
+  // A guard: text typed before the read began is the text the Reload was
+  // asked over, so the install goes through.
+  test("typed before a Reload whose read meets nothing typed while it runs: the install takes the file's text on the tab and says nothing", async () => {
     resetLayout([heldTab(CLEAN)]);
     enterPaneMode();
     shownCopy().content = "important plus mine";
@@ -966,8 +959,8 @@ describe("text typed into Hybrid Nav's shown copy while a load reads", () => {
     });
   });
 
-  // A guard: the commit after the install keeps the typing the same way.
-  test("committed after the read completes: the commit keeps the typed text on the base it descends from and raises the banner", async () => {
+  // A guard: a commit after the read's end leaves the tab the same way.
+  test("committed after the read completes: the read installs nothing over the typed text, which stays on the base it descends from with the banner raised, and the commit keeps the tab so", async () => {
     resetLayout([heldTab(CLEAN)]);
     enterPaneMode();
     nextRead = "hold";
@@ -1013,7 +1006,7 @@ describe("text typed into Hybrid Nav's shown copy while a load reads", () => {
     });
   });
 
-  test("and the live tab took the file's text and was renamed during the mode: the commit moves the tab to the new path with the typed text over the base it descends from", async () => {
+  test("typed before a Reload, and the tab renamed during the mode: the Reload gives the tab the file's text and base, the committed tab holds them on the new path, and its save writes the file's text there with nothing asked", async () => {
     resetLayout([heldTab(CLEAN)]);
     enterPaneMode();
     shownCopy().content = "important plus mine";
@@ -1026,15 +1019,15 @@ describe("text typed into Hybrid Nav's shown copy while a load reads", () => {
     await saveTab(t);
 
     expect({ committed, puts, writes, prompt: conflictDialog.open, file: file!.text }).toEqual({
-      committed: { path: "notes/b.md", content: "important plus mine", saved: "important", token: "100", banner: true },
+      committed: { path: "notes/b.md", content: "theirs to", saved: "theirs to", token: "150", banner: false },
       puts: ["/api/fs/notes/b.md"],
-      writes: [{ token: "100", body: "important plus mine" }],
-      prompt: true,
+      writes: [{ token: "150", body: "theirs to" }],
+      prompt: false,
       file: "theirs to",
     });
   });
 
-  test("and the live tab took the file's text over the marks of an unanswered push: the commit keeps the copy's buffer with its marks, so its save is held and its close asks", async () => {
+  test("typed before a Reload over the marks of an unanswered push: the Reload gives the tab the file's text and base and ends the marks with the text they were about, so the committed tab's save writes the file's text and its close asks nothing", async () => {
     resetLayout([heldTab({ content: "old", unresolvedLivePush: true, lastLivePushText: "old", externalChange: false })]);
     enterPaneMode();
     shownCopy().content = "old plus mine";
@@ -1046,9 +1039,6 @@ describe("text typed into Hybrid Nav's shown copy while a load reads", () => {
       banner: t.externalChange };
     await saveTab(t);
     const saved = [...writes];
-    // Typed back to the base: the mark still holds text the file is not
-    // known to have.
-    readTab(TAB)!.content = "old";
     const closing = closeTab("pane-test", TAB);
     await settle();
     const asked = confirmState.open;
@@ -1056,21 +1046,21 @@ describe("text typed into Hybrid Nav's shown copy while a load reads", () => {
     await closing;
 
     expect({ committed, saved, asked, open: readTab(TAB) !== undefined }).toEqual({
-      committed: { content: "old plus mine", saved: "old", token: "100", mark: true, push: true, sent: "old", line: LINE,
-        banner: true },
-      saved: [],
-      asked: true,
-      open: true,
+      committed: { content: "theirs to", saved: "theirs to", token: "150", mark: false, push: false, sent: null, line: null,
+        banner: false },
+      saved: [{ token: "150", body: "theirs to" }],
+      asked: false,
+      open: false,
     });
   });
 
-  test("and pushed through the tab's session, whose release by the load left that push in doubt: the commit keeps the push's marks on the copy's buffer, so its save is held and its close asks", async () => {
+  test("typed and pushed through the tab's session, whose release by a Reload left that push in doubt: the Reload gives the tab the file's text and base and ends the push's marks with the text they were about, so the committed tab's save writes the file's text and its close asks nothing", async () => {
     resetLayout([heldTab(CLEAN)]);
     enterPaneMode();
     shownCopy().content = "important plus mine";
-    // The shown copy's editor pushed its text through the tab's session,
-    // which marks the tab the layout holds; the load's release ends the
-    // session with that push unanswered, as a session's end does.
+    // The editor pushed its text through the tab's session, which marks the
+    // tab; the load's release ends the session with that push unanswered, as
+    // a session's end does.
     onRelease = (id) => {
       const live = liveFileTabById(id)!;
       live.lastLivePushText = "important plus mine";
@@ -1084,9 +1074,6 @@ describe("text typed into Hybrid Nav's shown copy while a load reads", () => {
       push: t.unresolvedLivePush === true, sent: t.lastLivePushText ?? null, line: t.saveError ?? null };
     await saveTab(t);
     const saved = [...writes];
-    // Typed back to the base: the marks still hold text the file is not
-    // known to have.
-    readTab(TAB)!.content = "important";
     const closing = closeTab("pane-test", TAB);
     await settle();
     const asked = confirmState.open;
@@ -1094,46 +1081,30 @@ describe("text typed into Hybrid Nav's shown copy while a load reads", () => {
     await closing;
 
     expect({ committed, saved, asked, open: readTab(TAB) !== undefined }).toEqual({
-      committed: { content: "important plus mine", saved: "important", token: "100", mark: true, push: true,
-        sent: "important plus mine", line: UNRESOLVED_LIVE_PUSH_REASON },
-      saved: [],
-      asked: true,
-      open: true,
+      committed: { content: "theirs to", saved: "theirs to", token: "150", mark: false, push: false, sent: null, line: null },
+      saved: [{ token: "150", body: "theirs to" }],
+      asked: false,
+      open: false,
     });
   });
 });
 
-// While Hybrid Nav is up the person types into the shown copy alone, so the
-// layout's copy reads clean over text the person sees. Whatever starts,
-// ends or installs a load or a resolution on the tab, removes it, or
-// deletes its file judges the tab's text from both copies.
-describe("text typed into Hybrid Nav's shown copy alone", () => {
+// The pane Hybrid Nav's draft shows holds the tab the layout holds, so text
+// typed while the mode is up is the tab's text. Whatever starts, ends or
+// installs a load or a resolution on the tab, removes it, or deletes its
+// file judges that text as it does outside the mode.
+describe("text typed while Hybrid Nav is up, wherever the tab is judged", () => {
   const CLEAN = { content: "important", saved: "important", unresolvedLiveSave: false, saveError: null, externalChange: false };
   const TYPED = "important plus mine";
   const DRAFT = draftClientPath({ path: "untitled/draft.md", draft_id: "v1:abc" });
-  const HELD = "a.md was not saved because Hybrid Nav is up; it saves when Hybrid Nav ends.";
-  const DRAFT_HELD = "draft.md was not saved because Hybrid Nav is up; it saves when Hybrid Nav ends.";
   function shownCopy(): FileTab {
     const node = paneMode.draft!.nodes["pane-test"] as LeafNode;
     return node.tabs.find((t) => t.id === TAB) as FileTab;
   }
-  let endCarry: (() => void) | null = null;
-  /// A document session held the tab during the mode or ended in it, as a
-  /// load's release or a rename ends it: the cancel gives the layout's copy
-  /// the shown copy's text where the layout's copy still holds the buffer the
-  /// mode was entered with.
-  function sessionDuringTheMode(): void {
-    endCarry = registerPaneModeCarry(() => new Map([[TAB, null]]));
-  }
-  afterEach(() => {
-    endCarry?.();
-    endCarry = null;
-  });
 
   test("a rename while a Reload reads ends the read and reads nothing over the typed text, and Escape keeps that text on the new path", async () => {
     resetLayout([heldTab(CLEAN)]);
     enterPaneMode();
-    sessionDuringTheMode();
     nextRead = "hold";
     const reloading = reloadTabFromDisk(TAB);
     await settle();
@@ -1149,7 +1120,7 @@ describe("text typed into Hybrid Nav's shown copy alone", () => {
 
     const t = readTab(TAB)!;
     expect({ before, path: t.path, content: t.content, saved: t.saved, token: t.savedMtimeNs ?? null, reads, notes }).toEqual({
-      before: { content: "important", saved: "important", loading: false },
+      before: { content: TYPED, saved: "important", loading: false },
       path: "notes/b.md",
       content: TYPED,
       saved: "important",
@@ -1177,25 +1148,31 @@ describe("text typed into Hybrid Nav's shown copy alone", () => {
 
     const t = readTab(TAB)!;
     expect({ ended, path: t.path, content: t.content, saved: t.saved, token: t.savedMtimeNs ?? null, reads }).toEqual({
-      ended: { liveContent: "important", liveSaved: "important", loading: false,
+      ended: { liveContent: TYPED, liveSaved: "important", loading: false,
         notes: ["Reload of notes/a.md ended: the file was renamed to notes/b.md. The tab keeps its text."] },
       path: "notes/b.md", content: TYPED, saved: "important", token: "100", reads: ["/api/fs/notes/a.md"],
     });
   });
 
-  test("an empty draft, text typed into the shown copy, then its close: the draft is not discarded, and the close stops and says why", async () => {
+  test("an empty draft, text typed while the mode is up, then its close: the draft is not discarded, and the close saves the typed text and asks what to do with the draft", async () => {
+    file = { text: "", token: "100" };
     resetLayout([heldTab({ ...CLEAN, path: DRAFT, content: "", saved: "" })]);
     enterPaneMode();
     shownCopy().content = "mine";
     const discard = vi.spyOn(api, "discardDraft");
-    await closeTab("pane-test", TAB);
+    const closing = closeTab("pane-test", TAB);
+    await settle();
+    const asked = draftCloseState.open;
+    if (asked) resolveDraftClose("cancel");
+    await closing;
 
-    expect({ open: readTab(TAB) !== undefined, discards: discard.mock.calls.length, notes }).toEqual({
-      open: true, discards: 0, notes: [DRAFT_HELD],
+    expect({ asked, open: readTab(TAB) !== undefined, discards: discard.mock.calls.length, writes, notes }).toEqual({
+      asked: true, open: true, discards: 0, writes: [{ token: "100", body: "mine" }], notes: [],
     });
   });
 
-  test("a draft that holds text, more typed into the shown copy, then its close: the close opens no draft dialog, stops and says why", async () => {
+  test("a draft that holds text, more typed while the mode is up, then its close: the close saves the typed text and asks what to do with the draft", async () => {
+    file = { text: "important", token: "100" };
     resetLayout([heldTab({ ...CLEAN, path: DRAFT })]);
     enterPaneMode();
     shownCopy().content = TYPED;
@@ -1205,10 +1182,12 @@ describe("text typed into Hybrid Nav's shown copy alone", () => {
     if (asked) resolveDraftClose("cancel");
     await closing;
 
-    expect({ asked, open: readTab(TAB) !== undefined, notes }).toEqual({ asked: false, open: true, notes: [DRAFT_HELD] });
+    expect({ asked, open: readTab(TAB) !== undefined, writes, notes }).toEqual({
+      asked: true, open: true, writes: [{ token: "100", body: TYPED }], notes: [],
+    });
   });
 
-  test("a draft whose first open failed, given text by another tab's save of it, more typed into the shown copy, then its close: the close stops, keeps the tab and says why", async () => {
+  test("a draft whose first open failed, given text by another tab's save of it, more typed while the mode is up, then its close: the close saves the typed text and asks what to do with the draft", async () => {
     resetLayout([
       heldTab({ ...CLEAN, path: DRAFT, content: "", saved: "", savedMtime: null, savedMtimeNs: null }),
       fileTab({ id: "sibling", path: DRAFT, mode: "source", content: "important", saved: "" }),
@@ -1227,8 +1206,8 @@ describe("text typed into Hybrid Nav's shown copy alone", () => {
     if (asked) resolveDraftClose("cancel");
     await closing;
 
-    expect({ failed, given, asked, open: readTab(TAB) !== undefined, notes }).toEqual({
-      failed: "read failed", given: { content: "important", error: null }, asked: false, open: true, notes: [DRAFT_HELD],
+    expect({ failed, given, asked, open: readTab(TAB) !== undefined, saved: writes.at(-1)?.body ?? null, notes }).toEqual({
+      failed: "read failed", given: { content: "important", error: null }, asked: true, open: true, saved: TYPED, notes: [],
     });
   });
 
@@ -1250,7 +1229,6 @@ describe("text typed into Hybrid Nav's shown copy alone", () => {
   test("a close while a Reload reads asks before it ends the read, and Keep editing keeps the typed text across Escape", async () => {
     resetLayout([heldTab(CLEAN)]);
     enterPaneMode();
-    sessionDuringTheMode();
     nextRead = "hold";
     const reloading = reloadTabFromDisk(TAB);
     await settle();
@@ -1310,14 +1288,13 @@ describe("text typed into Hybrid Nav's shown copy alone", () => {
     });
   });
 
-  test("another tab's resolution mirrors nothing into this tab's layout copy, and Escape keeps the typed text over the base it descends from", async () => {
+  test("another tab's resolution mirrors nothing into this tab over its typed text, and Escape keeps that text over the base it descends from", async () => {
     resetLayout([
       heldTab(CLEAN),
       fileTab({ id: "conflicted", path: PATH, mode: "source", content: "important", saved: "important", savedMtime: 1,
         savedMtimeNs: "100", diskConflicted: true }),
     ]);
     enterPaneMode();
-    sessionDuringTheMode();
     shownCopy().content = TYPED;
     resolveAnswer = { path: PATH, content: "theirs to", mtime: 1, mtime_ns: "150", writable: true, authority_version: 2,
       authority_epoch: "e1", disk_conflicted: false };
@@ -1334,37 +1311,39 @@ describe("text typed into Hybrid Nav's shown copy alone", () => {
     });
   });
 
-  test("a close of a tab that is not loading stops, writes nothing and says why", async () => {
+  test("a close of a tab that is not loading saves the typed text and closes the tab, with nothing asked or said", async () => {
+    file = { text: "important", token: "100" };
     resetLayout([heldTab(CLEAN)]);
     enterPaneMode();
     shownCopy().content = TYPED;
     await closeTab("pane-test", TAB);
 
-    expect({ open: readTab(TAB) !== undefined, asked: confirmState.open, writes, notes }).toEqual({
-      open: true, asked: false, writes: [], notes: [HELD],
+    expect({ open: readTab(TAB) !== undefined, asked: confirmState.open, writes, file: file?.text ?? null, notes }).toEqual({
+      open: false, asked: false, writes: [{ token: "100", body: TYPED }], file: TYPED, notes: [],
     });
   });
 
-  test("a move to another window of a tab that is not loading keeps it in this window and says why", async () => {
+  test("a move to another window of a tab that is not loading saves the typed text, which the other window reads, and closes the tab here", async () => {
+    file = { text: "important", token: "100" };
     resetLayout([heldTab(CLEAN)]);
     enterPaneMode();
     shownCopy().content = TYPED;
     await closeFileTabAfterMove("pane-test", TAB);
 
-    expect({ open: readTab(TAB) !== undefined, writes, notes }).toEqual({
-      open: true, writes: [], notes: [`${HELD} It stays in this window.`],
+    expect({ open: readTab(TAB) !== undefined, writes, file: file?.text ?? null, notes }).toEqual({
+      open: false, writes: [{ token: "100", body: TYPED }], file: TYPED, notes: [],
     });
   });
 
-  test("a close of a tab that opened empty deletes nothing, stops and says why", async () => {
+  test("a close of a tab that opened empty, text typed while the mode is up: the close deletes nothing, saves the typed text and closes the tab", async () => {
     file = { text: "", token: "100" };
     resetLayout([heldTab({ ...CLEAN, content: "", saved: "", openedEmpty: true })]);
     enterPaneMode();
     shownCopy().content = "mine";
     await closeTab("pane-test", TAB);
 
-    expect({ open: readTab(TAB) !== undefined, deletes, file: file?.text ?? null, notes }).toEqual({
-      open: true, deletes: [], file: "", notes: [HELD],
+    expect({ open: readTab(TAB) !== undefined, deletes, writes, file: file?.text ?? null, notes }).toEqual({
+      open: false, deletes: [], writes: [{ token: "100", body: "mine" }], file: "mine", notes: [],
     });
   });
 });
@@ -1600,7 +1579,7 @@ describe("a missing file's re-open by a pick", () => {
       });
     });
 
-    test("whose read installs on the live tree during the mode: the committed tab is on the picked file, with its kind, mode and text, and saves there", async () => {
+    test("whose read installs during the mode: the committed tab is on the picked file, with its kind, mode and text, and saves there", async () => {
       const PICKED = "moved/a.txt";
       resetLayout([{ ...missing(), mode: "wysiwyg" }]);
       beginMissingFileReopen(TAB, "open");
