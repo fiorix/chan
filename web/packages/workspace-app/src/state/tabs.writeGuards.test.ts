@@ -94,13 +94,16 @@ let conflictedOnServer = false;
 /// Reads and taken writes answer with no file time, so the tab gets no
 /// token to name the file by.
 let tokenless = false;
-/// A live session holds the path at this version of this object, with no
-/// file time to name (one built again from a record and never written since).
-/// Its reads and refusals name the version and no time, and it judges a
-/// write as chan-server's session path does.
-let session: { version: number; epoch: string } | null = null;
+/// A live session holds the path at this version of this object, and the
+/// file time it holds (null where it holds none: one an edit took after its
+/// file was removed, or one built again from a record, never written since).
+/// Its reads and refusals name the version and that time, and it judges a
+/// write as chan-server's session path does. `file` stands for its text.
+let session: { version: number; epoch: string; token: string | null } | null = null;
 /// The authority version every write names, in order (null where none).
 let versions: (string | null)[] = [];
+/// The session object every write names, in order (null where none).
+let epochs: (string | null)[] = [];
 /// What every delete asks of the file (`if_empty`), in order (null where it
 /// asks nothing).
 let deletes: (string | null)[] = [];
@@ -121,8 +124,8 @@ function refusal(): Response {
 
 function read(stream: boolean): Response {
   if (file === null) return json(404, { error: `not found: ${PATH}` });
-  const mtime = tokenless || session !== null ? null : 1;
-  const mtimeNs = tokenless || session !== null ? null : file.token;
+  const mtimeNs = tokenless ? null : session !== null ? session.token : file.token;
+  const mtime = mtimeNs === null ? null : 1;
   const authority = session === null ? {} : { authority_version: session.version, authority_epoch: session.epoch };
   if (!stream) return json(200, { path: PATH, content: file.text, mtime, mtime_ns: mtimeNs, writable: true, ...authority });
   const frames = [
@@ -137,18 +140,27 @@ function read(stream: boolean): Response {
 /// its text is taken; create-only is the conflict, since a session holds the
 /// path; a named base hash needs a version and then decides; another
 /// object's id is the conflict; a write that names no version misses its
-/// precondition, and one that names another version is the conflict. A
-/// session that holds no file time has none for a write to name, so the
-/// version decides there.
+/// precondition, and one that names another version is the conflict. Then
+/// the file time: a session that holds one asks a write for it, and a
+/// session that holds none has none for a write to name, so a write that
+/// names a time is the conflict, one that names this object is judged by its
+/// version alone, and one that names no object misses its precondition, as
+/// its version could be another object's. A write taken is flushed, so the
+/// answer names the file's new time, which the session holds from then on.
 function sessionWrite(put: Put, version: string | null, epoch: string | null): Response {
   const held = session!;
-  const answer = () => json(200, { mtime: null, mtime_ns: null, authority_version: held.version, authority_epoch: held.epoch });
+  const answer = () => json(200, {
+    mtime: held.token === null ? null : 1,
+    mtime_ns: held.token,
+    authority_version: held.version,
+    authority_epoch: held.epoch,
+  });
   if (file !== null && put.body === file.text) return answer();
   const refuse = (status = 409) => json(status, {
     error: "file changed on disk since it was read",
     code: "write_conflict",
-    current_mtime: null,
-    current_mtime_ns: null,
+    current_mtime: held.token === null ? null : 1,
+    current_mtime_ns: held.token,
     current_authority_version: held.version,
     current_authority_epoch: held.epoch,
     disk_conflicted: false,
@@ -161,8 +173,16 @@ function sessionWrite(put: Put, version: string | null, epoch: string | null): R
     if (epoch !== null && epoch !== held.epoch) return refuse();
     if (version === null) return refuse(428);
     if (Number(version) !== held.version) return refuse();
+    if (held.token === null) {
+      if (put.token !== null) return refuse();
+      if (epoch === null) return refuse(428);
+    } else {
+      if (put.token === null) return refuse(428);
+      if (put.token !== held.token) return refuse();
+    }
   }
-  file = { text: put.body, token: file?.token ?? "0" };
+  file = { text: put.body, token: String(Number(file?.token ?? "0") + 1) };
+  held.token = file.token;
   held.version += 1;
   return answer();
 }
@@ -218,6 +238,7 @@ function serve(): void {
     puts.push(put);
     paths.push(url.pathname);
     versions.push(url.searchParams.get("authority_version"));
+    epochs.push(url.searchParams.get("authority_epoch"));
     if (failNextPut) {
       failNextPut = false;
       throw new TypeError("network error");
@@ -270,6 +291,7 @@ beforeEach(() => {
   tokenless = false;
   session = null;
   versions = [];
+  epochs = [];
   deletes = [];
   window.history.replaceState(null, "", "/?t=token&w=w-ws");
   vi.stubGlobal("crypto", webcrypto);
@@ -1154,20 +1176,24 @@ describe("a save's answer for the path its tab left while it saved", () => {
 });
 
 describe("Overwrite of a refusal by a live session that names its version and no file time", () => {
-  test("a tab that holds no token saves into a session that holds the path with no file time: the refusal's Overwrite names that version, creates only no longer, and lands", async () => {
+  test("a tab that holds no token saves into a session that holds the path with no file time: the refusal's Overwrite names that version and object, creates only no longer, and lands, and the next save lands with the time it took", async () => {
     file = { text: "server", token: "100" };
-    session = { version: 3, epoch: "object-1" };
+    session = { version: 3, epoch: "object-1", token: null };
     await loadedTab();
     readTab(TAB)!.content = TYPED;
     await saveTab(readTab(TAB)!);
     const refused = { ...prompt(), version: conflictDialog.currentAuthorityVersion };
     await overwriteConflictedTab();
     const t = readTab(TAB)!;
-    expect({ refused, ifAbsent: puts.map((p) => p.ifAbsent), versions, after: prompt(), file: file?.text,
-      saved: t.saved, dirty: isDirty(t) }).toEqual({
+    const landed = { after: prompt(), file: file?.text, saved: t.saved, token: t.savedMtimeNs, dirty: isDirty(t) };
+    t.content = `${TYPED}!`;
+    await saveTab(t);
+    expect({ refused, landed, ifAbsent: puts.map((p) => p.ifAbsent), versions, epochs, next: prompt(),
+      file: file?.text, dirty: isDirty(readTab(TAB)!) }).toEqual({
       refused: { open: true, tab: TAB, current: null, version: 3 },
-      ifAbsent: ["1", null], versions: ["3", "3"], after: { open: false, tab: null, current: null },
-      file: TYPED, saved: TYPED, dirty: false,
+      landed: { after: { open: false, tab: null, current: null }, file: TYPED, saved: TYPED, token: "101", dirty: false },
+      ifAbsent: ["1", null, null], versions: ["3", "3", "4"], epochs: ["object-1", "object-1", "object-1"],
+      next: { open: false, tab: null, current: null }, file: `${TYPED}!`, dirty: false,
     });
   });
 });
