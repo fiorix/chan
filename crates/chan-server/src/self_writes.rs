@@ -178,6 +178,12 @@ impl NormalizedSha256 {
 /// is read: both were taken from an object that no longer holds the path.
 /// The id is compared only where both sides have one. A write that names
 /// none, and a write no live authority takes, are judged without it.
+///
+/// An authority that holds no file time (`current_mtime_ns` is `None`) has
+/// no token for a write to name. A write that names its object and its
+/// version needs none there: the version of a named object says which text
+/// the write replaces. Without an object on both sides the version could be
+/// another object's, so the token is still required.
 pub(crate) fn check_write_preconditions(
     current_mtime_ns: Option<i64>,
     authority: Option<LiveAuthority<'_>>,
@@ -237,7 +243,12 @@ pub(crate) fn check_write_preconditions_based(
         if expected_version != authority.version {
             return Err(WritePreconditionError::Conflict);
         }
-        if requested.expected_mtime_ns.is_none() && requested.expected_mtime.is_none() {
+        let names_token =
+            requested.expected_mtime_ns.is_some() || requested.expected_mtime.is_some();
+        let names_this_object =
+            authority.epoch.is_some() && requested.authority_epoch.as_deref() == authority.epoch;
+        let version_decides = current_mtime_ns.is_none() && names_this_object;
+        if !(names_token || version_decides) {
             return Err(WritePreconditionError::Required);
         }
     }
@@ -632,5 +643,112 @@ mod tests {
             check_write_preconditions(10.into(), None, false, &id_alone),
             Ok(())
         );
+    }
+
+    /// A session that holds no file time has none for a write to name: a
+    /// write that names the session's object and its version says which text
+    /// it replaces, and the version decides. A write that names no object,
+    /// or an authority that names none, cannot tell this object's version
+    /// from another's, and a session that holds a time still asks for it.
+    #[test]
+    fn a_session_that_holds_no_file_time_is_judged_by_its_object_and_version() {
+        use WritePreconditionError::{Conflict, Required};
+
+        let write =
+            |epoch: Option<&str>, version: Option<u64>, token: Option<i64>| WritePreconditions {
+                expected_mtime_ns: token,
+                authority_version: version,
+                authority_epoch: epoch.map(str::to_string),
+                ..WritePreconditions::default()
+            };
+        /// The session's file time, its object's id, the write, the answer,
+        /// and what the row is.
+        type Row = (
+            Option<i64>,
+            Option<&'static str>,
+            WritePreconditions,
+            Result<(), WritePreconditionError>,
+            &'static str,
+        );
+        let rows: [Row; 9] = [
+            (
+                None,
+                Some("a"),
+                write(Some("a"), Some(3), None),
+                Ok(()),
+                "its object and its version",
+            ),
+            (
+                None,
+                Some("a"),
+                write(Some("a"), Some(2), None),
+                Err(Conflict),
+                "another version",
+            ),
+            (
+                None,
+                Some("a"),
+                write(Some("b"), Some(3), None),
+                Err(Conflict),
+                "another object",
+            ),
+            (
+                None,
+                Some("a"),
+                write(Some("a"), Some(3), Some(10)),
+                Err(Conflict),
+                "a file time the session does not hold",
+            ),
+            (
+                None,
+                Some("a"),
+                write(None, Some(3), None),
+                Err(Required),
+                "no object named",
+            ),
+            (
+                None,
+                Some("a"),
+                write(Some("a"), None, None),
+                Err(Required),
+                "no version named",
+            ),
+            (
+                None,
+                None,
+                write(None, Some(3), None),
+                Err(Required),
+                "an authority that names no object",
+            ),
+            (
+                None,
+                None,
+                write(Some("a"), Some(3), None),
+                Err(Required),
+                "an authority that names no object, whatever the write names",
+            ),
+            (
+                Some(10),
+                Some("a"),
+                write(Some("a"), Some(3), None),
+                Err(Required),
+                "a session that holds a file time",
+            ),
+        ];
+        for (time, object, requested, answer, row) in rows {
+            assert_eq!(
+                check_write_preconditions(
+                    time,
+                    Some(LiveAuthority {
+                        version: 3,
+                        epoch: object,
+                    }),
+                    false,
+                    &requested,
+                ),
+                answer,
+                "{row}"
+            );
+        }
     }
 }
