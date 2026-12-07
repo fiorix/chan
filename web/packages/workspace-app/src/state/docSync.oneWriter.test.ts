@@ -32,7 +32,7 @@ import {
   activeLayout, cancelPaneMode, clearRecentlyClosedTabsForTest, closeTab, commitPaneMode, conflictDialog,
   dismissConflict, DOC_SAVE_SENTENCES, enterPaneMode, forceReloadFromDisk, isDirty, isDocSavePaused, isDocUnflushed,
   liveFileTabById, overwriteConflictedTab, overwriteDiskConflict, refreshTabFromDisk, registerPendingEditFlush,
-  rekeyTabsForRename, saveMissingTabHere, saveTab, scheduleAutosave, scheduleMissingFileCheck,
+  rekeyTabsForRename, reloadConflictedTab, reloadTabFromDisk, saveMissingTabHere, saveTab, scheduleAutosave, scheduleMissingFileCheck,
   type FileTab, type Tab,
 } from "./tabs.svelte";
 import { confirmState, resolveConfirm } from "./confirm.svelte";
@@ -8609,5 +8609,51 @@ describe("Hybrid Nav's shown copy wherever the tab's text is judged", () => {
     expect({ loads: read.mock.calls.length, probes: probe.mock.calls.length, missing: writer().fileMissing ?? null,
       tab: writer().content, editor: text(f.view) })
       .toEqual({ loads: 0, probes: 1, missing: null, tab: "helloZ", editor: "helloZ" });
+  });
+});
+
+describe("the carry where a load brought back the text the layout's copy held", () => {
+  /// The writers that replace the layout's copy of the tab with the file's
+  /// text and base, the file being another program's hello at `mtime`: a
+  /// Reload's read, and the answer of a disk conflict's resolution the
+  /// classic dialog asked for, taken with no session to take it.
+  const WRITERS: [name: string, write: (mtime: string) => Promise<void>][] = [
+    ["a Reload's read", async (mtime) => {
+      vi.spyOn(api, "readStream").mockResolvedValue({ path: "notes/a.md", content: "hello", mtime: Number(mtime) / 1e9,
+        mtime_ns: mtime, writable: true } as Awaited<ReturnType<typeof api.readStream>>);
+      await reloadTabFromDisk("writer");
+    }],
+    ["a resolution's Reload", async (mtime) => {
+      vi.spyOn(api, "resolveSessionConflict").mockResolvedValue({ path: "notes/a.md", content: "hello",
+        mtime: Number(mtime) / 1e9, mtime_ns: mtime, writable: true } as Awaited<ReturnType<typeof api.resolveSessionConflict>>);
+      Object.assign(conflictDialog, { open: true, kind: "classic", tabId: "writer", path: "notes/a.md", diskConflicted: true });
+      await reloadConflictedTab();
+    }],
+  ];
+
+  test.each(WRITERS)("another writer's edit heard in the mode and Z typed with the socket lost, then a release, the file written back by another program to the text the layout's copy holds and taken by %s, then Enter: the commit keeps the base Z descends from, so the save meets the file as the write conflict, both texts kept", async (_name, write) => {
+    const f = await twoWindows();
+    enterPaneMode();
+    await exclaimedElsewhere(f);
+    f.authority.lose(f.socket); f.socket.drop();
+    append(f.view, "Z"); await micro();
+    releaseDocSession("writer", { immediate: true });
+    const heard = { draft: drafted().content, layout: writer().content, saved: writer().saved };
+    // No session holds the path now; another program writes hello back.
+    f.authority.closed = true;
+    f.authority.disk = "hello";
+    const mtime = f.authority.touch();
+    await write(mtime);
+    const read = { layout: writer().content, mtime: writer().savedMtimeNs ?? null };
+    commitPaneMode();
+    const committed = { tab: writer().content, saved: writer().saved, mtime: writer().savedMtimeNs ?? null,
+      banner: writer().externalChange === true };
+    await save();
+    expect({ heard, read, committed, saved: met(f) }).toEqual({
+      heard: { draft: "hello!Z", layout: "hello", saved: "hello!" },
+      read: { layout: "hello", mtime },
+      committed: { tab: "hello!Z", saved: "hello", mtime: "1000000000", banner: true },
+      saved: { dialog: true, tab: "hello!Z", unsaved: true, server: "hello!", disk: "hello", writes: ["hello!Z"] },
+    });
   });
 });

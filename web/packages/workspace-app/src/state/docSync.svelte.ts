@@ -85,6 +85,7 @@ import { isEditableText, isExcalidraw } from "./fileTypes";
 import { readStorageFlag } from "./storage";
 import { windowCaps } from "./windowCaps";
 import {
+  bufferGeneration,
   liveFileTabById,
   shownFileTabById,
   conflictDialog,
@@ -104,6 +105,7 @@ import {
   showFirstAttachConflict,
   withholdLiveSave,
   withholdUnresolvedLiveSave,
+  type CarriedBuffer,
   type DocSyncStatus,
   type DocChoiceReason,
   type FileTab,
@@ -486,14 +488,14 @@ const registry = new Map<string, DocSession>();
 /// The tabs whose text a session read and replaced on the draft's copy while
 /// Hybrid Nav was up, by tab id, since the session can end and leave the
 /// registry before the mode does. A tab whose base a session named on the
-/// layout's copy in the mode, for the draft's text, maps to the text the
-/// layout's copy held at the last such naming: that copy then holds a base
-/// its own text may not descend from, and while it still holds that text no
-/// other writer replaced its text and base since. A resolution answered in
-/// the mode is recorded as such a naming, with the text it gave both copies.
-/// A tab whose session ended in the mode with no base named there maps to
-/// null.
-const carriedAtPaneModeEnd = new Map<string, string | null>();
+/// layout's copy in the mode, for the draft's text, maps to that copy's
+/// buffer at the last such naming (its text and the count of its buffer's
+/// replacements): that copy then holds a base its own text may not descend
+/// from, and while it is still that buffer no other writer replaced its
+/// text and base since. A resolution answered in the mode is recorded as
+/// such a naming, with the text it gave both copies. A tab whose session
+/// ended in the mode with no base named there maps to null.
+const carriedAtPaneModeEnd = new Map<string, CarriedBuffer | null>();
 
 /// The text a session's last word from the server said was written, by tab
 /// id, where the session ended with that word out of date (a socket lost
@@ -1213,7 +1215,9 @@ export class DocSession {
   /// nothing: the `removed` frame took its version and time with the file.
   private writeTabBase(base: TextBase): void {
     if (this.tab.fileMissing) return;
-    if (this.shownTab !== this.tab) carriedAtPaneModeEnd.set(this.tabId, this.tab.content);
+    if (this.shownTab !== this.tab) {
+      carriedAtPaneModeEnd.set(this.tabId, { text: this.tab.content, generation: bufferGeneration(this.tabId) });
+    }
     this.tab.saved = base.text;
     this.tab.authorityVersion = base.version;
     this.tab.authorityEpoch = base.version === null ? null : base.epoch;
@@ -2623,7 +2627,7 @@ export class DocSession {
       const shown = this.shownTab;
       if (shown !== this.tab) {
         if (shown.content !== this.tab.content) shown.content = this.tab.content;
-        carriedAtPaneModeEnd.set(this.tabId, this.tab.content);
+        carriedAtPaneModeEnd.set(this.tabId, { text: this.tab.content, generation: bufferGeneration(this.tabId) });
       }
       // The answer names the version the reload left the server at. Another
       // object, or a version past the one the push can land at, says it

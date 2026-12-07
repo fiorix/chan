@@ -1527,18 +1527,41 @@ function notifyPaneModeSettled(pendingRemoteLayout: SerNode | null = null): void
   for (const sink of paneModeSettledSinks) sink(pendingRemoteLayout);
 }
 
-type PaneModeCarry = () => ReadonlyMap<string, string | null>;
+/// How many times a writer other than the tab's own editor replaced each
+/// tab's buffer on the layout's copy (a load's install, a resolution that
+/// took a text, a sibling's mirror), by tab id. Such a writer moves the text
+/// and the base together, and can put back the very text the layout's copy
+/// held under a newer base: Hybrid Nav's carry reads this count beside the
+/// text, so a buffer that came back is not taken for the one a base was
+/// named over.
+const bufferReplacements = new Map<string, number>();
+
+/// How many times `tabId`'s buffer was replaced so far.
+export function bufferGeneration(tabId: string): number {
+  return bufferReplacements.get(tabId) ?? 0;
+}
+
+function noteBufferReplaced(tabId: string): void {
+  bufferReplacements.set(tabId, bufferGeneration(tabId) + 1);
+}
+
+/// The layout's copy of a tab as a live session left it when it last named
+/// a base on it in the mode: its text and how many times its buffer had been
+/// replaced by then.
+export type CarriedBuffer = { text: string; generation: number };
+
+type PaneModeCarry = () => ReadonlyMap<string, CarriedBuffer | null>;
 let paneModeCarry: PaneModeCarry | null = null;
 
 /// Register the query, asked as Hybrid Nav ends, for the file tabs whose
 /// text the draft's copy holds rather than the layout's: a live session read
 /// and replaced their text there, and may have named its base on the
-/// layout's copy. Each id maps to the text the layout's copy held when a
-/// session last named a base on it in the mode, or null where none did. An
-/// end that keeps the layout gives each one's layout copy the draft's text,
-/// and a commit takes the layout's base for the draft's text where the
-/// layout's copy still holds the text it was named over. Returns the
-/// unregister function.
+/// layout's copy. Each id maps to the layout's copy as it was when a session
+/// last named a base on it in the mode, or null where none did. An end that
+/// keeps the layout gives each one's layout copy the draft's text, and a
+/// commit takes the layout's base for the draft's text where the layout's
+/// copy is still the buffer it was named over. Returns the unregister
+/// function.
 export function registerPaneModeCarry(query: PaneModeCarry): () => void {
   paneModeCarry = query;
   return () => {
@@ -1546,7 +1569,7 @@ export function registerPaneModeCarry(query: PaneModeCarry): () => void {
   };
 }
 
-function paneModeCarried(): ReadonlyMap<string, string | null> {
+function paneModeCarried(): ReadonlyMap<string, CarriedBuffer | null> {
   return paneModeCarry?.() ?? new Map();
 }
 
@@ -4007,6 +4030,7 @@ async function loadTabContent(
       t.fileKind = reopen.fileKind;
       t.mode = reopen.mode;
     }
+    noteBufferReplaced(tabId);
     t.content = r.content;
     t.saved = r.content;
     t.openedEmpty = r.content.trim().length === 0;
@@ -5435,17 +5459,18 @@ const PANE_MODE_BUFFER_FIELDS = [
 ] as const;
 
 /// The live file tabs' buffers as they were when the mode was entered, keyed
-/// by tab id. The entry value is the same string the live tab holds, so a tab
-/// whose buffer never moves costs nothing extra, and a buffer that does move
-/// keeps its predecessor alive only until the commit reads it.
-const paneModeEntryBuffers = new Map<string, string>();
+/// by tab id: the text and the count of the buffer's replacements. The entry
+/// text is the same string the live tab holds, so a tab whose buffer never
+/// moves costs nothing extra, and a buffer that does move keeps its
+/// predecessor alive only until the commit reads it.
+const paneModeEntryBuffers = new Map<string, CarriedBuffer>();
 
 function notePaneModeEntryBuffers(): void {
   paneModeEntryBuffers.clear();
   for (const node of Object.values(layout.nodes)) {
     if (node.kind !== "leaf") continue;
     for (const t of allPaneTabs(node)) {
-      if (t.kind === "file") paneModeEntryBuffers.set(t.id, t.content);
+      if (t.kind === "file") paneModeEntryBuffers.set(t.id, { text: t.content, generation: bufferGeneration(t.id) });
     }
   }
 }
@@ -5456,10 +5481,12 @@ function notePaneModeEntryBuffers(): void {
 /// none was named, the buffer the mode was entered with. A writer that
 /// replaced it since (a load, a resolution, a sibling's save) moved its text
 /// and base together to bytes the draft never held, even where those bytes
-/// are the entry buffer's again: the base the live tab names then is that
-/// writer's, newer than the one named for the draft's text.
-function liveBufferKept(live: FileTab, named: string | null | undefined): boolean {
-  return typeof named === "string" ? live.content === named : live.content === paneModeEntryBuffers.get(live.id);
+/// are that buffer's text again: the base the live tab names then is that
+/// writer's, newer than the one named for the draft's text. The count of the
+/// buffer's replacements tells them apart where the text cannot.
+function liveBufferKept(live: FileTab, named: CarriedBuffer | null | undefined): boolean {
+  const buffer = named ?? paneModeEntryBuffers.get(live.id);
+  return buffer !== undefined && live.content === buffer.text && bufferGeneration(live.id) === buffer.generation;
 }
 
 /// Copy those fields from the tab the layout holds onto the tab that is
@@ -5514,7 +5541,7 @@ function carryLiveAuthorityState(next: LayoutState): void {
       // since the mode was entered, the draft has no claim on it and the
       // live tree holds what the user would be looking at, so take the
       // whole buffer.
-      if (entryBuffer !== undefined && t.content === entryBuffer) {
+      if (entryBuffer !== undefined && t.content === entryBuffer.text) {
         for (const field of PANE_MODE_BUFFER_FIELDS) {
           (t as Record<string, unknown>)[field] = from[field];
         }
@@ -7034,9 +7061,13 @@ function adoptConflictResolution(tab: FileTab, response: FileResponse, took: Res
     epoch: response.authority_epoch ?? null,
     mtimeNs: response.mtime_ns ?? null,
   };
+  // The disk's text replaces the buffer, through the session or here; the
+  // session records its naming of that text after this.
+  if (took === "disk") noteBufferReplaced(live.id);
   if (docResolutionHooks.some((take) => take(live.id, answer, took))) {
     if (took === "disk") live.openedEmpty = response.content.trim().length === 0;
   } else if (took === "disk" || seen.content === live.saved || seen.content === response.content) {
+    if (took !== "disk") noteBufferReplaced(live.id);
     live.content = response.content;
     live.saved = response.content;
     live.openedEmpty = response.content.trim().length === 0;
@@ -7825,6 +7856,7 @@ function mirrorToSiblings(path: string, content: string, originId: string): void
       // where it would be an edit of that tab's to send. A drawing keeps
       // the rule above alone.
       if (!isExcalidraw(sib.path) && isDocSavePaused(sib)) continue;
+      noteBufferReplaced(sib.id);
       sib.content = content;
       sib.saved = content;
       sib.error = null;
