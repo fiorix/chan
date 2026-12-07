@@ -28,6 +28,7 @@ import {
   commitPaneMode,
   conflictDialog,
   dismissConflict,
+  draftCloseState,
   enterPaneMode,
   followPromotedDraft,
   forceReloadFromDisk,
@@ -40,6 +41,7 @@ import {
   registerPaneModeCarry,
   rekeyTabsForRename,
   reloadTabFromDisk,
+  resolveDraftClose,
   saveTab,
   UNRESOLVED_LIVE_PUSH_REASON,
   withholdUnresolvedLiveSave,
@@ -49,6 +51,7 @@ import {
 import { setNotifyHandler } from "./notify.svelte";
 import { confirmState, resolveConfirm } from "./confirm.svelte";
 import { fileTab, readTab, resetLayout } from "../__tests__/tabs";
+import { api } from "../api/client";
 import { draftClientPath } from "../api/fileIdentity";
 
 // Node's WebCrypto and hash, typed here: the package declares no types for
@@ -1109,6 +1112,7 @@ describe("text typed into Hybrid Nav's shown copy alone", () => {
   const TYPED = "important plus mine";
   const DRAFT = draftClientPath({ path: "untitled/draft.md", draft_id: "v1:abc" });
   const HELD = "a.md was not saved because Hybrid Nav is up; it saves when Hybrid Nav ends.";
+  const DRAFT_HELD = "draft.md was not saved because Hybrid Nav is up; it saves when Hybrid Nav ends.";
   function shownCopy(): FileTab {
     const node = paneMode.draft!.nodes["pane-test"] as LeafNode;
     return node.tabs.find((t) => t.id === TAB) as FileTab;
@@ -1152,6 +1156,79 @@ describe("text typed into Hybrid Nav's shown copy alone", () => {
       token: "100",
       reads: ["/api/fs/notes/a.md"],
       notes: ["Reload of notes/a.md ended: the file was renamed to notes/b.md. The tab keeps its text."],
+    });
+  });
+
+  test("a rename while a Reload reads the file another program wrote, then Enter: the read ends and installs nothing, and the committed tab keeps the typed text on the new path over the base it descends from", async () => {
+    resetLayout([heldTab(CLEAN)]);
+    enterPaneMode();
+    nextRead = "hold";
+    const reloading = reloadTabFromDisk(TAB);
+    await settle();
+    shownCopy().content = TYPED;
+    rekeyTabsForRename(PATH, "notes/b.md");
+    held!.meta(file!);
+    held!.finish(file!, 0);
+    await reloading;
+    await settle();
+    const live = readTab(TAB)!;
+    const ended = { liveContent: live.content, liveSaved: live.saved, loading: live.loading, notes: [...notes] };
+    commitPaneMode();
+
+    const t = readTab(TAB)!;
+    expect({ ended, path: t.path, content: t.content, saved: t.saved, token: t.savedMtimeNs ?? null, reads }).toEqual({
+      ended: { liveContent: "important", liveSaved: "important", loading: false,
+        notes: ["Reload of notes/a.md ended: the file was renamed to notes/b.md. The tab keeps its text."] },
+      path: "notes/b.md", content: TYPED, saved: "important", token: "100", reads: ["/api/fs/notes/a.md"],
+    });
+  });
+
+  test("an empty draft, text typed into the shown copy, then its close: the draft is not discarded, and the close stops and says why", async () => {
+    resetLayout([heldTab({ ...CLEAN, path: DRAFT, content: "", saved: "" })]);
+    enterPaneMode();
+    shownCopy().content = "mine";
+    const discard = vi.spyOn(api, "discardDraft");
+    await closeTab("pane-test", TAB);
+
+    expect({ open: readTab(TAB) !== undefined, discards: discard.mock.calls.length, notes }).toEqual({
+      open: true, discards: 0, notes: [DRAFT_HELD],
+    });
+  });
+
+  test("a draft that holds text, more typed into the shown copy, then its close: the close opens no draft dialog, stops and says why", async () => {
+    resetLayout([heldTab({ ...CLEAN, path: DRAFT })]);
+    enterPaneMode();
+    shownCopy().content = TYPED;
+    const closing = closeTab("pane-test", TAB);
+    await settle();
+    const asked = draftCloseState.open;
+    if (asked) resolveDraftClose("cancel");
+    await closing;
+
+    expect({ asked, open: readTab(TAB) !== undefined, notes }).toEqual({ asked: false, open: true, notes: [DRAFT_HELD] });
+  });
+
+  test("a draft whose first open failed, given text by another tab's save of it, more typed into the shown copy, then its close: the close stops, keeps the tab and says why", async () => {
+    resetLayout([
+      heldTab({ ...CLEAN, path: DRAFT, content: "", saved: "", savedMtime: null, savedMtimeNs: null }),
+      fileTab({ id: "sibling", path: DRAFT, mode: "source", content: "important", saved: "" }),
+    ]);
+    nextRead = { status: 500, error: "read failed" };
+    await reloadTabFromDisk(TAB);
+    const failed = readTab(TAB)!.error;
+    await saveTab(readTab("sibling")!);
+    const given = { content: readTab(TAB)!.content, error: readTab(TAB)!.error };
+    notes = [];
+    enterPaneMode();
+    shownCopy().content = TYPED;
+    const closing = closeTab("pane-test", TAB);
+    await settle();
+    const asked = draftCloseState.open;
+    if (asked) resolveDraftClose("cancel");
+    await closing;
+
+    expect({ failed, given, asked, open: readTab(TAB) !== undefined, notes }).toEqual({
+      failed: "read failed", given: { content: "important", error: null }, asked: false, open: true, notes: [DRAFT_HELD],
     });
   });
 

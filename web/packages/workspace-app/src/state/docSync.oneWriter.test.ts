@@ -32,8 +32,8 @@ import {
   activeLayout, cancelPaneMode, clearRecentlyClosedTabsForTest, closeTab, commitPaneMode, conflictDialog,
   dismissConflict, DOC_SAVE_SENTENCES, enterPaneMode, forceReloadFromDisk, isDirty, isDocSavePaused, isDocUnflushed,
   liveFileTabById, overwriteConflictedTab, overwriteDiskConflict, refreshTabFromDisk, registerPendingEditFlush,
-  rekeyTabsForRename, reloadConflictedTab, reloadTabFromDisk, saveMissingTabHere, saveTab, scheduleAutosave, scheduleMissingFileCheck,
-  type FileTab, type Tab,
+  reconcileLayout, rekeyTabsForRename, reloadConflictedTab, reloadTabFromDisk, saveMissingTabHere, saveTab, scheduleAutosave,
+  scheduleMissingFileCheck, serializeLayout, type FileTab, type SerLeaf, type Tab,
 } from "./tabs.svelte";
 import { confirmState, resolveConfirm } from "./confirm.svelte";
 import * as notifications from "./notify.svelte";
@@ -8773,9 +8773,10 @@ describe("Hybrid Nav over a tab whose session has ended, with text typed into th
 
 describe("Hybrid Nav's shown copy wherever the tab's text is judged", () => {
   /// The writer alone in the mode, its socket lost past the reconnect grace,
-  /// so its session is degraded and still the tab's writer, and Z typed into
-  /// the shown copy, which the layout's copy lacks.
-  async function typedWhileDegraded(f: Fixture) {
+  /// so its session is degraded and still the tab's writer, and `typed`
+  /// typed into the shown copy, which the layout's copy lacks.
+  async function typedWhileDegraded(f: Fixture, typed = "Z") {
+    const initial = writer().content;
     releaseDocSession("observer", { immediate: true });
     enterPaneMode();
     f.authority.lose(f.socket); f.socket.drop();
@@ -8783,11 +8784,13 @@ describe("Hybrid Nav's shown copy wherever the tab's text is judged", () => {
     last().drop();
     await vi.advanceTimersByTimeAsync(1000);
     last().drop();
-    append(f.view, "Z"); await micro();
+    append(f.view, typed); await micro();
     expect({ state: writer().doc?.state, owns: docSessionFor("writer")?.ownsSaves() ?? false, draft: drafted().content,
       layout: writer().content, saved: writer().saved })
-      .toEqual({ state: "degraded", owns: true, draft: "helloZ", layout: "hello", saved: "hello" });
+      .toEqual({ state: "degraded", owns: true, draft: initial + typed, layout: initial, saved: initial });
   }
+  /// What the close of a tab during the mode says, as the status line shows it.
+  const HELD = "a.md was not saved because Hybrid Nav is up; it saves when Hybrid Nav ends.";
   /// Another program replaced the file, and the files route reads it.
   function replacedOnDisk(f: Fixture, content: string) {
     f.authority.disk = content;
@@ -8847,6 +8850,50 @@ describe("Hybrid Nav's shown copy wherever the tab's text is judged", () => {
     await micro();
     expect({ asked, resolved: resolved.mock.calls.length, reads: read.mock.calls.length, tab: writer().content })
       .toEqual({ asked: true, resolved: 1, reads: 0, tab: "hello" });
+  });
+
+  test("Z typed into the shown copy while the session is degraded, then the tab's close: the close asks nothing, stops, writes nothing and says why, and after Escape the tab and its editor keep Z", async () => {
+    const f = await setup();
+    await typedWhileDegraded(f);
+    const notice = vi.spyOn(notifications, "notify");
+    await closeTab("pane-test", "writer");
+    const closing = { asked: confirmState.open, open: readTab("writer") !== undefined,
+      said: notice.mock.calls.map(call => call[0]) };
+    cancelPaneMode();
+    if (readTab("writer") !== undefined) { handedTheShownCopy(f.view); await micro(); }
+    expect({ closing, tab: readTab("writer")?.content ?? null, editor: text(f.view), writes }).toEqual({
+      closing: { asked: false, open: true, said: [HELD] }, tab: "helloZ", editor: "helloZ", writes: [],
+    });
+  });
+
+  test("a tab that opened empty, text typed into the shown copy while the session is degraded, then the tab's close: no delete is sent, the close stops and says why, and after Escape the tab keeps the text", async () => {
+    const f = await setup("");
+    writer().openedEmpty = true;
+    await typedWhileDegraded(f, "important notes");
+    const remove = vi.spyOn(api, "remove").mockResolvedValue(undefined);
+    const notice = vi.spyOn(notifications, "notify");
+    await closeTab("pane-test", "writer");
+    const closing = { removes: remove.mock.calls.length, open: readTab("writer") !== undefined,
+      said: notice.mock.calls.map(call => call[0]) };
+    cancelPaneMode();
+    if (readTab("writer") !== undefined) { handedTheShownCopy(f.view); await micro(); }
+    expect({ closing, tab: readTab("writer")?.content ?? null, editor: text(f.view), writes }).toEqual({
+      closing: { removes: 0, open: true, said: [HELD] }, tab: "important notes", editor: "important notes", writes: [],
+    });
+  });
+
+  test("Z typed into the shown copy while the session is degraded, in a tmux window, then a layout from another window that no longer holds the tab, which the window applies while the mode is up: the reconcile keeps the tab, and after Enter the tab and its editor keep Z", async () => {
+    const tmuxPane = terminalTab({ id: "tmux-1", terminalSessionId: "tmux-session", tmuxPane: { connection: 1, pane: "%1" } });
+    const f = await twoWindows(true, [tmuxPane]);
+    await typedWhileDegraded(f);
+    const live = serializeLayout({ terminalSessions: true }) as SerLeaf;
+    const result = reconcileLayout({ ...live, t: live.t.filter(t => t.p === undefined) });
+    const kept = readTab("writer") !== undefined;
+    commitPaneMode();
+    if (readTab("writer") !== undefined) { handedTheShownCopy(f.view); await micro(); }
+    expect({ result, kept, tab: readTab("writer")?.content ?? null, editor: text(f.view), writes }).toEqual({
+      result: "diverged", kept: true, tab: "helloZ", editor: "helloZ", writes: [],
+    });
   });
 });
 

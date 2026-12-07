@@ -4780,9 +4780,10 @@ const NEW_DIAGRAM_SEED =
 /// on text the user has not seen. A loading tab is never dirty, and its
 /// editor is read-only; one that holds unsaved text is asked about by the
 /// close. A failed read's tab takes typing only once a sibling's save has
-/// replaced its buffer, and the ordinary close saves that typing.
+/// replaced its buffer, and the ordinary close saves that typing, or stops
+/// where it was typed into the copy Hybrid Nav shows (`handleDraftTabClose`).
 function closeKeepsDraftFile(tab: FileTab): boolean {
-  return tab.loading || (tabLoadFailures.has(tab.id) && !isDirty(tab));
+  return tab.loading || (tabLoadFailures.has(tab.id) && !holdsUnsavedTextOnEitherCopy(tab));
 }
 
 /// Whether a close that runs no draft flow leaves a draft's file behind
@@ -4797,6 +4798,14 @@ async function handleDraftTabClose(tab: FileTab): Promise<boolean> {
   // any missing-file tab instead of 404-ing on inspectDraft and
   // trapping the tab open (no Cmd+W / Ctrl+D / X would dismiss it).
   if (tab.fileMissing) return true;
+  // While Hybrid Nav is up the person types into the copy it shows, which
+  // the layout's copy judged below lacks, and no save writes it while the
+  // mode is up: the close stops as for a save the mode held, before it
+  // discards, saves or promotes the layout's text.
+  if (!isDirty(tab) && shownCopyHoldsUnsavedText(tab)) {
+    notify(`${tabLabel(tab)} was not saved because ${unsavedReason("hybridNav")}.`);
+    return false;
+  }
   try {
     const contentIsEmpty = tab.content.trim().length === 0;
     const isPristineSeed =
@@ -9760,12 +9769,15 @@ type TabMatch = {
 /// unsaved content or a write in flight and must survive reconciliation.
 /// The flush can update the buffer and send live scene deltas. A loading
 /// tab holds its text until its load's install, so text it holds past its
-/// base, or its unsaved mark, protects it as a dirty tab's does.
+/// base, or its unsaved mark, protects it as a dirty tab's does. So does
+/// text typed into the copy Hybrid Nav shows, which the layout's copy this
+/// reconciles lacks: a tmux window applies a remote layout while the mode is
+/// up, and so does any window whose remote layout is the one it entered with.
 function reconcileProtectedTab(t: Tab): boolean {
   if (t.kind === "file") pendingEditFlushes.get(t.id)?.();
   return (
     t.kind === "file" &&
-    (savingTabs.has(t.id) || holdsUnsavedText(t))
+    (savingTabs.has(t.id) || holdsUnsavedTextOnEitherCopy(t))
   );
 }
 
