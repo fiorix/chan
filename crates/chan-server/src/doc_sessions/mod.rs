@@ -1000,6 +1000,8 @@ impl DocSession {
         unreadable_disk: Option<(u64, Option<i64>)>,
         record: RecoveryRecord,
     ) -> Result<Self, String> {
+        #[cfg(test)]
+        crate::collab_sessions::worked_on::note(path);
         let mut session = Self::settle_recovery(path, disk, unreadable_disk, record)?;
         session
             .state
@@ -2967,6 +2969,40 @@ fn seed_read(
     })
 }
 
+/// The session a first attach of `path` builds from its `seed`: from its
+/// recovery record, merged with the disk as the live path merges, or from
+/// the disk. Blocking.
+fn build_attached(path: &str, seed: Seed) -> Result<DocSession, AttachError> {
+    match seed {
+        Seed {
+            recovery: Some(record),
+            disk,
+            unreadable_disk,
+        } => DocSession::from_recovery(path, disk, unreadable_disk, record)
+            .map_err(AttachError::Task),
+        Seed {
+            recovery: None,
+            disk: Some((text, stat)),
+            ..
+        } => {
+            let session = DocSession::new(path, normalize_lf(text), &stat);
+            // A session whose record could never be written would hold
+            // acknowledged text no restart can recover.
+            if !session.record_fits() {
+                return Err(AttachError::RecordTooLarge);
+            }
+            Ok(session)
+        }
+        Seed {
+            recovery: None,
+            disk: None,
+            ..
+        } => Err(AttachError::Workspace(ChanError::NotFound(format!(
+            "not found: {path}"
+        )))),
+    }
+}
+
 /// Leave `changes` to the document at `path` of `workspace` confirmed and
 /// recorded but not written, as a process that ended before its flush leaves
 /// them, and return where the record is: a record no session of the caller
@@ -3198,46 +3234,21 @@ impl DocRegistry {
             self.wait_at_read_gate().await;
             let ws = Arc::clone(workspace);
             let read_path = path.to_string();
-            let (seed, set_aside) = tokio::task::spawn_blocking(move || {
+            // The session is built where the disk was read, on the pool: a
+            // record's merge with the disk and the record's size check are
+            // bounded, not cheap, and a worker of the runtime serves sockets.
+            let (built, set_aside) = tokio::task::spawn_blocking(move || {
                 let (recovery, set_aside) =
                     recovery::load(&ws, RecoveryKind::Document, &read_path)?;
-                seed_read(&ws, &read_path, recovery).map(|seed| (seed, set_aside))
+                let seed = seed_read(&ws, &read_path, recovery)?;
+                Ok::<_, ChanError>((build_attached(&read_path, seed), set_aside))
             })
             .await
             .map_err(|e| AttachError::Task(e.to_string()))??;
             if let Some(aside) = set_aside {
                 self.keep_notices(vec![KeptNotice::of(aside.notice())]);
             }
-            let session = match seed {
-                Seed {
-                    recovery: Some(record),
-                    disk,
-                    unreadable_disk,
-                } => DocSession::from_recovery(path, disk, unreadable_disk, record)
-                    .map_err(AttachError::Task)?,
-                Seed {
-                    recovery: None,
-                    disk: Some((text, stat)),
-                    ..
-                } => {
-                    let session = DocSession::new(path, normalize_lf(text), &stat);
-                    // A session whose record could never be written would
-                    // hold acknowledged text no restart can recover.
-                    if !session.record_fits() {
-                        return Err(AttachError::RecordTooLarge);
-                    }
-                    session
-                }
-                Seed {
-                    recovery: None,
-                    disk: None,
-                    ..
-                } => {
-                    return Err(AttachError::Workspace(ChanError::NotFound(format!(
-                        "not found: {path}"
-                    ))));
-                }
-            };
+            let session = built?;
             #[cfg(test)]
             self.wait_at_build_gate().await;
 
@@ -5120,6 +5131,33 @@ mod tests {
             .get(path)
             .map(|session| session.epoch().to_string());
         attach_naming(fx, path, window, Some(version), epoch.as_deref()).await
+    }
+
+    /// A session an attach builds from its recovery record is built on the
+    /// blocking pool, the record's merge with the disk included: on a runtime
+    /// whose only worker is the test's own thread, the build runs on another.
+    #[tokio::test]
+    async fn an_attach_builds_a_session_from_its_record_on_the_blocking_pool() {
+        let path = "built-on-the-pool.md";
+        let fx = fixture(&[(path, "one\ntwo\n")]);
+        leave_dirty_record_in(&fx.workspace, path, serde_json::json!([[0, "zero\n"], 8])).await;
+        // The file moved on as well, so the build merges the two.
+        fx.workspace.write_text(path, "one\ntwo\nthree\n").unwrap();
+        let built = crate::collab_sessions::worked_on::watch(path);
+        let (handle, _frames) = attach(&fx, path, "w1", None).await;
+        assert_eq!(
+            handle.session().authority_view().0,
+            "zero\none\ntwo\nthree\n",
+            "fixture: the record's text merged with the file's"
+        );
+        let thread = built
+            .try_recv()
+            .expect("the attach built the session from its record");
+        assert_ne!(
+            thread,
+            std::thread::current().id(),
+            "the attach built the session from its record on the runtime's worker"
+        );
     }
 
     #[tokio::test]

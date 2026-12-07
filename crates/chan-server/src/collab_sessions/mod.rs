@@ -562,6 +562,43 @@ impl SessionState {
     }
 }
 
+/// Tells a test which thread did a session's costly work for a path: the
+/// build of a session at an attach (a record's merge, a drawing's parse, the
+/// record's size check) and a drawing's parse of a classic write's body. A
+/// test on a runtime of one thread compares it with its own, the runtime's
+/// only worker. Keyed by the path alone, so each test names a path no other
+/// test uses.
+#[cfg(test)]
+pub(crate) mod worked_on {
+    use std::collections::HashMap;
+    use std::sync::mpsc::{Receiver, Sender};
+    use std::sync::{LazyLock, Mutex};
+    use std::thread::ThreadId;
+
+    static WATCHERS: LazyLock<Mutex<HashMap<String, Sender<ThreadId>>>> =
+        LazyLock::new(Default::default);
+
+    /// Be told the thread of each piece of such work for `path`.
+    pub(crate) fn watch(path: &str) -> Receiver<ThreadId> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        WATCHERS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(path.to_string(), tx);
+        rx
+    }
+
+    pub(crate) fn note(path: &str) {
+        if let Some(tx) = WATCHERS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(path)
+        {
+            let _ = tx.send(std::thread::current().id());
+        }
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod characterization {
     use super::{SessionConflict, SessionState};
