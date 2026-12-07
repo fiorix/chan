@@ -107,21 +107,21 @@ const HUNKS_COST_FACTOR: usize = 2;
 #[cfg(test)]
 type OffLockProbe = Box<dyn FnMut(&DocSession) + Send>;
 
-/// Holds a replacement's diff inside its blocking task: the task says it
-/// has started, then waits to be let go.
+/// Runs inside `synthetic_changes` each time it diffs for the client id it
+/// was set for, wherever that call is made.
 #[cfg(test)]
-struct OffLockPause {
-    started: tokio::sync::oneshot::Sender<()>,
-    resume: std::sync::mpsc::Receiver<()>,
-}
+type DiffHook = Box<dyn FnMut() + Send>;
+
+/// The diff hooks set, by client id. Tests run in parallel, so each names a
+/// client id of its own.
+#[cfg(test)]
+static DIFF_HOOKS: Mutex<Vec<(String, DiffHook)>> = Mutex::new(Vec::new());
 
 #[cfg(test)]
-impl OffLockPause {
-    fn hold(self) {
-        let _ = self.started.send(());
-        // A test that never lets go fails on its own timeout first; this one
-        // keeps the blocking thread from outliving it.
-        let _ = self.resume.recv_timeout(Duration::from_secs(60));
+fn run_diff_hook(client_id: &str) {
+    let mut hooks = DIFF_HOOKS.lock().unwrap_or_else(|error| error.into_inner());
+    if let Some((_, hook)) = hooks.iter_mut().find(|(id, _)| id == client_id) {
+        hook();
     }
 }
 
@@ -202,8 +202,6 @@ pub struct DocSession {
     fail_after_preflight: AtomicBool,
     #[cfg(test)]
     off_lock_probe: std::sync::Mutex<Option<OffLockProbe>>,
-    #[cfg(test)]
-    off_lock_pause: std::sync::Mutex<Option<OffLockPause>>,
 }
 
 struct AttachSink {
@@ -234,6 +232,8 @@ struct LoggedUpdate {
 /// update. An update the log cannot hold evicts itself and every update
 /// before it, and a client one version behind then needs a snapshot.
 fn synthetic_changes(old: &str, new: &str, client_id: &str, budget: DiffBudget) -> ChangeSetJson {
+    #[cfg(test)]
+    run_diff_hook(client_id);
     let lines = ChangedLines::of(old, new);
     let Some(hunks) = lines.hunks(budget) else {
         return lines.span();
@@ -730,8 +730,6 @@ impl DocSession {
             fail_after_preflight: AtomicBool::new(false),
             #[cfg(test)]
             off_lock_probe: std::sync::Mutex::new(None),
-            #[cfg(test)]
-            off_lock_pause: std::sync::Mutex::new(None),
         }
     }
 
@@ -908,8 +906,6 @@ impl DocSession {
             fail_after_preflight: AtomicBool::new(false),
             #[cfg(test)]
             off_lock_probe: std::sync::Mutex::new(None),
-            #[cfg(test)]
-            off_lock_pause: std::sync::Mutex::new(None),
         })
     }
 
@@ -1152,8 +1148,9 @@ impl DocSession {
         }
         let changes = match prepared {
             Some(prepared) if prepared.version == st.version => prepared.changes,
-            // The diff failed off the lock, or the version moved under
-            // preconditions that did not name it.
+            // Only when the blocking task failed (it panicked, or the runtime
+            // is shutting down): a write's preconditions name the version it
+            // read, so one whose version moved meanwhile is refused above.
             _ => synthetic_changes(&st.text, new_text, client_id, DiffBudget::UnderLock),
         };
         self.replace_locked(&mut st, client_id, new_text.to_owned(), changes);
@@ -1217,17 +1214,7 @@ impl DocSession {
         client_id: &str,
     ) -> Option<Prepared> {
         let client_id = client_id.to_owned();
-        #[cfg(test)]
-        let pause = self
-            .off_lock_pause
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .take();
         let changes = tokio::task::spawn_blocking(move || {
-            #[cfg(test)]
-            if let Some(pause) = pause {
-                pause.hold();
-            }
             synthetic_changes(&authority, &new, &client_id, DiffBudget::OffLock)
         })
         .await
@@ -3589,61 +3576,77 @@ mod tests {
         (runs, probe)
     }
 
-    /// Hold the next replacement's diff inside its blocking task. The
-    /// receiver hears when the task has started, and the sender lets it go.
-    fn pause_off_lock_diff(
-        session: &DocSession,
-    ) -> (
-        tokio::sync::oneshot::Receiver<()>,
-        std::sync::mpsc::Sender<()>,
-    ) {
-        let (started_tx, started) = tokio::sync::oneshot::channel();
-        let (resume, resume_rx) = std::sync::mpsc::channel();
-        *session
-            .off_lock_pause
-            .lock()
-            .unwrap_or_else(|error| error.into_inner()) = Some(OffLockPause {
-            started: started_tx,
-            resume: resume_rx,
-        });
-        (started, resume)
+    /// Removes its client id's diff hook when dropped, the test's panics
+    /// included.
+    struct DiffHookSet(&'static str);
+
+    impl Drop for DiffHookSet {
+        fn drop(&mut self) {
+            DIFF_HOOKS
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .retain(|(id, _)| id != self.0);
+        }
     }
 
-    /// The diff runs in its own task while the state lock is free: held
-    /// inside that task, the lock can be taken, and once let go the write
-    /// commits.
+    /// Run `hook` inside `synthetic_changes` each time it diffs for
+    /// `client_id`, until the returned value drops.
+    fn on_diff(client_id: &'static str, hook: impl FnMut() + Send + 'static) -> DiffHookSet {
+        DIFF_HOOKS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push((client_id.to_owned(), Box::new(hook)));
+        DiffHookSet(client_id)
+    }
+
+    /// The write's diff runs while the state lock is free and on a thread of
+    /// its own: inside the diff itself the lock can be taken, every time it
+    /// diffs, and the diff is not on the runtime's one thread, which runs
+    /// the write.
     #[tokio::test]
     async fn an_http_replacement_diffs_off_the_state_lock() {
+        const WRITER: &str = "$http-diffs-off-the-lock";
         let fx = fixture(&[("a.md", "one\ntwo\nthree\n")]);
         let (ha, mut rx) = attach(&fx, "a.md", "w1", None).await;
         drain(&mut rx);
-        let (started, resume) = pause_off_lock_diff(ha.session());
-        let session = Arc::clone(ha.session());
-        let preconditions = current_preconditions(&session);
-        let mut write = tokio::spawn(async move {
-            session
-                .apply_http_replace("$http", "one\nTWO\nthree\n", preconditions)
-                .await
+        let session = Arc::downgrade(ha.session());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let saw = Arc::clone(&seen);
+        let _hook = on_diff(WRITER, move || {
+            let free = session
+                .upgrade()
+                .is_some_and(|session| session.state.try_lock().is_ok());
+            saw.lock()
+                .unwrap()
+                .push((free, std::thread::current().id()));
         });
 
-        tokio::select! {
-            started = started => started.expect("the diff task starts"),
-            _ = &mut write => panic!("the write committed without diffing in its own task"),
-            () = tokio::time::sleep(Duration::from_secs(30)) => panic!("the diff never started"),
-        }
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(30),
+            ha.session().apply_http_replace(
+                WRITER,
+                "one\nTWO\nthree\n",
+                current_preconditions(ha.session()),
+            ),
+        )
+        .await
+        .expect("the write settles")
+        .unwrap();
+        let seen = seen.lock().unwrap().clone();
+        assert!(!seen.is_empty(), "the write never diffed");
         assert!(
-            ha.session().state.try_lock().is_ok(),
-            "the state lock is held while the replacement diffs"
+            seen.iter().all(|&(free, _)| free),
+            "the state lock is held while the write diffs: {seen:?}"
         );
-        resume.send(()).unwrap();
-        let outcome = tokio::time::timeout(Duration::from_secs(30), write)
-            .await
-            .expect("the write settles")
-            .expect("the write task")
-            .unwrap();
+        let runtime = std::thread::current().id();
+        assert!(
+            seen.iter().all(|&(_, thread)| thread != runtime),
+            "the write diffs on the runtime's thread: {seen:?}"
+        );
         assert!(matches!(outcome, HttpReplaceOutcome::Applied));
         let frames = drain(&mut rx);
         assert_eq!(frames.len(), 1, "{frames:?}");
+        assert_eq!(frames[0]["updates"][0]["clientID"], WRITER);
         assert_eq!(
             frames[0]["updates"][0]["changes"],
             json!([4, [4, "TWO", ""], 6])
