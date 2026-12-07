@@ -564,10 +564,13 @@ function fsGraph(
 }
 
 // GET /api/fs/<path>?stream=1: emit the meta/chunk/done NDJSON the editor's
-// streaming reader expects, from the in-memory file.
+// streaming reader expects, from the in-memory file. Sizes are UTF-8 bytes,
+// as the server's are: the reader refuses a read whose text is not the size
+// its meta announced.
 function streamFile(store: MockWorkspaceStore, rel: string): Response {
   const file = store.read(rel);
   if (!file) return notFound(`no such file: ${rel}`);
+  const bytes = new TextEncoder().encode(file.content).byteLength;
   return ndjson([
     {
       type: "meta",
@@ -577,9 +580,9 @@ function streamFile(store: MockWorkspaceStore, rel: string): Response {
       authority_version: null,
       disk_conflicted: false,
       writable: true,
-      size: file.content.length,
+      size: bytes,
     },
-    { type: "chunk", content: file.content, bytes: file.content.length },
+    { type: "chunk", content: file.content, bytes },
     { type: "done" },
   ]);
 }

@@ -2,9 +2,10 @@
 //
 // A load reads the file into a buffer of its own and installs the text, the
 // saved text and the file's tokens in one step, only once the read is whole.
-// A read that fails, ends early or is cut off below the page installs
-// nothing: the tab keeps the text it showed, its saved text, its unsaved mark
-// and its tokens, and the status line says the reload failed. A first open,
+// A read that fails, ends early, brings other than the bytes its meta
+// announced or is cut off below the page installs nothing: the tab keeps the
+// text it showed, its saved text, its unsaved mark and its tokens, and the
+// status line says the reload failed. A first open,
 // which has no text to keep, shows its progress and then the error, never a
 // part of the file.
 //
@@ -217,6 +218,13 @@ describe("a Reload whose read does not complete leaves the tab as it was", () =>
     ["the server reports an error in the stream", (r: HeldRead) => r.send({ type: "error", error: "read failed" })],
     ["the stream ends with no done", (r: HeldRead) => r.close()],
     ["the connection drops", (r: HeldRead) => r.drop()],
+    // The file shrank or grew under the server's read after it said its
+    // size: a `done` after fewer or more bytes is not a whole read.
+    ["the stream says done short of the size its meta announced", (r: HeldRead) => r.send({ type: "done" })],
+    ["the stream says done past the size its meta announced", (r: HeldRead) => {
+      r.chunk("s to and more", 13);
+      r.send({ type: "done" });
+    }],
   ] as const;
 
   test.each(ENDS)("after a chunk, %s: the text, saved text, mark and tokens are kept, and the status says so", async (_why, end) => {

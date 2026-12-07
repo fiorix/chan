@@ -255,6 +255,18 @@ describe("createDemoFetch router", () => {
     expect(events[1].content).toBe("hello");
   });
 
+  test("a streamed read's size and chunk count the file's UTF-8 bytes, as the server's do", async () => {
+    // Two and three bytes per character in UTF-8, one unit each in UTF-16.
+    const content = `caf${String.fromCharCode(0xe9)} ${String.fromCharCode(0x2713)}\n`;
+    const bytes = new TextEncoder().encode(content).length;
+    const data = fixture();
+    data.files.push({ path: "accents.md", kind: "document", size: bytes, mtime: 100, content });
+    const st = new MockWorkspaceStore(data);
+    const body = await (await demoFetch(st, data)("/api/fs/accents.md?stream=1")).text();
+    const events = body.trim().split("\n").map((l) => JSON.parse(l));
+    expect({ size: events[0].size, bytes: events[1].bytes, content: events[1].content }).toEqual({ size: bytes, bytes, content });
+  });
+
   test("GET /api/session is 204 until PUT, then returns the payload", async () => {
     const f = demoFetch(store());
     expect((await f("/api/session?w=default")).status).toBe(204);

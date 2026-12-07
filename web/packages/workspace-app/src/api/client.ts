@@ -773,6 +773,10 @@ async function readFileStream(
   let meta = null as FileStreamMeta | null;
   let done = false;
   let loadedBytes = 0;
+  // The UTF-8 bytes of the text that arrived, counted from the text itself
+  // rather than from what each chunk says of its size.
+  const utf8 = new TextEncoder();
+  let receivedBytes = 0;
 
   const processLine = (line: string): void => {
     const trimmed = line.trim();
@@ -804,6 +808,7 @@ async function readFileStream(
     if (type === "chunk") {
       const chunk = typeof event.content === "string" ? event.content : "";
       content += chunk;
+      receivedBytes += utf8.encode(chunk).byteLength;
       loadedBytes +=
         typeof event.bytes === "number" ? event.bytes : chunk.length;
       opts.onChunk?.(chunk, {
@@ -837,6 +842,13 @@ async function readFileStream(
   if (buffered.trim()) processLine(buffered);
   if (!done) throw new Error("file stream ended before done");
   if (!meta) throw new Error("file stream had no meta event");
+  // The meta's size is the file's as the server opened it, and a whole read
+  // brings that many bytes. Fewer or more means another program cut the file
+  // short or grew it under the read, and the text that arrived is neither
+  // file's, whatever the stream's `done` says.
+  if (meta.size !== undefined && receivedBytes !== meta.size) {
+    throw new Error(`the file changed while it was read (${receivedBytes} bytes arrived, ${meta.size} expected)`);
+  }
   return {
     path: meta.path,
     content,

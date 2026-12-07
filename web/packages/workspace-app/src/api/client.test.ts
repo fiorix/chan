@@ -652,6 +652,25 @@ describe("file read streaming", () => {
     ).rejects.toThrow("file stream had no meta event");
     expect(totals, "a chunk ahead of any meta has no total").toEqual([null]);
   });
+
+  // The file shrank or grew under the server's read after its meta said the
+  // size: the text that arrived is not the file's, `done` or not.
+  test.each([
+    ["fewer", '{"type":"chunk","content":"par","bytes":3}', "3 bytes arrived, 9 expected"],
+    ["more", '{"type":"chunk","content":"partial and more","bytes":16}', "16 bytes arrived, 9 expected"],
+  ])("refuses a stream that says done after %s bytes than its meta announced", async (_how, chunk, why) => {
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(
+          `{"type":"meta","path":"a.md","size":9,"mtime":1,"writable":true}\n${chunk}\n{"type":"done"}\n`,
+        ));
+        controller.close();
+      },
+    });
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(body, { status: 200 }));
+
+    await expect(api.readStream("a.md")).rejects.toThrow(`the file changed while it was read (${why})`);
+  });
 });
 
 describe("raw file writes", () => {
