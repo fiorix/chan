@@ -530,6 +530,30 @@ describe("replacing a file", () => {
       vi.restoreAllMocks();
     }
   });
+
+  test("with several open tabs says what happened to each one that did not take the new text", async () => {
+    resetLayout([
+      fileTab({ id: "reloads", path: "a.md", content: "old body", saved: "old body" }),
+      fileTab({ id: "unsaved", path: "a.md", content: "typed", saved: "old body" }),
+      fileTab({ id: "fails", path: "a.md", content: "old body", saved: "old body" }),
+    ]);
+    let reads = 0;
+    vi.spyOn(api, "readStream").mockImplementation(async () => {
+      reads += 1;
+      if (reads === 2) throw new Error("read failed");
+      return { path: "a.md", content: "new body", mtime: 2, mtime_ns: "2", writable: true };
+    });
+    try {
+      await fileOps.replaceFileAt("a.md", new File(["new body"], "other.md"));
+      expect(ui.status).toBe(
+        "Replaced 'a.md'; 1 of its 3 open tabs has unsaved changes and was not reloaded; " +
+          "reloading 1 of its 3 open tabs failed, and the tab keeps the text it had",
+      );
+    } finally {
+      resetLayout([]);
+      vi.restoreAllMocks();
+    }
+  });
 });
 
 describe("api.uploadFile", () => {

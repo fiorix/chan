@@ -19,12 +19,14 @@ import {
   enterPaneMode,
   forceReloadFromDisk,
   isDirty,
+  isDocSavePaused,
   overwriteConflictedTab,
   overwriteDiskConflict,
   reloadConflictedTab,
   type FileTab,
 } from "./tabs.svelte";
 import { confirmState, resolveConfirm } from "./confirm.svelte";
+import { setNotifyHandler } from "./notify.svelte";
 import { fileTab, readTab, resetLayout } from "../__tests__/tabs";
 
 const TAB = "resolved-tab";
@@ -87,11 +89,16 @@ function base(t: FileTab) {
     epoch: t.authorityEpoch ?? null, conflicted: t.diskConflicted ?? false, dirty: isDirty(t) };
 }
 
+let notes: string[] = [];
+
 beforeEach(() => {
+  notes = [];
+  setNotifyHandler((msg) => notes.push(msg));
   window.history.replaceState(null, "", "/?t=token&w=w-ws");
 });
 
 afterEach(() => {
+  setNotifyHandler(() => {});
   if (confirmState.open) resolveConfirm(false);
   cancelPaneMode();
   dismissConflict();
@@ -114,6 +121,22 @@ describe("Overwrite over a tab that holds text past its base", () => {
     expect(base(readTab(TAB)!)).toEqual({
       content: k.mine, saved: k.base, token: "100", version: 3, epoch: "object-1", conflicted: false, dirty: true,
     });
+  });
+
+  test.each([
+    ["document", "the dialog's Overwrite"],
+    ["document", "the banner's Overwrite disk"],
+    ["drawing", "the dialog's Overwrite"],
+    ["drawing", "the banner's Overwrite disk"],
+  ] as const)("a %s, %s: a line says the server's text was written and the tab's was not", async (kind, button) => {
+    const k = KINDS[kind];
+    resetLayout([conflicted(kind, k.mine)]);
+    vi.spyOn(api, "resolveSessionConflict").mockResolvedValue(answer(kind, k.server));
+    await BUTTONS[button](kind);
+
+    expect(notes).toEqual([
+      `Overwrite wrote the server's text to ${k.path}. This tab's unsaved changes were not written; the tab keeps them.`,
+    ]);
   });
 
   // Guards: where the tab holds nothing past its base the answer replaces
@@ -142,6 +165,28 @@ describe("Overwrite over a tab that holds text past its base", () => {
     expect(base(readTab(TAB)!)).toEqual({
       content: "the disk's", saved: "the disk's", token: "2000000000", version: 4, epoch: "object-2", conflicted: false,
       dirty: false,
+    });
+  });
+});
+
+describe("an answer that replaces a buffer over a push its released session left in doubt", () => {
+  // A guard: the doubt goes with the buffer the answer replaces, so the
+  // tab's saves are not held for it, and nothing is said.
+  test.each([
+    ["the dialog's Overwrite", (kind: Kind) => BUTTONS["the dialog's Overwrite"](kind)],
+    ["the banner's Overwrite disk", (_kind: Kind) => BUTTONS["the banner's Overwrite disk"]()],
+    ["the dialog's Reload", async (kind: Kind) => {
+      dialogFor(kind);
+      await reloadConflictedTab();
+    }],
+  ] as const)("%s over a tab that holds nothing past its base ends the doubt", async (_button, press) => {
+    resetLayout([{ ...conflicted("document", KINDS.document.base), unresolvedLivePush: true }]);
+    vi.spyOn(api, "resolveSessionConflict").mockResolvedValue(answer("document", KINDS.document.server));
+    await press("document");
+
+    const t = readTab(TAB)!;
+    expect({ push: t.unresolvedLivePush === true, held: isDocSavePaused(t), notes }).toEqual({
+      push: false, held: false, notes: [],
     });
   });
 });

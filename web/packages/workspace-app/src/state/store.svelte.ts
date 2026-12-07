@@ -191,7 +191,7 @@ import {
   followPromotedDraft,
   hasWorkspaceDraftTab,
   refreshTabFromDisk,
-  type LoadEnd,
+  type RefreshEnd,
   rekeyTabsForRename,
   setTerminalBroadcastBySession,
   tabsForPath,
@@ -2198,20 +2198,37 @@ async function raiseDesktopReplacePicker(targetPath: string): Promise<void> {
 }
 
 /// Reload every clean tab open on a replaced file, one after another, and
-/// answer how each load ended.
-async function refreshReplacedTabs(targetPath: string): Promise<(LoadEnd | null)[]> {
-  const ends: (LoadEnd | null)[] = [];
+/// answer how each one ended.
+async function refreshReplacedTabs(targetPath: string): Promise<(RefreshEnd | null)[]> {
+  const ends: (RefreshEnd | null)[] = [];
   for (const tab of tabsForPath(targetPath)) ends.push(await refreshTabFromDisk(tab.tabId));
   return ends;
 }
 
-/// What a replace says once its open tabs reloaded: a tab whose reload took
-/// nothing keeps the text it had, which the line says over the replace.
-function replacedStatus(targetPath: string, ends: readonly (LoadEnd | null)[], how = ""): string {
+/// What a replace says once its open tabs reloaded: each tab that did not
+/// take the new text keeps the text it had, and the line counts them by
+/// why, out of the tabs open on the file. A load another load or a close
+/// ended says nothing, and nor does a tab that closed meanwhile.
+function replacedStatus(targetPath: string, ends: readonly (RefreshEnd | null)[], how = ""): string {
+  const open = ends.filter((end): end is RefreshEnd => end !== null);
+  const count = (...why: RefreshEnd[]): number => open.filter((end) => why.includes(end)).length;
+  const tabs = (n: number): string =>
+    n < open.length ? `${n} of its ${open.length} open tabs` : n === 1 ? "its open tab" : `its ${n} open tabs`;
+  const parts: string[] = [];
+  const unsaved = count("unsaved");
+  if (unsaved > 0) {
+    parts.push(`${tabs(unsaved)} ${unsaved === 1 ? "has" : "have"} unsaved changes and ${unsaved === 1 ? "was" : "were"} not reloaded`);
+  }
+  const failed = count("failed", "missing");
+  if (failed > 0) {
+    parts.push(`reloading ${tabs(failed)} failed, and ${failed === 1 ? "the tab keeps the text it had" : "they keep the text they had"}`);
+  }
+  const edited = count("edited");
+  if (edited > 0) {
+    parts.push(`${tabs(edited)} ${edited === 1 ? "was" : "were"} edited during the reload and ${edited === 1 ? "keeps its" : "keep their"} text`);
+  }
   const replaced = `Replaced '${targetPath}'${how}`;
-  return ends.some((end) => end === "failed" || end === "missing" || end === "edited")
-    ? `${replaced}; reloading its open tab failed, and the tab keeps the text it had`
-    : replaced;
+  return parts.length === 0 ? replaced : `${replaced}; ${parts.join("; ")}`;
 }
 
 /// A desktop upload's cancel reads as a browser upload's: the transient

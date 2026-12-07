@@ -435,6 +435,20 @@ export type FileTab = {
   /// load, or the buffer returning to the file's text; not by the check
   /// passing or by a rename, since neither writes the text.
   refusedUnwritten?: boolean;
+  /// The tab's writes create only (`if_absent`): Save here on a missing file
+  /// writes the tab's text back to its path and never over a file another
+  /// program put there, which the server then refuses as the write conflict
+  /// and the person meets as one. Save here sets it where the file is gone,
+  /// and where its read finds a file the tab holds no token to name by. It
+  /// stands in for the token the tab lacks, so it goes with the base the tab
+  /// names (Hybrid Nav carries it with the saved text and tokens), and stays
+  /// through a Save here the gate holds or refuses and through any answer
+  /// that names no file time. It ends only where the tab takes a token for
+  /// the file (an accepted write, a load's install, a resolution's adoption,
+  /// a live session's base with the file's time) or the person chooses
+  /// Overwrite, whose write names the refusal's token; and at a change of
+  /// the tab's path, which a rename back does not undo. Not persisted.
+  createOnly?: boolean;
   /// Structured recovery state for an open file whose backing path
   /// disappeared. Kept separate from `error` so the UI can offer
   /// Re-open / Find / Close instead of showing a raw OS error.
@@ -3585,6 +3599,7 @@ function followKeepingText(t: FileTab, path: string): void {
     notify(`Reload of ${t.path} ended: the draft was saved to ${path}. The tab keeps its text.`);
   }
   t.path = path;
+  t.createOnly = false;
   t.fileMissing = null;
   t.error = null;
 }
@@ -3605,6 +3620,7 @@ async function reloadPromotedDraftTab(tab: FileTab, path: string): Promise<void>
   found.tab.fileKind =
     pathKind === "document" || pathKind === "text" ? pathKind : "document";
   found.tab.path = path;
+  found.tab.createOnly = false;
   found.tab.mode = defaultModeForPath(path, found.tab.fileKind);
   found.tab.loading = true;
   found.tab.error = null;
@@ -3963,8 +3979,9 @@ async function loadTabContent(
     t.refusedUnwritten = false;
     t.unresolvedLivePush = false;
     t.lastLivePushText = undefined;
-    // The tab names the file's token now, so a Save here's create only ends.
-    createOnly.delete(tabId);
+    // A read that names the file's time gives the tab a token, so a Save
+    // here's create only ends; a re-open has moved the tab to another path.
+    if (reopen || namesFileTime(r)) t.createOnly = false;
     // The person chose the file's text: the mark of the buffer it replaces
     // ends with it.
     endUnsavedMark(t, "chosen");
@@ -5015,6 +5032,7 @@ const TAB_CLONE_DECISIONS: Record<TabFieldName, "carry" | "drop"> = {
   codeBlocksCollapsed: "carry",
   content: "carry",
   controlledTerminal: "carry",
+  createOnly: "carry",
   createdAt: "carry",
   cwd: "carry",
   depth: "carry",
@@ -5302,7 +5320,10 @@ const PANE_MODE_SESSION_FIELDS = [
 /// The other half: the bytes the authority holds and the version that names
 /// them. These five and `content` are one tuple, "these bytes, at this
 /// version", and the carry splits it, keeping the draft's `content` and
-/// taking the live tab's version.
+/// taking the live tab's version. `createOnly` goes with them: it is what a
+/// tab that holds no token for its file writes by in the token's place, so
+/// it ends where the live tab took a token and stays where the draft keeps
+/// the base it had.
 ///
 /// That split is sound only while the live tab's buffer is still the one a
 /// live session last named the live tab's base over while the mode was up,
@@ -5329,6 +5350,7 @@ const PANE_MODE_AUTHORITY_FIELDS = [
   "savedMtimeNs",
   "authorityVersion",
   "authorityEpoch",
+  "createOnly",
 ] as const;
 
 /// The whole buffer, for the case where the draft has no claim on it. A
@@ -5340,6 +5362,7 @@ const PANE_MODE_BUFFER_FIELDS = [
   "savedMtimeNs",
   "authorityVersion",
   "authorityEpoch",
+  "createOnly",
   "openedEmpty",
 ] as const;
 
@@ -6705,26 +6728,19 @@ const saveAgainAfterCurrent = new Set<string>();
 /// so outlives a close: a reopened tab replays that token. It is kept by tab
 /// id: a move replaces the tab object between the click and the write.
 const overwritePending = new Set<string>();
-/// Tabs whose writes create only (`if_absent`), with the path each was set
-/// for: Save here on a missing file writes the tab's text back to its path
-/// and never over a file another program put there, which the server then
-/// refuses as the write conflict and the person meets as one. Save here sets
-/// it where the file is gone, and where its read finds a file the tab holds
-/// no token to name by. The tab's later saves create only too, through a
-/// Save here the gate holds or refuses and a write whose answer is lost,
-/// until the tab names the file by its token: a write of it is taken, the
-/// person chooses Overwrite (whose write names the refusal's token), a load
-/// or a resolution gives it the file's text and token, or a session names a
-/// base with the file's time on it. A tab on another path than the one it
-/// was set for is not create-only. Kept by tab id, as Overwrite's choice is.
-const createOnly = new Map<string, string>();
-
 /// A live session named a base with a file's time on the tab, through its
 /// one gate: the tab names the file by that token now, so a Save here's
-/// create only ends.
+/// create only (`FileTab.createOnly`) ends.
 export function endCreateOnly(tabId: string): void {
-  createOnly.delete(tabId);
+  const t = liveFileTabById(tabId);
+  if (t) t.createOnly = false;
 }
+
+/// Whether an answer names the file by a time the tab can name it by.
+function namesFileTime(answer: { mtime?: number | null; mtime_ns?: string | null }): boolean {
+  return answer.mtime_ns != null || answer.mtime != null;
+}
+
 /// The missing-file tab the next file opened into its pane replaces, and how
 /// that re-open ends (see `beginMissingFileReopen`).
 let pendingMissingFileReopen: { tabId: string; by: "pick" | "open" } | null = null;
@@ -6866,11 +6882,13 @@ export type ResolvedText = {
 /// in doubt end only where the session knows them settled.
 ///
 /// Any other tab takes the answer's text, saved text and tokens here, and
-/// its marks end with the buffer the answer replaces, unless it holds text
-/// past its base, other than the answer's, and the person kept the server's
-/// text: the tab then keeps its text, the base it descends from and its
-/// marks, and its next save meets the server, settled now, as a write or a
-/// conflict. A drawing's tab, whose session takes no answer, does the same.
+/// its marks end with the buffer the answer replaces (create only too, where
+/// the answer names the file's time), unless it holds text past its base,
+/// other than the answer's, and the person kept the server's text: the tab
+/// then keeps its text, the base it descends from and its marks, the status
+/// line says its text was not written, and its next save meets the server,
+/// settled now, as a write or a conflict. A drawing's tab, whose session
+/// takes no answer, does the same.
 function adoptConflictResolution(tab: FileTab, response: FileResponse, took: ResolutionTook): void {
   const live = liveFileTabById(tab.id) ?? tab;
   live.diskConflicted = response.disk_conflicted ?? false;
@@ -6897,8 +6915,13 @@ function adoptConflictResolution(tab: FileTab, response: FileResponse, took: Res
     live.refusedUnwritten = false;
     live.unresolvedLivePush = false;
     endUnsavedMark(live, "chosen");
-    // The tab names the file's token now.
-    createOnly.delete(live.id);
+    // An answer that names the file's time gives the tab a token. One that
+    // names none (the file went) leaves create only standing.
+    if (namesFileTime(response)) live.createOnly = false;
+  } else {
+    // The dialog closes and the tab still holds text the server lacks; the
+    // status line says so.
+    notify(`Overwrite wrote the server's text to ${live.path}. This tab's unsaved changes were not written; the tab keeps them.`);
   }
   mirrorToSiblings(live.path, response.content, live.id);
   for (const hook of docFallbackSavedHooks) hook(live.id);
@@ -6987,8 +7010,8 @@ export async function overwriteConflictedTab(): Promise<void> {
     found.tab.authorityEpoch = currentAuthorityEpoch;
     found.tab.diskConflicted = diskConflicted;
     overwritePending.add(tabId);
-    // The tab names the file by the refusal's token now.
-    createOnly.delete(tabId);
+    // The person chose to write over the file, by the refusal's token.
+    found.tab.createOnly = false;
   }
   try {
     await performSave(found.tab);
@@ -7436,7 +7459,7 @@ async function performSaveOnce(t: FileTab): Promise<SaveHold> {
   // no token), for a write under Overwrite's choice, or for a drawing in a
   // workspace window, from which the route expects no hash.
   const overwriting = overwritePending.has(live.id);
-  const creating = createOnly.get(live.id) === path && !overwriting;
+  const creating = live.createOnly === true && !overwriting;
   const holdsToken = expectedMtimeNs !== null || expectedMtime !== null;
   const loadedText =
     holdsToken && !overwriting && (usesStandaloneFiles() || !isExcalidraw(path)) ? live.saved : null;
@@ -7476,7 +7499,8 @@ async function performSaveOnce(t: FileTab): Promise<SaveHold> {
     done.fileMissing = null;
     // The saved text is the file's again, whichever write this is.
     overwritePending.delete(done.id);
-    createOnly.delete(done.id);
+    // An answer that names the file's time gives the tab a token.
+    if (namesFileTime(r)) done.createOnly = false;
     // So a prompt for this tab has nothing left to ask. One can be open
     // here: a prompt nobody answered stays open while the tab's later saves
     // run.
@@ -9931,7 +9955,7 @@ export async function saveMissingTabHere(tabId: string): Promise<void> {
   if (back !== null) {
     live.fileMissing = null;
     if (live.savedMtimeNs == null && live.savedMtime == null) {
-      createOnly.set(tabId, path);
+      live.createOnly = true;
       showConflict({
         kind: "classic",
         tabId,
@@ -9952,7 +9976,7 @@ export async function saveMissingTabHere(tabId: string): Promise<void> {
       live.authorityEpoch = null;
       live.diskConflicted = false;
     }
-    createOnly.set(tabId, path);
+    live.createOnly = true;
   }
   try {
     await performSave(live);
@@ -10004,18 +10028,22 @@ export function endMissingFileReopen(tabId: string): boolean {
 /// If the buffer is dirty, it is left alone. Not used for watcher events;
 /// watcher events must not silently reload an open doc (see `flagExternalChange`).
 ///
-/// Answers how the load ended, or null where none ran (the tab is gone or
-/// holds unsaved text), so a caller can say that a tab did not take the disk
-/// content rather than that it did.
-export async function refreshTabFromDisk(tabId: string): Promise<LoadEnd | null> {
+/// Answers how the load ended, "unsaved" where the tab holds unsaved text
+/// and none ran, or null where the tab is gone, so a caller can say that a
+/// tab did not take the disk content, and why, rather than that it did.
+export async function refreshTabFromDisk(tabId: string): Promise<RefreshEnd | null> {
   const before = findFileTabById(tabId);
   if (!before) return null;
   flushTabEdits([before.tab]);
   const found = findFileTabById(tabId);
   if (!found) return null;
-  if (found.tab.content !== found.tab.saved || found.tab.unresolvedLiveSave === true) return null;
+  if (holdsUnsavedText(found.tab)) return "unsaved";
   return loadTabContent(found.tab.id, found.tab.path);
 }
+
+/// How a refresh of an open tab from disk ended: its load's end, or
+/// "unsaved" where the tab holds unsaved text and was not reloaded.
+export type RefreshEnd = LoadEnd | "unsaved";
 
 /// A watcher event needs a banner on this open file's path. Do NOT reload:
 /// replacing the doc snaps the caret to 1:1 while the user is typing.
@@ -10207,6 +10235,9 @@ export function rekeyTabsForRename(from: string, to: string): void {
       } else {
         continue;
       }
+      // Save here's create only was for the path the tab left, and a rename
+      // back does not bring it back.
+      t.createOnly = false;
       // A drawing parse reason depends on the path's format; a failed write
       // still names an unwritten buffer after a rename. The hold stays.
       if (!isExcalidraw(t.path) && t.saveError?.startsWith(DRAWING_PARSE_FAILURE_PREFIX)) {

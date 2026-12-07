@@ -115,6 +115,7 @@ function loadedFileTab(): FileTab {
     error: null,
     saveError: "the drawing does not parse (Unexpected token)",
     refusedUnwritten: true,
+    createOnly: true,
     unresolvedLivePush: true,
     lastLivePushText: "body",
     unresolvedLiveSave: true,
@@ -392,7 +393,7 @@ describe("a Hybrid Nav commit keeps every field it was not told to drop", () => 
 //
 // Only the fields the serializer is meant to keep are asserted here.
 // `submitAgent`, `queueDepth`, `programStatus`, `terminalProgram`, `terminalActivity`,
-// `terminalActivityPulsing`, `externalChange`, `doc` and `openedEmpty` have no `SerTab` key at all: the
+// `terminalActivityPulsing`, `externalChange`, `doc`, `openedEmpty` and `createOnly` have no `SerTab` key at all: the
 // type's own comments call them transient, re-synced from the attach prelude,
 // or ephemeral. A clone carries them and a reload does not, so asserting they
 // persist would pin the wrong contract.

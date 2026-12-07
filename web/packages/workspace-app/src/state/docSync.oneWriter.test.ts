@@ -8297,6 +8297,48 @@ describe("a disk conflict's resolution ends nothing that is not settled and eras
     expect(writer().diskConflicted).toBe(false);
   });
 
+  test("the conflict ends while Overwrite disk asks to confirm: the answer to the question resolves nothing", async () => {
+    const f = await setup();
+    f.authority.conflict(true);
+    await f.socket.drain(); await f.observerSocket.drain();
+    const resolve = vi.spyOn(api, "resolveSessionConflict").mockImplementation(() => f.authority.resolveOverwrite());
+    const overwriting = overwriteDiskConflict("writer");
+    await micro();
+    expect(confirmState.open).toBe(true);
+    // Another window resolves the conflict meanwhile.
+    f.authority.conflict(false);
+    await f.socket.drain(); await f.observerSocket.drain();
+    resolveConfirm(true);
+    await overwriting;
+    expect({ conflicted: writer().diskConflicted, resolved: resolve.mock.calls.length }).toEqual({ conflicted: false, resolved: 0 });
+  });
+
+  test("Overwrite disk over a save the conflict held, whose answer comes after the conflict's end and before the server's flush and snapshot: the unsaved mark ends at the answer, the tab's text being known written", async () => {
+    const f = await setup();
+    f.authority.disk = "theirs";
+    f.authority.conflict(true);
+    await f.socket.drain(); await f.observerSocket.drain();
+    const saving = saveTab(writer());
+    await turns();
+    await saving;
+    const held = { line: writer().saveError ?? null, mark: writer().unresolvedLiveSave === true };
+    vi.spyOn(api, "resolveSessionConflict").mockImplementation(async () => {
+      // The server writes its text over the file and says the conflict
+      // ended; its flush and snapshot have not arrived when it answers.
+      const a = f.authority;
+      a.disk = a.text.toString();
+      a.conflicted = false;
+      a.broadcast({ type: "conflict", active: false });
+      for (const socket of a.attachments) await socket.drain();
+      return { path: "notes/a.md", content: a.disk, mtime: Number(a.touch()) / 1e9, mtime_ns: a.mtimeNs,
+        authority_version: a.version, authority_epoch: a.epoch, disk_conflicted: false, writable: true };
+    });
+    await overwriteDisk();
+    expect({ held, mark: writer().unresolvedLiveSave === true, unsaved: isDirty(writer()) }).toEqual({
+      held: { line: SENTENCES.diskConflict, mark: true }, mark: false, unsaved: false,
+    });
+  });
+
   // A guard: only a session that holds the tab's saves takes the answer.
   test("a session that stopped for good takes no resolution's answer: Overwrite disk over its clean tab adopts the server's text, version and file time", async () => {
     const f = await setup();
@@ -8344,6 +8386,38 @@ describe("Save here's create only and a session that names the file", () => {
     const call = vi.mocked(api.write).mock.calls.at(-1)!;
     expect({ asked, named, createOnly: call[7] ?? false, body: call[1] }).toEqual({
       asked: true, named: { tab: "helloZ", saved: "helloZ", token: true, disk: "helloZ" }, createOnly: false, body: "helloZ!",
+    });
+  });
+
+  // A guard: a base with no file time names no file, so it ends nothing.
+  test("Save here finds a file the tab holds no token for, then a session takes the tab and names the server's text with no file time: the tab's later saves still create only", async () => {
+    resetLayout([fileTab({ id: "writer", mode: "source", content: "hello", saved: "", savedMtime: null,
+      fileMissing: { path: "notes/a.md", fragment: null } })]);
+    const authority = new Authority("hello");
+    server = authority;
+    vi.spyOn(api, "read").mockImplementation(async () => ({ path: "notes/a.md", content: authority.text.toString(),
+      mtime: 1, mtime_ns: authority.mtimeNs, authority_version: authority.version,
+      authority_epoch: authority.epoch, disk_conflicted: false, writable: true }));
+    await saveMissingTabHere("writer");
+    const asked = conflictDialog.open;
+    dismissConflict();
+    const session = acquireDocSession(writer())!;
+    const socket = last();
+    const view = mount(writer(), session);
+    await micro();
+    authority.attach(socket);
+    // This server's snapshot names no file time.
+    for (const frame of socket.inbound) if (frame.type === "snapshot") frame.mtime_ns = null;
+    await socket.drain();
+    const named = { saved: writer().saved, version: writer().authorityVersion ?? null, token: writer().savedMtimeNs ?? null };
+    authority.closed = true;
+    socket.inbound.push({ type: "closed", reason: "reset" });
+    await socket.drain();
+    append(view, "!"); await micro();
+    await saveTab(writer());
+    const call = vi.mocked(api.write).mock.calls.at(-1)!;
+    expect({ asked, named, createOnly: call[7] ?? false, body: call[1] }).toEqual({
+      asked: true, named: { saved: "hello", version: 0, token: null }, createOnly: true, body: "hello!",
     });
   });
 });
