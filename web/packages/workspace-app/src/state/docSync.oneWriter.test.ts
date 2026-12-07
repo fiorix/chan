@@ -3502,13 +3502,11 @@ describe("a push on the wire when its session is released", () => {
     });
   });
 
-  test.each(AFTER)("the push's stale answer over another writer's same edit, Overwrite over equal texts, the server's write, then another writer's edit heard, the socket lost, %s, and a save held: a release says %s", async (_how, _says, typed, line) => {
+  test.each(AFTER)("the push's stale answer over another writer's edit, which that writer then makes the tab's, Overwrite over equal texts, the server's write, then another writer's edit heard, the socket lost, %s, and a save held: a release says %s", async (_how, _says, typed, line) => {
     const f = await setup();
     append(f.view, "!"); await micro();
     await remountView(f);
-    await anotherWritersEditHeard(f);
-    f.authority.process(f.socket);
-    await f.socket.drain();
+    await askedThenMadeEqual(f);
     expect({ choice: f.session.firstAttachChoicePending(), editor: text(f.view) }).toEqual({ choice: true, editor: "hello!" });
     expect(f.session.chooseFirstAttach("overwrite")).toBe(true);
     f.authority.flush();
@@ -4459,6 +4457,23 @@ async function closedByServer(f: Fixture) {
 function unmount(f: Fixture) {
   f.view.destroy(); editors.splice(editors.indexOf(f.view), 1);
 }
+/// "!" on the wire with no editor's collab carrying it: another writer's "?"
+/// taken first and heard, and the stale answer of "!", so the session asks;
+/// then that writer turns its "?" into "!", so the question stands over a
+/// tab whose text is the server's.
+async function askedThenMadeEqual(f: Fixture) {
+  append(f.observer, "?"); await micro();
+  f.authority.process(f.observerSocket);
+  await f.observerSocket.drain(); await f.socket.drain();
+  f.authority.process(f.socket);
+  await f.socket.drain();
+  expect({ choice: f.session.firstAttachChoicePending(), stale: f.authority.refused.length }).toEqual({ choice: true, stale: 1 });
+  f.observer.dispatch({ changes: { from: 5, to: 6, insert: "!" } }); await micro();
+  f.authority.process(f.observerSocket);
+  await f.observerSocket.drain(); await f.socket.drain();
+  expect({ server: f.authority.text.toString(), tab: writer().content, choice: f.session.firstAttachChoicePending() })
+    .toEqual({ server: "hello!", tab: "hello!", choice: true });
+}
 
 describe("a base named across another server object", () => {
   /// Y typed, taken and written by the first server object; the socket lost,
@@ -4930,23 +4945,20 @@ describe("the save line of a held save says what is true", () => {
     });
   });
 
-  /// "!" typed and on its way, the editor remounted, another writer's same
-  /// "!" heard first and the push answered stale: the session asks over equal
-  /// texts, and Overwrite sends nothing.
+  /// "!" typed and on its way, the editor remounted, another writer's "?"
+  /// heard first and the push answered stale, so the session asks, and that
+  /// writer's "?" then made "!": the question stands over equal texts, and
+  /// Overwrite sends nothing.
   async function overwrittenOverEqualTexts(f: Fixture) {
     append(f.view, "!"); await micro();
     await remountView(f);
-    append(f.observer, "!"); await micro();
-    f.authority.process(f.observerSocket);
-    await f.observerSocket.drain(); await f.socket.drain();
-    f.authority.process(f.socket);
-    await f.socket.drain();
+    await askedThenMadeEqual(f);
     expect({ choice: f.session.firstAttachChoicePending(), editor: text(f.view) }).toEqual({ choice: true, editor: "hello!" });
     expect(f.session.chooseFirstAttach("overwrite")).toBe(true);
     expect(f.socket.pushes()).toHaveLength(1);
   }
 
-  test("the push's stale answer over another writer's same edit, Overwrite over equal texts, then a release before the server's write: the line says the server has not confirmed writing the document, not that it did not take the edits", async () => {
+  test("the push's stale answer over another writer's edit, which that writer then makes the tab's, Overwrite over equal texts, then a release before the server's write: the line says the server has not confirmed writing the document, not that it did not take the edits", async () => {
     const f = await setup();
     await overwrittenOverEqualTexts(f);
     releaseDocSession("writer", { immediate: true });
@@ -4955,7 +4967,7 @@ describe("the save line of a held save says what is true", () => {
     });
   });
 
-  test("the push's stale answer over another writer's same edit, Overwrite over equal texts, then the socket lost, Z typed and a release: the line says the server has not confirmed Z, not that it did not take the edits Overwrite left behind", async () => {
+  test("the push's stale answer over another writer's edit, which that writer then makes the tab's, Overwrite over equal texts, then the socket lost, Z typed and a release: the line says the server has not confirmed Z, not that it did not take the edits Overwrite left behind", async () => {
     const f = await setup();
     await overwrittenOverEqualTexts(f);
     f.authority.lose(f.socket); f.socket.drop();
@@ -6184,9 +6196,11 @@ describe("the choices, the attach and the end with no editor carrying the text",
     });
   });
 
-  test("\"!\" on the wire and the editor unmounted with none in its place, another writer's same \"!\" heard and the push's stale answer, then Overwrite over equal texts, Z typed with the socket lost, and a release: the line says the server has not confirmed Z, not that it did not take the edits Overwrite left behind", async () => {
+  test("\"!\" on the wire and the editor unmounted with none in its place, another writer's \"?\" heard and the push's stale answer, that writer's \"?\" then made \"!\", then Overwrite over equal texts, Z typed with the socket lost, and a release: the line says the server has not confirmed Z, not that it did not take the edits Overwrite left behind", async () => {
     const f = await setup();
-    await askedWhileUnbound(f, "!", "!");
+    append(f.view, "!"); await micro();
+    unmount(f);
+    await askedThenMadeEqual(f);
     expect(f.session.chooseFirstAttach("overwrite")).toBe(true);
     f.authority.lose(f.socket); f.socket.drop();
     writer().content = "hello!Z";
@@ -6267,6 +6281,561 @@ describe("the choices, the attach and the end with no editor carrying the text",
     await closing;
     expect({ asked, open: readTab("writer") !== undefined, writes, disk: f.authority.disk }).toEqual({
       asked: false, open: false, writes: [], disk: "from disk!",
+    });
+  });
+});
+
+/// The writer's copy in Hybrid Nav's draft: what the app shows while the mode
+/// is up, what an editor mounted then writes, and what the commit keeps. The
+/// layout's copy keeps the text it held when the mode was entered, and a
+/// cancel keeps that copy.
+function drafted(): FileTab {
+  const node = Object.values(activeLayout().nodes).find(n => n.kind === "leaf" && n.tabs.some(t => t.id === "writer"));
+  return (node?.kind === "leaf" ? node.tabs.find(t => t.id === "writer") : undefined) as FileTab;
+}
+
+describe("under Hybrid Nav the session reads and replaces the text the person sees", () => {
+  /// Hybrid Nav entered over the writer alone, attached at hello; another
+  /// writer's "!" taken and heard while the writer's editor carries the text,
+  /// so it lands in the draft's copy; where `typed`, the socket lost and Z
+  /// typed; then the editor swapped out, with none bound in its place yet.
+  async function swappedAfterAPeerEdit(f: Fixture, typed: boolean) {
+    releaseDocSession("observer", { immediate: true });
+    enterPaneMode();
+    f.authority.take("hello!");
+    await f.socket.drain();
+    if (typed) {
+      f.authority.lose(f.socket); f.socket.drop();
+      append(f.view, "Z"); await micro();
+    }
+    unmount(f);
+    expect({ draft: drafted().content, layout: writer().content, ...named() }).toEqual({
+      draft: typed ? "hello!Z" : "hello!", layout: "hello", saved: "hello!", version: 1, epoch: f.authority.epoch, mtime: "1000000000",
+    });
+  }
+  /// The other writer's "!" deleted again and the deletion written, heard on
+  /// the writer's socket, or on its redial where `typed` lost that socket.
+  async function deletedAndWritten(f: Fixture, typed: boolean) {
+    f.authority.take("hello");
+    f.authority.flush();
+    if (typed) {
+      await vi.advanceTimersByTimeAsync(500);
+      await redial(f);
+    } else {
+      await f.socket.drain();
+    }
+    expect({ server: f.authority.text.toString(), disk: f.authority.disk, version: f.authority.version, mtime: f.authority.mtimeNs })
+      .toEqual({ server: "hello", disk: "hello", version: 2, mtime: "2000000000" });
+  }
+  const ENDS: [name: string, end: (f: Fixture) => Promise<void>][] = [
+    ["the server's closed frame", closedByServer],
+    ["a release", async () => { releaseDocSession("writer", { immediate: true }); }],
+  ];
+
+  test.each(ENDS)("another writer's edit taken in the draft's copy, the editor swapped out, that edit deleted again and written, then %s and the commit: the tab names the text its own descends from, so its save meets the deletion as a conflict, both texts kept", async (_how, end) => {
+    const f = await setup();
+    await swappedAfterAPeerEdit(f, false);
+    await deletedAndWritten(f, false);
+    await end(f);
+    const ended = named();
+    commitPaneMode();
+    const committed = { tab: writer().content, unsaved: isDirty(writer()) };
+    await save();
+    expect({ ended, committed, saved: met(f) }).toEqual({
+      ended: { saved: "hello!", version: 1, epoch: f.authority.epoch, mtime: "1000000000" },
+      committed: { tab: "hello!", unsaved: false },
+      saved: { dialog: true, tab: "hello!", unsaved: false, server: "hello", disk: "hello", writes: ["hello!"] },
+    });
+  });
+
+  test.each(ENDS)("another writer's edit taken in the draft's copy, the socket lost, Z typed and the editor swapped out, that edit deleted again, written and heard on the redial, then %s and the commit: the tab names the text its own descends from, so its save meets the deletion as a conflict, both texts kept", async (_how, end) => {
+    const f = await setup();
+    await swappedAfterAPeerEdit(f, true);
+    await deletedAndWritten(f, true);
+    await end(f);
+    const ended = named();
+    commitPaneMode();
+    await save();
+    expect({ ended, saved: met(f) }).toEqual({
+      ended: { saved: "hello!", version: 1, epoch: f.authority.epoch, mtime: "1000000000" },
+      saved: { dialog: true, tab: "hello!Z", unsaved: true, server: "hello", disk: "hello", writes: ["hello!Z"] },
+    });
+  });
+
+  test("another writer's edit taken in the draft's copy, the editor swapped out and that edit deleted again, then a release, the commit and a session that takes the tab again: the tab holds nothing of its own past the deletion, so it takes the server's text with nothing asked or sent", async () => {
+    const f = await setup();
+    await swappedAfterAPeerEdit(f, false);
+    f.authority.take("hello");
+    await f.socket.drain();
+    releaseDocSession("writer", { immediate: true });
+    commitPaneMode();
+    f.session = acquireDocSession(writer())!;
+    f.socket = last();
+    f.view = mount(writer(), f.session); await micro();
+    f.authority.attach(f.socket); await f.socket.drain();
+    await f.authority.settle();
+    expect({ choice: f.session.firstAttachChoicePending(), editor: text(f.view), pushes: f.socket.pushes().length,
+      server: f.authority.text.toString(), ...clean() }).toEqual({
+      choice: false, editor: "hello", pushes: 0, server: "hello", line: null, unsaved: false, mark: false, pushUnanswered: false, state: "attached",
+    });
+  });
+
+  test.each(ENDS)("another writer's edit taken in the draft's copy, the editor swapped out, that edit deleted, made again and written, then %s and the mode cancelled: the layout's copy keeps the text the mode was entered with and no newer base than the draft's, so its save meets the other writer's edit as a conflict", async (_how, end) => {
+    const f = await setup();
+    await swappedAfterAPeerEdit(f, false);
+    f.authority.take("hello");
+    f.authority.take("hello!");
+    f.authority.flush();
+    await f.socket.drain();
+    await end(f);
+    const ended = named();
+    cancelPaneMode();
+    await save();
+    expect({ ended, saved: met(f) }).toEqual({
+      ended: { saved: "hello!", version: 1, epoch: f.authority.epoch, mtime: "1000000000" },
+      saved: { dialog: true, tab: "hello", unsaved: true, server: "hello!", disk: "hello!", writes: ["hello"] },
+    });
+  });
+
+  /// Hybrid Nav entered, Y typed in the draft's copy, taken and not written,
+  /// the editor swapped out, the socket lost and the server's object built
+  /// again from the file without Y: the redial's snapshot of hello comes
+  /// while no editor carries the tab's text.
+  async function rebuiltWithoutYInTheDraft(f: Fixture) {
+    releaseDocSession("observer", { immediate: true });
+    enterPaneMode();
+    await confirmed(f, "Y");
+    unmount(f);
+    f.authority.lose(f.socket); f.socket.drop();
+    f.authority = f.authority.replacedBy("hello");
+    server = f.authority;
+    await vi.advanceTimersByTimeAsync(500);
+    await redial(f);
+    expect({ draft: drafted().content, layout: writer().content }).toEqual({ draft: "helloY", layout: "hello" });
+  }
+
+  test("Y typed in the draft's copy, taken and not written, the editor swapped out, the socket lost and the server's object built again from the file without Y, then the commit: the tab keeps Y and reads unsaved, and a close asks", async () => {
+    const f = await setup();
+    await rebuiltWithoutYInTheDraft(f);
+    const asked = { choice: f.session.firstAttachChoicePending(), reason: writer().doc?.choiceReason ?? null };
+    commitPaneMode();
+    const committed = { tab: writer().content, unsaved: isDirty(writer()), mark: writer().unresolvedLiveSave === true };
+    const closing = closeTab("pane-test", "writer");
+    await vi.advanceTimersByTimeAsync(DOC_FLUSH_TIMEOUT_MS + SETTLE_MS);
+    const closeAsked = confirmState.open;
+    resolveConfirm(false);
+    await closing;
+    expect({ asked, committed, closeAsked, open: readTab("writer") !== undefined, writes, disk: f.authority.disk }).toEqual({
+      asked: { choice: true, reason: "first_attach" }, committed: { tab: "helloY", unsaved: true, mark: true },
+      closeAsked: true, open: true, writes: [], disk: "hello",
+    });
+  });
+
+  test("the same, then Use server text chosen before an editor binds, and the commit: the tab shows the new object's text and reads saved", async () => {
+    const f = await setup();
+    await rebuiltWithoutYInTheDraft(f);
+    expect(f.session.chooseFirstAttach("reload")).toBe(true);
+    const chosen = { draft: drafted().content, layout: writer().content };
+    commitPaneMode();
+    expect({ chosen, tab: writer().content, ...clean() }).toEqual({
+      chosen: { draft: "hello", layout: "hello" }, tab: "hello",
+      line: null, unsaved: false, mark: false, pushUnanswered: false, state: "attached",
+    });
+  });
+
+  /// Hybrid Nav entered over the writer alone, the socket lost, Z typed in the
+  /// draft's copy, and the editor swapped out with none bound in its place: Z
+  /// is in the draft's copy alone, and nothing has carried it to the server.
+  async function typedThenSwapped(f: Fixture) {
+    releaseDocSession("observer", { immediate: true });
+    enterPaneMode();
+    f.authority.lose(f.socket); f.socket.drop();
+    append(f.view, "Z"); await micro();
+    unmount(f);
+    expect({ draft: drafted().content, layout: writer().content }).toEqual({ draft: "helloZ", layout: "hello" });
+  }
+
+  test("Z typed in the draft's copy while the socket was down and the editor swapped out, then the redial and a save: Z counts as unflushed, the save is held waiting for an editor, and an editor bound to the draft's copy sends Z once and the server's write ends the mark", async () => {
+    const f = await setup();
+    await typedThenSwapped(f);
+    await vi.advanceTimersByTimeAsync(500);
+    await redial(f);
+    const unflushed = isDocUnflushed("writer");
+    await save(drafted());
+    const held = { line: writer().saveError ?? null, mark: writer().unresolvedLiveSave === true, writes: [...writes] };
+    f.view = mount(drafted(), f.session); await micro();
+    await f.authority.settle();
+    commitPaneMode();
+    expect({ unflushed, held, pushes: f.socket.pushes().length, server: f.authority.text.toString(), disk: f.authority.disk,
+      editor: text(f.view), ...clean() }).toEqual({
+      unflushed: true, held: { line: SENTENCES.waitingForEditor, mark: true, writes: [] },
+      pushes: 1, server: "helloZ", disk: "helloZ", editor: "helloZ",
+      line: null, unsaved: false, mark: false, pushUnanswered: false, state: "attached",
+    });
+  });
+
+  test("Z typed in the draft's copy while the socket was down and the editor swapped out, a save held and a release, then the commit: the tab stays unsaved, and the line says the server has not confirmed Z", async () => {
+    const f = await setup();
+    await typedThenSwapped(f);
+    await save(drafted());
+    const waited = { line: writer().saveError ?? null, mark: writer().unresolvedLiveSave === true };
+    releaseDocSession("writer", { immediate: true });
+    commitPaneMode();
+    expect({ waited, tab: writer().content, ...kept(), mark: writer().unresolvedLiveSave === true }).toEqual({
+      waited: { line: SENTENCES.disconnected, mark: true },
+      tab: "helloZ", line: SENTENCES.stoppedUnpushed, unsaved: true, pushUnanswered: false, held: false, mark: true,
+    });
+  });
+
+  test("another writer's edit taken in the draft's copy, then the editor remounted on that copy by a swap: the editor attaches with nothing asked or sent, and what is typed next goes out once", async () => {
+    const f = await setup();
+    enterPaneMode();
+    append(f.observer, "!"); await micro();
+    f.authority.process(f.observerSocket);
+    await f.observerSocket.drain(); await f.socket.drain();
+    f.view.destroy(); editors.splice(editors.indexOf(f.view), 1);
+    f.view = mount(drafted(), f.session); await micro();
+    const bound = { choice: f.session.firstAttachChoicePending(), pushes: f.socket.pushes().length };
+    append(f.view, "X"); await micro();
+    await f.authority.settle();
+    commitPaneMode();
+    expect({ bound, pushes: f.socket.pushes().length, ...clean() }).toEqual({
+      bound: { choice: false, pushes: 0 }, pushes: 1, line: null, unsaved: false, mark: false, pushUnanswered: false, state: "attached",
+    });
+    converged(f, "hello!X");
+  });
+
+  test("Hybrid Nav entered over a tab with no session yet, which gets one, and Y typed in the draft's editor before the first snapshot: the snapshot takes Y as the tab's own edit, which goes out once", async () => {
+    resetLayout([fileTab({ id: "writer", mode: "source", content: "hello", saved: "hello" })]);
+    enterPaneMode();
+    const authority = new Authority("hello");
+    server = authority;
+    const session = acquireDocSession(drafted())!;
+    const socket = last();
+    const view = mount(drafted(), session); await micro();
+    append(view, "Y"); await micro();
+    authority.attach(socket); await socket.drain();
+    await authority.settle();
+    commitPaneMode();
+    expect({ choice: session.firstAttachChoicePending(), pushes: socket.pushes().length, editor: text(view),
+      server: authority.text.toString(), disk: authority.disk, ...clean() }).toEqual({
+      choice: false, pushes: 1, editor: "helloY", server: "helloY", disk: "helloY",
+      line: null, unsaved: false, mark: false, pushUnanswered: false, state: "attached",
+    });
+  });
+
+  test("Hybrid Nav entered over a tab with no session yet and no editor bound, whose first snapshot holds another writer's edit: the draft's copy takes the server's text, a save then waits for the server's write and not for an editor, and an editor bound to it sends nothing", async () => {
+    resetLayout([fileTab({ id: "writer", mode: "source", content: "hello", saved: "hello" })]);
+    enterPaneMode();
+    const authority = new Authority("hello");
+    authority.take("hello!");
+    server = authority;
+    const session = acquireDocSession(drafted())!;
+    const socket = last();
+    await micro();
+    authority.attach(socket); await socket.drain();
+    const judged = { draft: drafted().content, layout: writer().content };
+    const saving = saveTab(drafted());
+    await micro();
+    const waiting = { line: writer().saveError ?? null, mark: writer().unresolvedLiveSave === true };
+    authority.flush(); await socket.drain();
+    await vi.advanceTimersByTimeAsync(DOC_FLUSH_TIMEOUT_MS + SETTLE_MS);
+    await saving;
+    const saved = { line: writer().saveError ?? null, mark: writer().unresolvedLiveSave === true, writes: [...writes] };
+    const view = mount(drafted(), session); await micro();
+    await authority.settle();
+    commitPaneMode();
+    expect({ judged, waiting, saved, editor: text(view), pushes: socket.pushes().length, server: authority.text.toString(),
+      ...clean() }).toEqual({
+      judged: { draft: "hello!", layout: "hello" }, waiting: { line: null, mark: false }, saved: { line: null, mark: false, writes: [] },
+      editor: "hello!", pushes: 0, server: "hello!",
+      line: null, unsaved: false, mark: false, pushUnanswered: false, state: "attached",
+    });
+  });
+
+  test("Y typed while the socket was down, then a redial that meets the server's object built again with another writer's text: the session holds the editor's text and asks, leaving the layout's copy as it was, so the commit raises no change from outside", async () => {
+    const f = await setup();
+    releaseDocSession("observer", { immediate: true });
+    enterPaneMode();
+    f.authority.lose(f.socket); f.socket.drop();
+    append(f.view, "Y"); await micro();
+    f.authority = f.authority.replacedBy("hello!");
+    server = f.authority;
+    await vi.advanceTimersByTimeAsync(500);
+    await redial(f);
+    const asked = { choice: f.session.firstAttachChoicePending(), draft: drafted().content, layout: writer().content };
+    commitPaneMode();
+    expect({ asked, committed: { tab: writer().content, external: writer().externalChange === true,
+      mark: writer().unresolvedLiveSave === true } }).toEqual({
+      asked: { choice: true, draft: "helloY", layout: "hello" },
+      committed: { tab: "helloY", external: false, mark: true },
+    });
+  });
+});
+
+describe("the save line after a push's answer and while a socket connects", () => {
+  test("Y on the wire and the editor unmounted with none in its place, another writer's edit heard and written, a reload over the unchanged file whose snapshot on Y's socket asks, then Overwrite chosen and a save refused for want of an editor before Y's stale answer: the line says the server is being checked while Y flies, and waits for the editor once Y is answered", async () => {
+    const f = await setup();
+    append(f.view, "Y"); await micro();
+    unmount(f);
+    append(f.observer, "!"); await micro();
+    f.authority.process(f.observerSocket);
+    await f.observerSocket.drain(); await f.socket.drain();
+    f.authority.flush(); await f.observerSocket.drain(); await f.socket.drain();
+    f.authority.reloadUnchanged();
+    await f.observerSocket.drain(); await f.socket.drain();
+    expect(f.session.firstAttachChoicePending()).toBe(true);
+    expect(f.session.chooseFirstAttach("overwrite")).toBe(true);
+    await saveTab(writer());
+    const whileFlying = writer().saveError ?? null;
+    f.authority.process(f.socket); await f.socket.drain();
+    expect({ whileFlying, answered: writer().saveError ?? null, stale: f.authority.refused.length,
+      mark: writer().unresolvedLiveSave === true }).toEqual({
+      whileFlying: SENTENCES.checking, answered: SENTENCES.waitingForEditor, stale: 1, mark: true,
+    });
+  });
+
+  /// Y sent, its socket lost while the server still holds Y unread, and the
+  /// redial's snapshot at Y's base, after which the editor sends Y again
+  /// unless the tab is read-only; then the server reads Y from the lost
+  /// socket, where it lands, and echoes it on the new socket.
+  async function landedLate(f: Fixture, readOnly: boolean) {
+    releaseDocSession("observer", { immediate: true });
+    append(f.view, "Y"); await micro();
+    const lost = f.socket;
+    lost.drop();
+    if (readOnly) writer().readMode = true;
+    await vi.advanceTimersByTimeAsync(500);
+    await redial(f);
+    const resent = f.socket.pushes().length;
+    f.authority.process(lost);
+    await f.socket.drain();
+    expect({ resent, server: f.authority.text.toString(), editor: text(f.view) })
+      .toEqual({ resent: readOnly ? 0 : 1, server: "helloY", editor: "helloY" });
+  }
+
+  test("Y landing late from its lost socket and echoed on the new one, the resend answered stale, then the socket lost, Z typed, a save held and a release: the line says the server has not confirmed Z, not that it did not take sent edits", async () => {
+    const f = await setup();
+    await landedLate(f, false);
+    f.authority.process(f.socket); await f.socket.drain();
+    f.authority.lose(f.socket); f.socket.drop();
+    append(f.view, "Z"); await micro();
+    await save();
+    releaseDocSession("writer", { immediate: true });
+    expect({ stale: f.authority.refused.length, tab: writer().content, ...kept() }).toEqual({
+      stale: 1, tab: "helloYZ", line: SENTENCES.stoppedUnpushed, unsaved: true, pushUnanswered: false, held: false,
+    });
+  });
+
+  test("the same with the tab made read-only, so Y is not sent again, then Z typed, a reload over the unchanged file on the new socket after Y landed, and a release: the snapshot settles a batch whose echo came under text past its own, so the line says the server has not confirmed Z", async () => {
+    const f = await setup();
+    await landedLate(f, true);
+    append(f.view, "Z"); await micro();
+    f.authority.flush(); await f.socket.drain();
+    f.authority.reloadUnchanged(); await f.socket.drain();
+    releaseDocSession("writer", { immediate: true });
+    expect({ pushes: sockets.flatMap(s => s.pushes()).length, tab: writer().content, ...kept() }).toEqual({
+      pushes: 1, tab: "helloYZ", line: SENTENCES.stoppedUnpushed, unsaved: true, pushUnanswered: false, held: false,
+    });
+  });
+
+  test.each([
+    ["holds text it has not written", "prior bytes"],
+    ["has written its text", "hello"],
+  ] as const)("against a server of the previous release whose session %s, a save refused while the tab's text waits for an editor, then the socket lost and a redial still connecting: the line says the page is reconnecting", async (_how, disk) => {
+    resetLayout([fileTab({ id: "writer", mode: "source", content: "hello!", saved: "hello" })]);
+    const authority = new Authority("hello", 0, false);
+    authority.disk = disk;
+    server = authority;
+    const session = acquireDocSession(writer())!;
+    const socket = last();
+    await micro();
+    authority.attach(socket); await socket.drain();
+    expect(session.waitingForEditorAttach()).toBe(true);
+    socket.drop();
+    await saveTab(writer());
+    const refused = writer().saveError ?? null;
+    await vi.advanceTimersByTimeAsync(500);
+    expect({ refused, connecting: last() !== socket && last().readyState === 0, line: writer().saveError ?? null,
+      mark: writer().unresolvedLiveSave === true }).toEqual({
+      refused: SENTENCES.disconnected, connecting: true, line: SENTENCES.disconnected, mark: true,
+    });
+  });
+
+  test("Y on the wire and the editor unmounted, Y refused as a change set that does not fit, the redial's snapshot without Y, then another writer's same Y heard and an editor mounted, the socket lost, Z typed, a save held and a release: the attach over the server's text leaves no edit unsent, so the line says the server has not confirmed Z", async () => {
+    const f = await setup();
+    releaseDocSession("observer", { immediate: true });
+    append(f.view, "Y"); await micro();
+    unmount(f);
+    f.socket.outbound.shift();
+    f.socket.inbound.push({ type: "error", reason: "bad-changeset", message: "the change set does not fit" });
+    await f.socket.drain();
+    await vi.advanceTimersByTimeAsync(500);
+    await redial(f);
+    f.authority.take("helloY");
+    await f.socket.drain();
+    f.view = mount(writer(), f.session); await micro();
+    const attached = { choice: f.session.firstAttachChoicePending(), editor: text(f.view), pushes: f.socket.pushes().length };
+    f.authority.lose(f.socket); f.socket.drop();
+    append(f.view, "Z"); await micro();
+    await save();
+    releaseDocSession("writer", { immediate: true });
+    expect({ attached, tab: writer().content, ...kept() }).toEqual({
+      attached: { choice: false, editor: "helloY", pushes: 0 },
+      tab: "helloYZ", line: SENTENCES.stoppedUnpushed, unsaved: true, pushUnanswered: false, held: false,
+    });
+  });
+
+  test("X taken and not written, Y refused as a change set that does not fit, the editor unmounted, another writer's same Y heard on the redial while no editor carries the tab's text, then the socket lost, Z typed, a save held and a release: the line says the server has not confirmed Z, not that it did not take sent edits", async () => {
+    const f = await setup();
+    releaseDocSession("observer", { immediate: true });
+    await confirmed(f, "X");
+    append(f.view, "Y"); await micro();
+    f.socket.outbound.shift();
+    f.socket.inbound.push({ type: "error", reason: "bad-changeset", message: "the change set does not fit" });
+    await f.socket.drain();
+    unmount(f);
+    f.authority.take("helloXY");
+    await vi.advanceTimersByTimeAsync(500);
+    await redial(f);
+    const adopted = { tab: writer().content, choice: f.session.firstAttachChoicePending(), pushes: f.socket.pushes().length };
+    f.authority.lose(f.socket); f.socket.drop();
+    writer().content = "helloXYZ";
+    await save();
+    releaseDocSession("writer", { immediate: true });
+    expect({ adopted, tab: writer().content, ...kept() }).toEqual({
+      adopted: { tab: "helloXY", choice: false, pushes: 0 },
+      tab: "helloXYZ", line: SENTENCES.stoppedUnpushed, unsaved: true, pushUnanswered: false, held: false,
+    });
+  });
+});
+
+describe("another writer's same edit leaves the tab nothing to ask", () => {
+  /// Y on the wire and the editor unmounted with none in its place, then
+  /// another writer's same Y taken first, heard and written: the tab, the
+  /// server and the file all hold helloY while Y waits for its answer.
+  async function sameEditWhileUnbound(f: Fixture) {
+    append(f.view, "Y"); await micro();
+    unmount(f);
+    append(f.observer, "Y"); await micro();
+    f.authority.process(f.observerSocket);
+    await f.observerSocket.drain(); await f.socket.drain();
+    f.authority.flush(); await f.observerSocket.drain(); await f.socket.drain();
+    expect({ tab: writer().content, server: f.authority.text.toString(), disk: f.authority.disk, stale: f.authority.refused.length })
+      .toEqual({ tab: "helloY", server: "helloY", disk: "helloY", stale: 0 });
+  }
+
+  test("Y on the wire and the editor unmounted, another writer's same Y heard and written, then a save whose wait ends in silence and the redial: nothing is asked, and the server's write ends the mark", async () => {
+    const f = await setup();
+    await sameEditWhileUnbound(f);
+    await save();
+    const held = { line: writer().saveError ?? null, mark: writer().unresolvedLiveSave === true };
+    f.authority.lose(f.socket);
+    await redial(f);
+    await f.authority.settle();
+    expect({ held, choice: f.session.firstAttachChoicePending(), writes, ...clean() }).toEqual({
+      held: { line: SENTENCES.timedOut, mark: true }, choice: false, writes: [],
+      line: null, unsaved: false, mark: false, pushUnanswered: false, state: "attached",
+    });
+  });
+
+  test("the same with Y's stale answer heard while the save waits: nothing is asked, and the save is answered with nothing written", async () => {
+    const f = await setup();
+    await sameEditWhileUnbound(f);
+    const saving = saveTab(writer());
+    await micro();
+    f.authority.process(f.socket); await f.socket.drain();
+    await vi.advanceTimersByTimeAsync(DOC_FLUSH_TIMEOUT_MS + SETTLE_MS);
+    await saving;
+    expect({ stale: f.authority.refused.length, choice: f.session.firstAttachChoicePending(), writes, ...clean() }).toEqual({
+      stale: 1, choice: false, writes: [], line: null, unsaved: false, mark: false, pushUnanswered: false, state: "attached",
+    });
+  });
+
+  test("the same, then the socket dropped before Y's answer: at the redial the tab reads saved, with nothing asked, before the server has answered it", async () => {
+    const f = await setup();
+    await sameEditWhileUnbound(f);
+    f.authority.lose(f.socket); f.socket.drop();
+    const dropped = { mark: writer().unresolvedLiveSave === true, pushUnanswered: writer().unresolvedLivePush === true };
+    await vi.advanceTimersByTimeAsync(500);
+    expect({ dropped, dialing: last() !== f.socket && last().readyState === 0, choice: f.session.firstAttachChoicePending(),
+      line: writer().saveError ?? null, unsaved: isDirty(writer()), mark: writer().unresolvedLiveSave === true,
+      pushUnanswered: writer().unresolvedLivePush === true }).toEqual({
+      dropped: { mark: true, pushUnanswered: true }, dialing: true, choice: false,
+      line: null, unsaved: false, mark: false, pushUnanswered: false,
+    });
+  });
+
+  test("Y on the wire and the editor unmounted, another writer's same Y heard and not yet written, then Y's stale answer, the socket lost, Z typed, a save held and a release: the line says the server has not confirmed Z, not that it did not take sent edits", async () => {
+    const f = await setup();
+    append(f.view, "Y"); await micro();
+    unmount(f);
+    append(f.observer, "Y"); await micro();
+    f.authority.process(f.observerSocket);
+    await f.observerSocket.drain(); await f.socket.drain();
+    f.authority.process(f.socket); await f.socket.drain();
+    const answered = { choice: f.session.firstAttachChoicePending(), stale: f.authority.refused.length };
+    f.authority.lose(f.socket); f.socket.drop();
+    writer().content = "helloYZ";
+    await save();
+    releaseDocSession("writer", { immediate: true });
+    expect({ answered, tab: writer().content, ...kept() }).toEqual({
+      answered: { choice: false, stale: 1 },
+      tab: "helloYZ", line: SENTENCES.stoppedUnpushed, unsaved: true, pushUnanswered: false, held: false,
+    });
+  });
+
+  test("Y on the wire under Hybrid Nav, in the draft's copy alone, the editor swapped out and another writer's same Y heard and written, then Y's stale answer and the commit: nothing is asked, and the tab reads saved", async () => {
+    const f = await setup();
+    enterPaneMode();
+    append(f.view, "Y"); await micro();
+    unmount(f);
+    append(f.observer, "Y"); await micro();
+    f.authority.process(f.observerSocket);
+    await f.observerSocket.drain(); await f.socket.drain();
+    f.authority.flush(); await f.observerSocket.drain(); await f.socket.drain();
+    f.authority.process(f.socket); await f.socket.drain();
+    const answered = { choice: f.session.firstAttachChoicePending(), stale: f.authority.refused.length,
+      draft: drafted().content, layout: writer().content };
+    commitPaneMode();
+    expect({ answered, tab: writer().content, ...clean() }).toEqual({
+      answered: { choice: false, stale: 1, draft: "helloY", layout: "hello" },
+      tab: "helloY", line: null, unsaved: false, mark: false, pushUnanswered: false, state: "attached",
+    });
+  });
+
+  test("\"!\" on the wire and the editor remounted, another writer's same \"!\" heard first and the push answered stale: nothing is asked, and the remounted editor attaches with nothing to send", async () => {
+    const f = await setup();
+    append(f.view, "!"); await micro();
+    await remountView(f);
+    append(f.observer, "!"); await micro();
+    f.authority.process(f.observerSocket);
+    await f.observerSocket.drain(); await f.socket.drain();
+    f.authority.process(f.socket); await f.socket.drain();
+    await f.authority.settle();
+    expect({ choice: f.session.firstAttachChoicePending(), stale: f.authority.refused.length, pushes: f.socket.pushes().length,
+      ...clean() }).toEqual({
+      choice: false, stale: 1, pushes: 1, line: null, unsaved: false, mark: false, pushUnanswered: false, state: "attached",
+    });
+    converged(f, "hello!");
+  });
+});
+
+describe("the unbound hold's question, pinned where a reviewer's mutant survived", () => {
+  test("Y taken and not written, another writer's edit refused by the editor, the editor unmounted with that update not taken in, and the server's object built again from the file without Y: the unbind proved no base, so the session asks whether to combine", async () => {
+    const f = await setup();
+    releaseDocSession("observer", { immediate: true });
+    await confirmed(f, "Y");
+    const refused = refuseNextRemoteUpdate(f.view);
+    f.authority.take("helloY!");
+    await f.socket.drain();
+    unmount(f);
+    f.authority = f.authority.replacedBy("hello");
+    server = f.authority;
+    await redial(f);
+    expect({ refused: refused(), choice: f.session.firstAttachChoicePending(), reason: writer().doc?.choiceReason ?? null,
+      tab: writer().content, saved: writer().saved ?? null, mark: writer().unresolvedLiveSave === true }).toEqual({
+      refused: true, choice: true, reason: "combine", tab: "helloY", saved: "helloY", mark: true,
     });
   });
 });

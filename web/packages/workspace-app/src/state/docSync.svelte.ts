@@ -83,6 +83,8 @@ import { isEditableText, isExcalidraw } from "./fileTypes";
 import { readStorageFlag } from "./storage";
 import { windowCaps } from "./windowCaps";
 import {
+  activeLayout,
+  allPaneTabs,
   liveFileTabById,
   conflictDialog,
   dismissConflict,
@@ -495,6 +497,22 @@ export class DocSession {
     return liveFileTabById(this.tabId) ?? this.boundTab;
   }
 
+  /// The copy of the tab whose text the person sees, which the editor bound
+  /// to this session writes: `tab` itself, except while Hybrid Nav is up.
+  /// The app then shows the draft's copy, the editors write their text into
+  /// it, and the commit keeps it, while the layout's copy keeps the text it
+  /// held when the mode was entered. The session reads and replaces the
+  /// tab's text here, and mirrors everything else (the marks, the save line,
+  /// the base the tab names) onto `tab`, which the commit carries onto the
+  /// draft's copy.
+  private get shownTab(): FileTab {
+    for (const node of Object.values(activeLayout().nodes)) {
+      if (node.kind !== "leaf") continue;
+      for (const t of allPaneTabs(node)) if (t.kind === "file" && t.id === this.tabId) return t;
+    }
+    return this.tab;
+  }
+
   private status: DocSyncStatus = "connecting";
   private ws: WebSocket | null = null;
   private sawFrameOnSocket = false;
@@ -708,7 +726,7 @@ export class DocSession {
     if (this.view && this.collabInstalled) {
       return sendableUpdates(this.view.state).length > 0;
     }
-    return lf(this.tab.content) !== (this.haveSnapshot ? this.shadowText.toString() : lf(this.tab.saved ?? ""));
+    return lf(this.shownTab.content) !== (this.haveSnapshot ? this.shadowText.toString() : lf(this.tab.saved ?? ""));
   }
 
   /// A first snapshot can arrive between editor mounts. Until collab is
@@ -718,7 +736,7 @@ export class DocSession {
   /// save waits for it as any save does.
   waitingForEditorAttach(): boolean {
     return this.firstAttachBase !== null && !this.collabInstalled && !this.awaitingInitialSnapshot &&
-      lf(this.tab.content) !== this.shadowText.toString();
+      lf(this.shownTab.content) !== this.shadowText.toString();
   }
 
   peers(): number {
@@ -887,19 +905,19 @@ export class DocSession {
   /// since) and that text is the text the tab shows, so nothing typed since
   /// is unconfirmed; no push is in doubt, no choice is open, and the saved
   /// text did not come to this session in doubt. The text shown is the
-  /// editor's where collab is installed on one, since a Hybrid Nav draft's
-  /// editor writes the draft's copy of the tab and not the layout's, and
-  /// the tab's otherwise. Before the session's first snapshot the server has
-  /// said nothing of its own, so nothing is known written: the tab's saved
-  /// text is what the files route or an earlier session left there, which
-  /// may be text the server took and has not written. A save is answered
-  /// `flushed` only where this holds.
+  /// editor's where collab is installed on one, and otherwise the text of
+  /// the copy the person sees (`shownTab`), which under Hybrid Nav is the
+  /// draft's and not the layout's. Before the session's first snapshot the
+  /// server has said nothing of its own, so nothing is known written: the
+  /// tab's saved text is what the files route or an earlier session left
+  /// there, which may be text the server took and has not written. A save
+  /// is answered `flushed` only where this holds.
   private textKnownWritten(): boolean {
     if (!this.haveSnapshot) return false;
     if (this.savedTextInDoubt || this.firstAttachChoice) return false;
     if (this.pushOutcomeUnresolved || this.tab.unresolvedLivePush === true) return false;
     if (this.serverDirty || this.flushError !== null || this.shadowConflicted || this.answerTimedOut) return false;
-    const shown = this.view && this.collabInstalled ? this.view.state.doc.toString() : lf(this.tab.content);
+    const shown = this.view && this.collabInstalled ? this.view.state.doc.toString() : lf(this.shownTab.content);
     return shown === this.shadowText.toString();
   }
 
@@ -958,7 +976,7 @@ export class DocSession {
   /// the server answered the last sent edits stale or refused them, or, as
   /// far as the page knows, no push the server took carried them.
   private endedUnconfirmedReason(): string {
-    if (lf(this.tab.content) === lf(this.tab.saved ?? "")) return DOC_SAVE_SENTENCES.stoppedUnwritten;
+    if (lf(this.shownTab.content) === lf(this.tab.saved ?? "")) return DOC_SAVE_SENTENCES.stoppedUnwritten;
     return this.endForgotUnsent ? DOC_SAVE_SENTENCES.stoppedUnsent : DOC_SAVE_SENTENCES.stoppedUnpushed;
   }
 
@@ -1007,7 +1025,12 @@ export class DocSession {
   /// ended keeps no base, so a later end (a release after a stop) names
   /// nothing over the classic save's tokens. Where that text is the server's
   /// text already, it holds nothing of its own past the shadow, and the tab
-  /// names the shadow, as a bind over it would.
+  /// names the shadow, as a bind over it would. Under Hybrid Nav that holds
+  /// only where both copies of the tab show the server's text: the base is
+  /// named on the layout's copy, which the commit carries to the draft's and
+  /// a cancel keeps under the text the mode was entered with, so naming the
+  /// shadow over either copy's older text would let its save replace what
+  /// another writer did since.
   private endSession(): void {
     const standing = this.standingReason();
     this.settleMarkAtEnd();
@@ -1018,7 +1041,8 @@ export class DocSession {
     this.attachQueued = false;
     this.settleAnsweredBatchAtEnd();
     if (this.unboundBase !== null) {
-      const isShadow = this.haveSnapshot && lf(this.tab.content) === this.shadowText.toString();
+      const shadow = this.shadowText.toString();
+      const isShadow = this.haveSnapshot && lf(this.shownTab.content) === shadow && lf(this.tab.content) === shadow;
       this.nameBase(isShadow ? this.shadowBase() : this.unboundBase);
       this.unboundBase = null;
     }
@@ -1322,7 +1346,7 @@ export class DocSession {
       }
     }
     const base = this.firstAttachBase!;
-    const buffer = lf(this.tab.content);
+    const buffer = lf(this.shownTab.content);
     const authority = this.shadowText.toString();
     const hold = this.firstAttachMustHold ||
       (this.firstAttachUnknownPush && buffer !== authority) ||
@@ -1347,7 +1371,7 @@ export class DocSession {
     if (buffer === authority || buffer === base) {
       this.firstAttachBase = authority;
       if (!this.view || this.view.state.doc.toString() !== buffer) {
-        this.tab.content = authority;
+        this.shownTab.content = authority;
       }
       this.mirror();
       return "adopt";
@@ -1400,7 +1424,7 @@ export class DocSession {
     const view = this.view;
     const before = view.state;
     const D = view.state.doc.toString();
-    if (!this.collabInstalled && D !== lf(this.tab.content) && !discardViewInput) {
+    if (!this.collabInstalled && D !== lf(this.shownTab.content) && !discardViewInput) {
       // Editor doc has not caught up to the buffer yet (mounted mid
       // load); attach on the fill's update instead of pushing a bogus
       // whole-doc delete at the authority.
@@ -1628,7 +1652,7 @@ export class DocSession {
     // The editor's text is the tab's where collab carries it or the attach
     // found it holding the tab's text. A bound editor still queued for its
     // attach may not have filled with that text yet, and the tab's stands.
-    if (this.view && (this.collabInstalled || !this.attachQueued)) this.tab.content = this.view.state.doc.toString();
+    if (this.view && (this.collabInstalled || !this.attachQueued)) this.shownTab.content = this.view.state.doc.toString();
     if (this.collabInstalled && this.view && this.slot) {
       this.view.dispatch({ effects: this.slot.reconfigure([]) });
       this.collabInstalled = false;
@@ -1662,17 +1686,29 @@ export class DocSession {
   /// A choice open over the text names the base and goes on asking. Otherwise
   /// the shadow is the base the text descends from, recorded and named as one
   /// an unbind proves (`unboundBase`): a bound editor attaches over it, and
-  /// one still filling, or the next to bind, is judged against it.
+  /// one still filling, or the next to bind, is judged against it. So it is,
+  /// whatever the base, where the text is the server's text already, as
+  /// after another writer made the same edit: the tab holds nothing of its
+  /// own past it, no edit is left unsent, and its mark ends where that text
+  /// is known written.
   private attachAfterBatch(batch: SentBatch | null): void {
     if (!batch || this.collabInstalled) return;
     const base = remountBase(batch);
-    if (base !== null && base.version === this.shadowVersion && this.staleLatch === null) {
+    // The text that waited, read as a hold reads it: an editor still queued
+    // for its attach may not have filled yet, and the tab's text stands.
+    const local = this.view && !this.attachQueued ? this.view.state.doc.toString() : lf(this.shownTab.content);
+    const isShadow = local === this.shadowText.toString();
+    if (isShadow || (base !== null && base.version === this.shadowVersion && this.staleLatch === null)) {
       if (this.firstAttachChoice) {
         this.nameDescentBase(batch);
         return;
       }
       this.unboundBase = { ...this.shadowBase(), proved: true };
       this.nameBase(this.unboundBase);
+      if (isShadow) {
+        this.endForgotUnsent = false;
+        this.endMarkWhereWritten();
+      }
       if (!this.view || batch.slot === this.slot) return;
       this.tryAttach(textChange(this.shadowText.toString(), this.view.state.doc.toString()));
       return;
@@ -2027,14 +2063,18 @@ export class DocSession {
         return;
       case "push-stale":
         if (this.ws === null || this.pushSocket !== this.ws) return;
-        // A batch a snapshot already settled leaves this answer nothing to
-        // say of the tab's text.
-        if (this.batch !== null) this.endForgotUnsent = true;
+        // A batch a snapshot already settled, or one whose own echo came and
+        // so landed, leaves this answer nothing to say of the tab's text.
+        if (this.batch !== null && !this.batch.echoed) this.endForgotUnsent = true;
         // The latch is set before the settle, so nothing the settle attaches
         // pushes, or attaches against a shadow the named version passes.
         this.staleLatch = this.shadowVersion < f.version ? f.version : null;
         this.clearPushInFlight("settled");
         this.maybePush();
+        // No push is in flight from here: a held line said while one was is
+        // said again, and a save that waited on its answer is checked again.
+        this.mirror();
+        this.checkFlushWaiters();
         return;
       case "cursor":
         this.cursors.set(f.id, {
@@ -2217,7 +2257,7 @@ export class DocSession {
     // its attach may not have filled yet, and its empty text is no edit.
     const local = this.view && (this.collabInstalled || !this.attachQueued)
       ? this.view.state.doc.toString()
-      : lf(this.tab.content);
+      : lf(this.shownTab.content);
     // With one authority, a changed base version or text rules out the old batch.
     // Another session object rules it out whatever its version and text:
     // the sent text there means the batch landed, its base text means it
@@ -2362,6 +2402,9 @@ export class DocSession {
     for (const c of f.cursors) {
       this.cursors.set(c.id, { w: c.w, anchor: c.anchor, head: c.head, version: c.version });
     }
+    // A tab whose text is the snapshot's holds no edit of its own the server
+    // has not taken.
+    if (!hold && local === f.doc) this.endForgotUnsent = false;
     if (hold) {
       // A batch whose text no editor's collab carries names the base that
       // text descends from before the choice holds it.
@@ -2519,7 +2562,7 @@ export class DocSession {
     // Overwrite whose editor commit or history fails leaves the question open
     // over the base the tab named before it.
     if (action === "reload") {
-      this.tab.content = authority;
+      this.shownTab.content = authority;
       // Reload discards pending editor input, including a commit hook that
       // throws. Replace the view from the authority without reading it first.
       this.tryAttach(null, true);
@@ -2712,7 +2755,10 @@ export class DocSession {
         ? DOC_SAVE_SENTENCES.waitingForEditor
       : this.answerTimedOut
         ? DOC_SAVE_SENTENCES.timedOut
-        : this.ws === null
+        // A socket that has not opened is still the redial, whatever the dial
+        // waits for: a resume against a server that names no object waits for
+        // no answer. A push in doubt is said to be checked meanwhile.
+        : this.ws === null || (this.ws.readyState !== WebSocket.OPEN && !this.pushOutcomeUnresolved)
           ? DOC_SAVE_SENTENCES.disconnected
           : this.serverDirty && !this.pushOutcomeUnresolved && !this.awaitingInitialSnapshot
             ? DOC_SAVE_SENTENCES.waitingForDisk
@@ -2749,7 +2795,7 @@ export class DocSession {
     if (this.pushInFlight) return false;
     if (this.view && this.collabInstalled) return sendableUpdates(this.view.state).length > 0;
     const base = this.haveSnapshot ? this.shadowText.toString() : lf(this.tab.saved);
-    return lf(this.tab.content) !== base;
+    return lf(this.shownTab.content) !== base;
   }
 
   private allLocalConfirmed(): boolean {
@@ -2758,7 +2804,7 @@ export class DocSession {
       return !this.pushInFlight && sendableUpdates(this.view.state).length === 0;
     }
     // No bound editor: confirmed iff the buffer matches the shadow.
-    return lf(this.tab.content) === this.shadowText.toString();
+    return lf(this.shownTab.content) === this.shadowText.toString();
   }
 
   private checkFlushWaiters(): void {
