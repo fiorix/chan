@@ -98,6 +98,7 @@ The Active table keeps to the 80-column table rule in [`.agents/writing-rules.md
 [latesave]: v0.139.0/a-classic-save-that-lands-after-a-tabs-first-attach-doubles-its-edit.md
 [closeask]: v0.139.0/a-native-hide-close-or-quit-does-not-ask-a-page-about-unconfirmed-edits.md
 [pathgate]: v0.139.0/a-link-rewrite-or-an-mcp-write-goes-around-a-live-session-and-a-conflict-answer-drops-the-other-side.md
+[oidc]: v0.139.0/the-gateway-signs-people-in-only-through-github-google-and-gitlab.md
 [wgmacwait]: done/a-wireguard-resolution-test-times-out-on-the-macos-runner-at-a-tagged-release.md
 [clipin]: done/the-desktop-makefile-runs-any-installed-tauri-cli-without-checking-its-version.md
 [iostauri]: done/the-ios-targets-and-the-xcode-build-phase-run-an-unpinned-cargo-tauri.md
@@ -158,6 +159,8 @@ Opened on 2026-12-05, when the owner moved program resume through OSC 7577 out o
 
 On 2026-12-06 the owner set the harmonised editing design as the plan for the text-safety rows ("well let's not stop them if the work they're doing is useful; let's carry on from this session and start building what fable has suggested"), its recommendations standing as working decisions unless he says otherwise. Under it v0.138.0 lands its text-safety candidate and names the defects it ships, and the rows that close them came in here the same day, not started unless stated, in the plan's build order: file safety for creates, draft promotions and uploads, part built on the unmerged rename branch ([filesafety]), with the rename row under it, moved from v0.138.0 and amended to carry a move as one durable transaction, which builds last ([renameversions]); the durable acknowledgement, moved from v0.138.0 and amended to a journal ([durableack]); a document's lineage that outlives its server object ([lineage]); a push numbered per client and settled by a receipt, with the HTTP sync route ([settlement]); the tab's replica, its mirrored views, its attach and pump, and its reset question ([replica]); a recovery copy per replica ([recoverycopy]); saves as flush requests with the states read from the replica ([latesave]); the close's drain and question on the desktop and the phones ([closeask]); and one gate per path ([pathgate]). The drawing row moved from v0.138.0 the same day as the one item for drawings, parked by the owner's word that day ("leave for later") until the document rows are done, since the roadmap has no place for later work ([drawepoch]).
 
+On 2026-12-08 the owner added a generic OpenID Connect provider for the gateway's sign-in, so a gateway can trust an issuer its operator chooses beside GitHub, Google and GitLab ([oidc]).
+
 | Item | State | Next |
 | --- | --- | --- |
 | [program resume through OSC 7577][resume7577] | not started | design |
@@ -172,6 +175,7 @@ On 2026-12-06 the owner set the harmonised editing design as the plan for the te
 | [closes do not ask the page][closeask] | not started | read |
 | [writers around a live session][pathgate] | not started | build |
 | [drawings on the envelope][drawepoch] | parked | after documents |
+| [sign-in through any OIDC issuer][oidc] | not started | build |
 
 
 ## Completed
