@@ -112,7 +112,7 @@ import { confirmState, resolveConfirm } from "./confirm.svelte";
 import { resetDocSyncForTests } from "./docSync.svelte";
 import { bufferKey, readEditorBuffer } from "./editorBuffer";
 import {
-  activeLayout, allPaneTabs, cancelMissingFileCheck, cancelPaneMode, chooseFirstAttachForTab, clearMovedTabMissing, clearRecentlyClosedTabsForTest,
+  activeLayout, allPaneTabs, cancelMissingFileCheck, cancelPaneMode, chooseFirstAttachForTab, clearMovedTabMissing, clearRecentlyClosedTabsForTest, forgetFileChecksForTests,
   closeFileTabAfterMove, closeTab, commitPaneMode, conflictDialog, dismissConflict, enterPaneMode, flagExternalChange, forceReloadFromDisk, isDirty,
   isDocSavePaused, layout, moveTab, openInPane, overwriteConflictedTab, overwriteDiskConflict, ownMoveIsOut, paneMode, paneModeSplit,
   paneModeSwapWith, reconcileLayout,
@@ -1568,6 +1568,7 @@ async function end(): Promise<void> {
   if (confirmState.open) resolveConfirm(false);
   dismissConflict();
   clearRecentlyClosedTabsForTest();
+  forgetFileChecksForTests();
   vi.clearAllTimers();
   dropEditorStyles();
 }

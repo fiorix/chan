@@ -12,6 +12,7 @@ import {
   commitPaneMode,
   conflictDialog,
   enterPaneMode,
+  forgetFileChecksForTests,
   layout,
   paneMode,
   saveTab,
@@ -39,6 +40,8 @@ function recoveryHit(path: string): SearchHit {
 const ENOENT = new Error("io error: No such file or directory (os error 2)");
 
 afterEach(() => {
+  if (confirmState.open) resolveConfirm(false);
+  forgetFileChecksForTests();
   vi.restoreAllMocks();
   vi.useRealTimers();
 });
@@ -437,6 +440,54 @@ describe("a check of the file whose read says nothing of it is asked again", () 
     expect(readTab(seed.id)?.fileMissing).toBeNull();
   });
 
+  // A check asked again that finds its tab gone from the path has nothing
+  // left to ask, and it ends: the next check of that tab starts afresh, its
+  // first wait the first one.
+  test("a check asked again whose tab left the path ends, and the next check of the tab waits the first wait again", async () => {
+    vi.useFakeTimers();
+    const seed = fileTab({ id: "tab-retry-e", path: "notes/retry-e.md", content: "x", saved: "x" });
+    resetLayout([seed]);
+    const read = vi.spyOn(api, "read").mockRejectedValue(new TypeError("Failed to fetch"));
+    vi.spyOn(api, "search").mockResolvedValue([]);
+
+    checkFileAfterRefusedAttach(seed.id, seed.path);
+    await vi.advanceTimersByTimeAsync(0);
+    readTab(seed.id)!.path = "notes/elsewhere.md";
+    await vi.advanceTimersByTimeAsync(1_500);
+    const afterMove = read.mock.calls.length;
+    readTab(seed.id)!.path = seed.path;
+    checkFileAfterRefusedAttach(seed.id, seed.path);
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(1_100);
+
+    expect({ afterMove, reads: read.mock.calls.length }).toEqual({ afterMove: 1, reads: 3 });
+  });
+
+  // A load reads the file, but one that fails says nothing of it: a check
+  // asked again that meets a loading tab waits and asks again, so the chain
+  // ends only at a read that answers.
+  test("a check asked again that meets a loading tab asks again, and marks the tab missing at the read that answers", async () => {
+    vi.useFakeTimers();
+    const seed = fileTab({ id: "tab-retry-f", path: "notes/retry-f.md", content: "x", saved: "x" });
+    resetLayout([seed]);
+    const read = vi.spyOn(api, "read")
+      .mockRejectedValueOnce(new TypeError("Failed to fetch"))
+      .mockRejectedValue(GONE(seed.path));
+    vi.spyOn(api, "search").mockResolvedValue([]);
+
+    checkFileAfterRefusedAttach(seed.id, seed.path);
+    await vi.advanceTimersByTimeAsync(0);
+    readTab(seed.id)!.loading = true;
+    await vi.advanceTimersByTimeAsync(1_500);
+    const whileLoading = read.mock.calls.length;
+    readTab(seed.id)!.loading = false;
+    await vi.advanceTimersByTimeAsync(5_000);
+
+    expect({ whileLoading, reads: read.mock.calls.length, missing: readTab(seed.id)?.fileMissing?.path ?? null }).toEqual({
+      whileLoading: 1, reads: 2, missing: seed.path,
+    });
+  });
+
   test("the watcher's word that the file is back ends a check that was to be asked again", async () => {
     vi.useFakeTimers();
     const seed = fileTab({ id: "tab-retry-d", path: "notes/retry-d.md", content: "typed", saved: "older" });
@@ -451,5 +502,104 @@ describe("a check of the file whose read says nothing of it is asked again", () 
 
     expect(read).toHaveBeenCalledTimes(1);
     expect(readTab(seed.id)?.fileMissing).toBeNull();
+  });
+});
+
+// While a check of whether a tab's file is there has had no answer (its read
+// failed and it is asked again, its read is still out, or the watcher's
+// removal waits for the live session that holds the tab), the file may be
+// gone, so a clean tab may hold the only copy of its text: its close asks
+// before it drops that text, as a missing file's does.
+describe("a tab whose file check has had no answer may hold the only copy of its text", () => {
+  const GONE = (path: string) => new ApiError(404, `not found: ${path}`);
+
+  test.each([
+    ["the check's read failed in transport and is asked again", "transport-then-404"],
+    ["the check's read is still out", "stalled"],
+    ["the check's read found no file (the control)", "404-at-once"],
+  ] as const)("%s: a clean tab's close asks before it drops the text", async (_what, arm) => {
+    vi.useFakeTimers();
+    const path = `notes/probe-${arm}.md`;
+    const seed = fileTab({ id: `tab-${arm}`, path, content: "mine", saved: "mine" });
+    const pane = resetLayout([seed]);
+    const read = vi.spyOn(api, "readStream");
+    if (arm === "transport-then-404") read.mockRejectedValueOnce(new TypeError("Failed to fetch")).mockRejectedValue(GONE(path));
+    else if (arm === "stalled") read.mockReturnValue(new Promise(() => {}));
+    else read.mockRejectedValue(GONE(path));
+    vi.spyOn(api, "search").mockResolvedValue([]);
+
+    scheduleMissingFileCheck(seed.id, path);
+    await vi.advanceTimersByTimeAsync(200);
+    const before = { missing: readTab(seed.id)?.fileMissing?.path ?? null, content: readTab(seed.id)?.content };
+    const closing = closeTab(pane.id, seed.id);
+    await vi.advanceTimersByTimeAsync(0);
+    const asked = confirmState.open ? confirmState.title : null;
+    if (confirmState.open) resolveConfirm(false);
+    await closing;
+
+    expect({ before, asked, kept: readTab(seed.id)?.content ?? null }).toEqual({
+      before: { missing: arm === "404-at-once" ? path : null, content: "mine" },
+      asked: "Close without saving?",
+      kept: "mine",
+    });
+  });
+
+  test("a refused attach's check whose read is still out: a clean tab's close asks", async () => {
+    vi.useFakeTimers();
+    const path = "notes/probe-refused.md";
+    const seed = fileTab({ id: "tab-refused", path, content: "mine", saved: "mine" });
+    const pane = resetLayout([seed]);
+    vi.spyOn(api, "read").mockReturnValue(new Promise(() => {}));
+
+    checkFileAfterRefusedAttach(seed.id, path);
+    await vi.advanceTimersByTimeAsync(0);
+    const closing = closeTab(pane.id, seed.id);
+    await vi.advanceTimersByTimeAsync(0);
+    const asked = confirmState.open ? confirmState.title : null;
+    if (confirmState.open) resolveConfirm(false);
+    await closing;
+
+    expect({ asked, kept: readTab(seed.id)?.content ?? null }).toEqual({ asked: "Close without saving?", kept: "mine" });
+  });
+
+  test("a removal heard while a live session holds a clean tab, waiting for that session: its close asks", async () => {
+    vi.useFakeTimers();
+    const path = "notes/probe-held.md";
+    const seed = fileTab({ id: "tab-held", path, content: "mine", saved: "mine", doc: { state: "attached", peers: 0 } });
+    const pane = resetLayout([seed]);
+    const read = vi.spyOn(api, "readStream");
+
+    scheduleMissingFileCheck(seed.id, path);
+    await vi.advanceTimersByTimeAsync(200);
+    const closing = closeTab(pane.id, seed.id);
+    await vi.advanceTimersByTimeAsync(0);
+    const asked = confirmState.open ? confirmState.title : null;
+    if (confirmState.open) resolveConfirm(false);
+    await closing;
+
+    expect({ reads: read.mock.calls.length, asked, kept: readTab(seed.id)?.content ?? null }).toEqual({
+      reads: 0, asked: "Close without saving?", kept: "mine",
+    });
+  });
+
+  // A guard: the check that answers ends it, and the close asks nothing.
+  test("a check whose read found the file: the close asks nothing", async () => {
+    vi.useFakeTimers();
+    const path = "notes/probe-there.md";
+    const seed = fileTab({ id: "tab-there", path, content: "mine", saved: "mine" });
+    const pane = resetLayout([seed]);
+    vi.spyOn(api, "readStream").mockRejectedValueOnce(new TypeError("Failed to fetch"))
+      .mockResolvedValue({ path, content: "mine", mtime: 1, writable: true });
+    vi.spyOn(api, "search").mockResolvedValue([]);
+
+    scheduleMissingFileCheck(seed.id, path);
+    await vi.advanceTimersByTimeAsync(5_000);
+    const closing = closeTab(pane.id, seed.id);
+    await vi.advanceTimersByTimeAsync(0);
+    const asked = confirmState.open ? confirmState.title : null;
+    if (confirmState.open) resolveConfirm(false);
+    await closing;
+
+    expect({ asked, open: readTab(seed.id) !== undefined }).toEqual({ asked: null, open: false });
   });
 });

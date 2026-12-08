@@ -29,7 +29,7 @@ import {
   isDocSyncEligible, releaseDocSession, resetDocSyncForTests, type DocSession,
 } from "./docSync.svelte";
 import {
-  activeLayout, cancelMissingFileCheck, cancelPaneMode, chooseFirstAttachForTab, clearMovedTabMissing, clearRecentlyClosedTabsForTest, closeTab, commitPaneMode, conflictDialog,
+  activeLayout, cancelMissingFileCheck, cancelPaneMode, chooseFirstAttachForTab, clearMovedTabMissing, clearRecentlyClosedTabsForTest, closeTab, forgetFileChecksForTests, commitPaneMode, conflictDialog,
   dismissConflict, DOC_SAVE_SENTENCES, enterPaneMode, forceReloadFromDisk, isDirty, isDocSavePaused, isDocUnflushed,
   liveFileTabById, overwriteConflictedTab, overwriteDiskConflict, ownMoveIsOut, refreshTabFromDisk, registerPendingEditFlush,
   reconcileLayout, rekeyTabsForRename, reloadConflictedTab, reloadTabFromDisk, reorderTab, saveMissingTabHere, saveTab,
@@ -792,6 +792,7 @@ afterEach(() => {
   dismissConflict();
   if (confirmState.open) resolveConfirm(false);
   clearRecentlyClosedTabsForTest();
+  forgetFileChecksForTests();
   editorToolsPrefs.stripTrailingWhitespaceOnSave = false;
   document.body.replaceChildren();
   localStorage.clear();

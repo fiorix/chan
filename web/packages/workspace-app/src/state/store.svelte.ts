@@ -81,6 +81,7 @@ import {
   hasGraphTab,
   holdsGoneDraftText,
   holdsOnlyCopyText,
+  holdsUncheckedFileText,
   holdsUnsavedText,
   layout,
   layoutHasDurableContent,
@@ -1787,12 +1788,15 @@ function paneTabTitle(tab: Tab): string {
 /// confirmed yet" (tab.saved tracks the confirmed shadow), which is exactly
 /// what should block an unforced close. A tab whose file went, or whose
 /// draft is gone, may hold the only copy of its text however it reads
-/// (`holdsOnlyCopyText`): the UI close asks before it drops that text, and
-/// an unforced close from the CLI is refused, saying so.
+/// (`holdsOnlyCopyText`), and so may one whose file a check has not
+/// answered for, which may be gone (`holdsUncheckedFileText`): the UI close
+/// asks before it drops that text, and an unforced close from the CLI is
+/// refused, saying so.
 function paneCloseBlock(tab: Tab): string | null {
   if (tab.kind === "file") {
     if (holdsUnsavedText(tab)) return "unsaved changes";
     if (holdsGoneDraftText(tab)) return "may hold the only copy of a draft that is gone";
+    if (holdsUncheckedFileText(tab)) return "its file may be gone; the check could not read it";
     if (holdsOnlyCopyText(tab)) return "may hold the only copy of a missing file";
   }
   if (tab.kind === "terminal" && tab.terminalSessionId) return "live terminal";

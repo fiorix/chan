@@ -3709,6 +3709,18 @@ function onlyCopySentence(tabs: FileTab[]): string {
   return `${tabs.length} files were moved or deleted: ${names.join(", ")} and ${last}. Their tabs may hold the only copy of their text, which will be lost.`;
 }
 
+/// What a close tells the user of the tabs whose file a check has not
+/// answered for while they hold text they read saved: the file may be gone,
+/// and each may hold the only copy of that text.
+function uncheckedSentence(tabs: FileTab[]): string {
+  if (tabs.length === 1) {
+    return `${tabLabel(tabs[0]!)} may hold the only copy of its text: its file may be gone, and the check could not read it. Its text will be lost.`;
+  }
+  const names = tabs.map((t) => tabLabel(t));
+  const last = names.pop()!;
+  return `${tabs.length} files may be gone, and the check could not read them: ${names.join(", ")} and ${last}. Their tabs may hold the only copy of their text, which will be lost.`;
+}
+
 /// Ask whether to throw away the text of tabs whose save left them unsaved.
 function confirmCloseWithoutSaving(refused: FileTab[]): Promise<boolean> {
   return confirmCloseLosing(notSavedSentence(refused));
@@ -3745,8 +3757,11 @@ async function confirmCloseTabs(
   // away is the user's answer, asked once for all of them below.
   const refused: FileTab[] = [];
   // Tabs whose file went that hold text they read saved, which may be its
-  // only copy (`holdsMissingFileText`): asked about in the same question.
+  // only copy (`holdsMissingFileText`), and tabs whose file a check has not
+  // answered for (`holdsUncheckedFileText`): asked about in the same
+  // question.
   const onlyCopy: FileTab[] = [];
+  const unchecked: FileTab[] = [];
   for (const tab of tabs) {
     if (tab.kind !== "file") continue;
     pendingEditFlushes.get(tab.id)?.();
@@ -3757,10 +3772,12 @@ async function confirmCloseTabs(
     if (tab.loading) {
       if (holdsUnsavedText(tab)) refused.push(tab);
       else if (holdsMissingFileText(tab)) onlyCopy.push(tab);
+      else if (holdsUncheckedFileText(tab)) unchecked.push(tab);
       continue;
     }
     if (!isDirty(tab)) {
       if (holdsMissingFileText(tab)) onlyCopy.push(tab);
+      else if (holdsUncheckedFileText(tab)) unchecked.push(tab);
       continue;
     }
     // The save takes a turn or more, so `tab` is not necessarily the object
@@ -3782,6 +3799,7 @@ async function confirmCloseTabs(
     }
     if (!isDirty(live)) {
       if (holdsMissingFileText(live)) onlyCopy.push(live);
+      else if (holdsUncheckedFileText(live)) unchecked.push(live);
       continue;
     }
     // Still dirty with no refusal once the tab's save has ended: a conflict
@@ -3795,6 +3813,7 @@ async function confirmCloseTabs(
   const lost = [
     ...(refused.length > 0 ? [notSavedSentence(refused)] : []),
     ...(onlyCopy.length > 0 ? [onlyCopySentence(onlyCopy)] : []),
+    ...(unchecked.length > 0 ? [uncheckedSentence(unchecked)] : []),
   ];
   const risky = tabs.filter((t) => closeRisk(t) !== null);
   if (risky.length === 0 && lost.length === 0) return true;
@@ -4919,15 +4938,27 @@ export function holdsMissingFileText(t: FileTab): boolean {
   return t.fileMissing !== null && !isDraftPath(t.path) && t.content.length > 0;
 }
 
+/// Whether `t` is the tab of a file other than a draft that holds text, saved
+/// or not, while a check of whether its file is there has had no answer
+/// (`fileChecksUnanswered`), or while the watcher's word that the file was
+/// removed waits for the live session that holds the tab (`removalsHeard`).
+/// Its file may be gone, so the tab may hold the only copy of that text: its
+/// close asks before it drops the text, as a missing file's does.
+export function holdsUncheckedFileText(t: FileTab): boolean {
+  return t.fileMissing === null && !isDraftPath(t.path) && t.content.length > 0 &&
+    (fileChecksUnanswered.has(t.id) || removalsHeard.has(t.id));
+}
+
 /// Whether `t` holds text that may be its only copy: text the file is not
 /// known to have (`holdsUnsavedText`), a missing file's text
-/// (`holdsMissingFileText`) or a gone draft's (`holdsGoneDraftText`).
+/// (`holdsMissingFileText`), a gone draft's (`holdsGoneDraftText`), or the
+/// text of a file a check has not answered for (`holdsUncheckedFileText`).
 /// Nothing replaces or drops such text unasked: a re-open of the tab asks
 /// first (`askReopenOverText`), a load that finds a file back at its path
 /// with other text keeps it (`fileBackUnderText`), and a layout from another
 /// window keeps the tab (`reconcileProtectedTab`).
 export function holdsOnlyCopyText(t: FileTab): boolean {
-  return holdsUnsavedText(t) || holdsMissingFileText(t) || holdsGoneDraftText(t);
+  return holdsUnsavedText(t) || holdsMissingFileText(t) || holdsGoneDraftText(t) || holdsUncheckedFileText(t);
 }
 
 /// Ask before a re-open replaces the text of a missing file's tab that may
@@ -9856,8 +9887,13 @@ export async function closeFileTabAfterMove(
   }
   // A missing file's text, or a gone draft's, may be the tab's only copy, and
   // the target window reads the path, where no file is: the tab stays here.
+  // So does one whose file a check has not answered for, which may be gone.
   if (tab.kind === "file" && (holdsMissingFileText(tab) || holdsGoneDraftText(tab))) {
     notify(`${tabLabel(tab)} may hold the only copy of its text, whose file is gone. It stays in this window.`);
+    return;
+  }
+  if (tab.kind === "file" && holdsUncheckedFileText(tab)) {
+    notify(`${tabLabel(tab)} may hold the only copy of its text: its file may be gone, and the check could not read it. It stays in this window.`);
     return;
   }
   if (tab.kind === "file" && isDirty(tab)) {
@@ -10918,7 +10954,18 @@ const fileCheckRetries = new Map<string, { timer: ReturnType<typeof setTimeout> 
 const FILE_CHECK_RETRY_FIRST_MS = 1_000;
 const FILE_CHECK_RETRY_MAX_MS = 30_000;
 
+/// The tabs a check of whether their file is there has asked about and no
+/// read has answered for yet, by id: from the watcher's word that the file
+/// was removed (`scheduleMissingFileCheck`), a refused attach's or a move's
+/// end's question (`checkFileIsThere`), through each read that said nothing
+/// of the file and the wait before it is asked again (`fileCheckRetries`),
+/// until a read answers, the watcher says the file is back, or the tab left
+/// the path (`fileCheckAnswered`). The file may be gone meanwhile, so the
+/// tab may hold the only copy of its text (`holdsUncheckedFileText`).
+const fileChecksUnanswered = new Set<string>();
+
 function askFileCheckAgain(tabId: string, check: () => void): void {
+  fileChecksUnanswered.add(tabId);
   const prior = fileCheckRetries.get(tabId);
   if (prior?.timer) clearTimeout(prior.timer);
   const attempts = (prior?.attempts ?? 0) + 1;
@@ -10934,6 +10981,7 @@ function fileCheckAnswered(tabId: string): void {
   const prior = fileCheckRetries.get(tabId);
   if (prior?.timer) clearTimeout(prior.timer);
   fileCheckRetries.delete(tabId);
+  fileChecksUnanswered.delete(tabId);
 }
 
 /// The watcher's removals heard while a live session held the tab, by tab
@@ -10961,6 +11009,20 @@ function settleRemovalHeard(t: FileTab, answered: boolean): void {
   scheduleMissingFileCheck(t.id, path);
 }
 
+/// Test seam: forget every check of a tab's file and every removal held for
+/// a session, as a page that starts afresh has none. A test that ends with a
+/// check's wait pending under fake timers drops the wait's timer, and its
+/// tab's id, reused by the next test, would read as one a check has not
+/// answered for.
+export function forgetFileChecksForTests(): void {
+  for (const entry of fileCheckRetries.values()) if (entry.timer) clearTimeout(entry.timer);
+  fileCheckRetries.clear();
+  for (const timer of pendingMissingChecks.values()) clearTimeout(timer);
+  pendingMissingChecks.clear();
+  fileChecksUnanswered.clear();
+  removalsHeard.clear();
+}
+
 export function scheduleMissingFileCheck(tabId: string, path: string): void {
   // An attached tab's authority owns the path lifecycle: the session's
   // `removed` frame routes into the missing-file machinery directly, so
@@ -10972,6 +11034,7 @@ export function scheduleMissingFileCheck(tabId: string, path: string): void {
     removalsHeard.set(tabId, path);
     return;
   }
+  fileChecksUnanswered.add(tabId);
   const prior = pendingMissingChecks.get(tabId);
   if (prior !== undefined) clearTimeout(prior);
   const timer = setTimeout(() => {
@@ -11076,11 +11139,23 @@ export function checkFileAfterRefusedAttach(tabId: string, path: string): void {
 /// Ask the files route whether the file of the tab at `path` is there, and
 /// mark the tab missing where it is not. Nothing is loaded, and a tab whose
 /// file is there, or one that left the path, was marked or began a load
-/// meanwhile, is left as it is.
+/// meanwhile, is left as it is. A tab that left the path or was marked
+/// missing has nothing left to ask, and the check ends. A load reads the
+/// file and speaks for it where it answers, but one that fails says nothing,
+/// so a check asked again that meets a load waits and asks again: the chain
+/// ends only at an answer.
 function checkFileIsThere(tabId: string, path: string): void {
   const before = findFileTabById(tabId);
-  if (!before || before.tab.path !== path || before.tab.fileMissing || before.tab.loading) return;
+  if (!before || before.tab.path !== path || before.tab.fileMissing) {
+    fileCheckAnswered(tabId);
+    return;
+  }
+  if (before.tab.loading) {
+    if (fileCheckRetries.has(tabId)) askFileCheckAgain(tabId, () => checkFileIsThere(tabId, path));
+    return;
+  }
   const renames = renamesFollowed(tabId);
+  fileChecksUnanswered.add(tabId);
   void api.read(path).then(() => fileCheckAnswered(tabId), (e: unknown) => {
     // A read that said nothing of the file is asked again.
     if (!isMissingFileError(e)) {
@@ -11135,7 +11210,10 @@ async function resolveMissingFileCheck(
   // read clean and the reload below would replace what was just entered.
   flushTabEdits([before.tab]);
   const found = findFileTabById(tabId);
-  if (!found) return;
+  if (!found) {
+    fileCheckAnswered(tabId);
+    return;
+  }
   const tab = found.tab;
   if (holdsUnsavedText(tab)) {
     // Buffer is dirty. Don't clobber the user's in-flight typing; just

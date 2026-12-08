@@ -268,3 +268,47 @@ describe("every other path keeps text that may be the tab's only copy", () => {
     expect(await reopening).toBe(true);
   });
 });
+
+// A clean tab whose file check has had no answer (its read failed, and it is
+// asked again) may hold the only copy of its text, its file perhaps gone:
+// the paths that keep a missing file's text keep it too.
+describe("a tab whose file check has had no answer keeps its text where a missing file's is kept", () => {
+  async function unchecked(): Promise<void> {
+    vi.useFakeTimers();
+    resetLayout([fileTab({ id: TAB, path: PATH, mode: "source", content: "mine", saved: "mine", savedMtime: 1,
+      savedMtimeNs: "1000000000" })]);
+    vi.spyOn(api, "readStream").mockRejectedValue(new TypeError("Failed to fetch"));
+    vi.spyOn(api, "search").mockResolvedValue([]);
+    scheduleMissingFileCheck(TAB, PATH);
+    await vi.advanceTimersByTimeAsync(200);
+  }
+
+  test("a layout from another window that no longer holds it keeps it", async () => {
+    await unchecked();
+    reconcileLayout({ k: "l", t: [] } as Parameters<typeof reconcileLayout>[0]);
+
+    expect(readTab(TAB)?.content ?? null).toBe("mine");
+  });
+
+  test("moved to another window, it stays in this one", async () => {
+    await unchecked();
+    await closeFileTabAfterMove(layout.activePaneId, TAB);
+
+    expect({ kept: readTab(TAB)?.content ?? null, said: notes.some((n) => n.includes("stays in this window")) }).toEqual({
+      kept: "mine", said: true,
+    });
+  });
+
+  test("Reload from disk asks before it replaces the text, and a no keeps it", async () => {
+    await unchecked();
+    const reloading = forceReloadFromDisk(TAB);
+    await vi.advanceTimersByTimeAsync(0);
+    const asked = confirmState.open ? confirmState.message : null;
+    if (confirmState.open) resolveConfirm(false);
+    await reloading;
+
+    expect({ asked, kept: readTab(TAB)?.content }).toEqual({
+      asked: "This tab's text, which may be its only copy, will be replaced by the file on disk.", kept: "mine",
+    });
+  });
+});

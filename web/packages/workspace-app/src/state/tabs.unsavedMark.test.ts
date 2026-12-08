@@ -15,7 +15,7 @@ import { confirmState, resolveConfirm } from "./confirm.svelte";
 import { onWatchEvent } from "./store.svelte";
 import {
   cancelPaneMode, dirtyPaths, dismissConflict, enterPaneMode, forceReloadFromDisk, isDirty, paneMode, reconcileLayout,
-  refreshTabFromDisk, saveTab, scheduleAutosave, scheduleMissingFileCheck, type FileTab, type LeafNode, type SerNode,
+  forgetFileChecksForTests, refreshTabFromDisk, saveTab, scheduleAutosave, scheduleMissingFileCheck, type FileTab, type LeafNode, type SerNode,
 } from "./tabs.svelte";
 
 const PATH = "notes/a.md";
@@ -45,6 +45,7 @@ afterEach(() => {
   dismissConflict();
   if (confirmState.open) resolveConfirm(false);
   resetLayout();
+  forgetFileChecksForTests();
   localStorage.clear();
   vi.restoreAllMocks();
   vi.useRealTimers();
@@ -109,6 +110,26 @@ describe("a tab left unsaved by a session that ended, its buffer equal to its sa
       dirty: queried.panes[0]!.sides.a.tabs.find(t => t.id === "left")?.dirty }).toEqual({
       closes: [{ ok: false, reasons: [reason] }, { ok: false, reasons: [reason] }, { ok: false, reasons: [reason] }],
       open: "mine", asked: false, dirty: true,
+    });
+  });
+
+  // A clean tab whose file check has had no answer may hold the only copy of
+  // its text, its file perhaps gone: an unforced close from the CLI is
+  // refused for it, saying so, and a pane query reports it dirty.
+  test.each([
+    ["the check's read failed in transport and is asked again", "retry"],
+    ["a removal waits for the live session that holds it", "held"],
+  ] as const)("%s: an unforced pane close is blocked for it, and a pane query reports it dirty", async (_what, how) => {
+    resetLayout([fileTab({ id: "left", path: PATH, mode: "source", content: "mine", saved: "mine",
+      ...(how === "held" ? { doc: { state: "attached" as const, peers: 0 } } : {}) })]);
+    vi.spyOn(api, "readStream").mockRejectedValue(new TypeError("Failed to fetch"));
+    scheduleMissingFileCheck("left", PATH);
+    await vi.advanceTimersByTimeAsync(200);
+    const closed = await windowCommand("pane_exec", { kind: "close_tab", pane_id: "pane-test", tab_id: "left" });
+    const queried = await windowCommand("pane_query") as { panes: { sides: { a: { tabs: { id: string; dirty?: boolean }[] } } }[] };
+    expect({ ok: closed.ok, reasons: (closed.blocked as { reason: string }[]).map(b => b.reason), open: readTab("left")?.content,
+      dirty: queried.panes[0]!.sides.a.tabs.find(t => t.id === "left")?.dirty }).toEqual({
+      ok: false, reasons: ["its file may be gone; the check could not read it"], open: "mine", dirty: true,
     });
   });
 
