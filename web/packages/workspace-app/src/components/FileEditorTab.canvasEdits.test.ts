@@ -2212,6 +2212,64 @@ describe("a live drawing", () => {
     });
   });
 
+  // The session holds its elements in the order its frames brought them, so
+  // a label a peer adds below the top comes after the shapes above it. The
+  // library re-indexes, in the object itself and at a new version, every
+  // element of the array it is handed that is out of fractional-index order.
+  // The board that takes the kept scene ends with the server's order and
+  // versions, and the session's own copies stay as the server holds them,
+  // which a board remounted after it is replayed.
+  test("a peer's label added below the top heard past a Reload's answer: the board takes the kept scene in the server's order and versions, and a remounted board is replayed the same", async () => {
+    const A = { id: "a", type: "rectangle", version: 1, versionNonce: 11, index: "a0", isDeleted: false };
+    const B = { id: "b", type: "rectangle", version: 1, versionNonce: 12, index: "a2", isDeleted: false };
+    const B2 = { ...B, version: 2, versionNonce: 22 };
+    const LABEL = { id: "label", type: "text", version: 1, versionNonce: 13, index: "a1", isDeleted: false };
+    const scene = (elements: unknown[]) =>
+      JSON.stringify({ type: "excalidraw", version: 2, source: "chan", elements, appState: {}, files: {} });
+    const held = (elements: unknown[]) => elements.map((e) => {
+      const { id, version, index } = e as { id: string; version: number; index: string };
+      return `${id}@${version} ${index}`;
+    });
+    const { tab } = await loadedTab("notes/indexed.excalidraw", scene([A, B]));
+    const { board } = await mountBoard(tab);
+    await board.start();
+    await vi.waitFor(() => expect(sceneSockets).toHaveLength(1));
+    const socket = sceneSockets[0]!;
+    socket.open();
+    socket.frame({ ...snapshotOf(tab, { elements: [A, B], appState: {} }), dirty: true, conflicted: true,
+      conflict_disk_mtime_ns: "1500000000" });
+    const reloading = reloadAnswered(tab);
+    vi.useFakeTimers();
+    const reload = forceReloadFromDisk(tab.id);
+    await vi.advanceTimersByTimeAsync(0);
+    resolveConfirm(true);
+    await vi.advanceTimersByTimeAsync(250);
+    // The Reload's update, then a peer's label between the two shapes.
+    socket.frame({ type: "update", version: 2, elements: [B2] });
+    socket.frame({ type: "update", version: 3, elements: [LABEL] });
+    await vi.advanceTimersByTimeAsync(250);
+    reloading.answer({ content: scene([A, B2]), mtime_ns: "2000000000", authority_version: 2 });
+    await reload;
+    await vi.advanceTimersByTimeAsync(250);
+    const kept = { board: held(board.elements), buffer: held((JSON.parse(tab.content) as { elements: unknown[] }).elements) };
+    vi.useRealTimers();
+    // A move between panes mounts the tab's editor again inside the session's
+    // linger, and the session replays its scene to the next board.
+    await unmount(mounted.pop()!);
+    const { board: next } = await mountBoard(readTab(tab.id)!);
+    vi.useFakeTimers();
+    await next.start();
+    await vi.advanceTimersByTimeAsync(400);
+    vi.useRealTimers();
+    setNotifyHandler(() => {});
+
+    const server = ["a@1 a0", "label@1 a1", "b@2 a2"];
+    expect({ kept, replayed: held(next.elements), pushed: pushedIdsOf(socket), notApplied: reloading.notApplied(),
+      sockets: sceneSockets.length }).toEqual({
+      kept: { board: server, buffer: server }, replayed: server, pushed: [], notApplied: false, sockets: 1,
+    });
+  });
+
   // A Reload's answer seeds the board again from the file's scene. That can
   // put back an element at a lower version than the board offered before it,
   // and a background other than the one it offered. An edit of that element

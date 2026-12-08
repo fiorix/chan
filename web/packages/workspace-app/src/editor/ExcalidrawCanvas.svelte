@@ -536,10 +536,21 @@
       // reconcile, which keeps the board's own newer copies and the elements
       // only the board holds: those are what the person gave up. Of the
       // appState only what the serializer keeps is handed, as at an adopt.
+      // The session holds its elements in the order its frames brought them,
+      // and the library re-indexes, in the object itself and at a new
+      // version, each element of the array it is handed that is out of
+      // fractional-index order. So it is handed copies, in the order its own
+      // reconcile puts a scene, and the session's elements stay as the
+      // authority holds them; the versions noted below are those.
       const kept = keptAppState(ex, appState);
       hand(api, kept);
+      const ordered = ex.reconcileElements(
+        [],
+        elements.map((el) => ({ ...el })) as unknown as Parameters<typeof ex.reconcileElements>[1],
+        api.getAppState(),
+      );
       api.updateScene({
-        elements,
+        elements: ordered,
         appState: kept,
         captureUpdate: ex.CaptureUpdateAction.NEVER,
       } as unknown as Parameters<ExcalidrawImperativeAPI["updateScene"]>[0]);

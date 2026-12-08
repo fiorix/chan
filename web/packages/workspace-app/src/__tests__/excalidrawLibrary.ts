@@ -39,9 +39,13 @@
 //      version, nonce and timestamp move; an image already marked is left
 //      as it is (chunk:22848-22870). The replace is a scene update, so a
 //      change is reported after it.
+//   9. `updateScene` runs `syncInvalidIndices` on the array it is handed
+//      (:25934) before it replaces the elements with it, and the reconcile
+//      runs it on the array it answers, ordered by fractional index
+//      (:32884-32886). It changes the elements it re-indexes in place.
 //
-// The restore and the serializer are read from dist/dev/chunk-4FTI6OG3.js,
-// the reconcile from dist/dev/index.js.
+// The restore, the serializer and the index sync are read from
+// dist/dev/chunk-4FTI6OG3.js, the reconcile from dist/dev/index.js.
 //
 // EXCALIDRAW_VERSION is the version all of this was read from. A test fails
 // when the installed package is another, so an upgrade reads it all again.
@@ -121,11 +125,41 @@ function serializeAsJSON(elements: Element[], appState: AppState, files: Files):
   return JSON.stringify({ elements: kept, appState: exported, files: referenced });
 }
 
+/// The nonces the index sync gives, in the place of the library's random ones.
+let syncNonces = 0;
+
+/// The library's `syncInvalidIndices` (chunk:15567-15574) with the change it
+/// makes through `mutateElement` (chunk:22763-22846), reduced to elements that
+/// carry an index: walking the array, an element whose index is not above the
+/// last valid one before it gets an index above that one, in the object
+/// itself, and its version moves on with a new nonce, as for any change the
+/// library makes. The earlier elements keep theirs, as the library's grouping
+/// keeps them (:15592-15650). An element with no index, as most tests' are,
+/// is left as it is, where the library would give it one.
+function syncInvalidIndices(elements: Element[]): Element[] {
+  let last: string | undefined;
+  for (const element of elements) {
+    const index = element.index;
+    if (typeof index !== "string") continue;
+    if (last === undefined || index > last) {
+      last = index;
+      continue;
+    }
+    last = `${last}V`;
+    element.index = last;
+    element.version = Number(element.version) + 1;
+    element.versionNonce = 1_000_000 + (syncNonces += 1);
+  }
+  return elements;
+}
+
 /// The library's `reconcileElements` (index.js:32859-32888), reduced to its
 /// version rule (:32828-32837): a remote element replaces the local one unless
 /// the local one is newer, or as new with the lower `versionNonce`, and the
-/// local elements the remote does not name follow. It leaves out the editing
-/// state that also keeps a local element, and the order by fractional index.
+/// local elements the remote does not name follow. A scene whose elements all
+/// carry an index is then ordered by it, then by id (chunk:15530-15542), and
+/// synced (step 9); one with an element that carries none keeps the merge's
+/// order. It leaves out the editing state that also keeps a local element.
 function reconcileElements(local: readonly Element[], remote: readonly Element[]): Element[] {
   const mine = new Map(local.map((element) => [element.id, element]));
   const kept = new Map<unknown, Element>();
@@ -139,7 +173,13 @@ function reconcileElements(local: readonly Element[], remote: readonly Element[]
     kept.set(element.id, ownWins ? own : element);
   }
   for (const element of local) if (!kept.has(element.id)) kept.set(element.id, element);
-  return [...kept.values()];
+  const merged = [...kept.values()];
+  if (!merged.every((element) => typeof element.index === "string")) return merged;
+  const byIndex = (a: Element, b: Element): number => {
+    const [ai, bi, aid, bid] = [String(a.index), String(b.index), String(a.id), String(b.id)];
+    return ai < bi ? -1 : ai > bi ? 1 : aid < bid ? -1 : 1;
+  };
+  return syncInvalidIndices(merged.sort(byIndex));
 }
 
 /// The module the canvas imports, for `vi.mock("@excalidraw/excalidraw")`.
@@ -241,7 +281,7 @@ export function excalidrawBoard(latest: () => unknown): Board {
       for (const file of list) if (!(file.id in files)) files = { ...files, [file.id]: file };
     },
     updateScene(scene: { elements?: Element[]; appState?: AppState }) {
-      if (scene.elements) elements = scene.elements;
+      if (scene.elements) elements = syncInvalidIndices(scene.elements);
       scheduleRender(scene.appState);
     },
   };
