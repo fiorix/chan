@@ -2011,7 +2011,14 @@ const SCHEDULES: Record<string, readonly string[]> = {
     "dial wsAll remove reload type type",
     "dial wsAll type srvRead wsAll srvClosed ws reload type",
   ],
-  "a resolution that reaches the server after another writer's edit takes nothing, and the page asks again over what it reads": [
+  "a resolution that reaches the server after another writer's edit takes nothing, and the page asks again over what its editor shows": [
+    // The read the page asks again from names the peer's edit, whose frame
+    // the editor has not taken: the yes names what the editor shows, which
+    // the server refuses, and the page asks again; once the editor has taken
+    // the edit, a yes decides over it.
+    "dial wsAll type reload peer yes http http yes",
+    "dial wsAll type reload peer yes http http yes http http wsAll yes",
+    "dial wsAll type reload peer yes http http wsAll yes",
     "dial wsAll slow reload peer srvHttp http wsAll",
     "dial wsAll slow reload peer srvHttp http wsAll http yes http wsAll",
     "dial wsAll slow reload peer srvHttp http wsAll http no",

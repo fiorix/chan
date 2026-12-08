@@ -7,8 +7,11 @@
 // from the tab, whose base follows the session while an editor carries its
 // text. chan-server refuses a resolve the session has moved past (409
 // `stale_resolution`) and takes nothing. The page then reads the path once and
-// asks the question again over what that read names, and sends nothing more
-// until the person answers it: a refused request is never sent again blind.
+// asks the question again, and sends nothing more until the person answers
+// it: a refused request is never sent again blind. The dialog's question is
+// asked over what that read names. Reload from disk's and Overwrite disk's
+// yes names, as the first one did, what the tab shows as the person answers:
+// the read can hold text the editor has not shown.
 
 import { afterEach, beforeEach, describe, expect, test, vi, type MockInstance } from "vitest";
 import { api } from "../api/client";
@@ -212,7 +215,7 @@ describe("a resolution the server refuses as asked over a version it has moved p
     ["document", "the banner's Overwrite disk"],
     ["drawing", "Reload from disk"],
     ["drawing", "the banner's Overwrite disk"],
-  ] as const)("a %s, %s: the page reads the path once, asks again saying why, and sends what the read named only on yes", async (kind, choice) => {
+  ] as const)("a %s, %s: the page reads the path once, asks again saying why, and on yes names what the tab shows, not what the read named", async (kind, choice) => {
     resetLayout([conflicted(kind)]);
     resolveSpy = vi.spyOn(api, "resolveSessionConflict")
       .mockRejectedValueOnce(stale(kind))
@@ -224,10 +227,57 @@ describe("a resolution the server refuses as asked over a version it has moved p
 
     expect({ resolves: resolveSpy.mock.calls.length, says: confirmState.message.includes(`${KINDS[kind].path} changed after`) })
       .toEqual({ resolves: 1, says: true });
+    // The read names version 5, which no frame has brought the tab: the
+    // person has not been shown it, and the yes does not choose over it.
     resolveConfirm(true);
     await done;
     await vi.waitFor(() => expect(resolveSpy).toHaveBeenCalledTimes(2));
-    expect(resolveSpy.mock.calls[1]).toEqual([KINDS[kind].path, ACTION[choice], { version: 5, epoch: KINDS[kind].epoch }]);
+    expect(resolveSpy.mock.calls[1]).toEqual([KINDS[kind].path, ACTION[choice], { version: 3, epoch: KINDS[kind].epoch }]);
+  });
+
+  test.each([
+    ["document", "Reload from disk"],
+    ["document", "the banner's Overwrite disk"],
+    ["drawing", "Reload from disk"],
+    ["drawing", "the banner's Overwrite disk"],
+  ] as const)("a %s, %s asked again: the yes names the version the tab shows when the person answers, which its frames moved past the read's", async (kind, choice) => {
+    resetLayout([conflicted(kind)]);
+    resolveSpy = vi.spyOn(api, "resolveSessionConflict")
+      .mockRejectedValueOnce(stale(kind))
+      .mockResolvedValue(answer(kind, "base"));
+    readSpy = vi.spyOn(api, "read").mockResolvedValue(moved(kind));
+    const done = CHOICES[choice](kind);
+    await vi.waitFor(() => expect(readSpy).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => expect(confirmState.open).toBe(true));
+    // The session's frames reach the tab while the question asked again is
+    // open, as an editor that carries the tab's text takes them, and bring it
+    // past what the read named.
+    readTab(TAB)!.authorityVersion = 6;
+    resolveConfirm(true);
+    await done;
+    await vi.waitFor(() => expect(resolveSpy).toHaveBeenCalledTimes(2));
+    expect(resolveSpy.mock.calls[1]).toEqual([KINDS[kind].path, ACTION[choice], { version: 6, epoch: KINDS[kind].epoch }]);
+  });
+
+  test("Reload from disk refused again where the tab still shows the version the server refused: the page asks again, and sends nothing unasked", async () => {
+    resetLayout([conflicted("document")]);
+    resolveSpy = vi.spyOn(api, "resolveSessionConflict").mockRejectedValue(stale("document"));
+    readSpy = vi.spyOn(api, "read").mockResolvedValue(moved("document"));
+    const done = CHOICES["Reload from disk"]("document");
+    await vi.waitFor(() => expect(readSpy).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => expect(confirmState.open).toBe(true));
+    resolveConfirm(true);
+    await vi.waitFor(() => expect(readSpy).toHaveBeenCalledTimes(2));
+    await vi.waitFor(() => expect(confirmState.open).toBe(true));
+    const asking = { resolves: resolveSpy.mock.calls.length, named: resolveSpy.mock.calls.map((call) => call[2]) };
+    resolveConfirm(false);
+    await done;
+
+    expect({ asking, resolves: resolveSpy.mock.calls.length, content: readTab(TAB)!.content }).toEqual({
+      asking: { resolves: 2, named: [{ version: 3, epoch: "object-1" }, { version: 3, epoch: "object-1" }] },
+      resolves: 2,
+      content: "base",
+    });
   });
 
   test.each([

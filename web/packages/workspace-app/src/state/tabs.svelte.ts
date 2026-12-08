@@ -7472,11 +7472,6 @@ function isStaleResolution(e: unknown): boolean {
   return e instanceof ApiError && e.status === 409 && apiErrorCode(e) === "stale_resolution";
 }
 
-/// What a read of the path names, to choose over again.
-function chosenInRead(read: FileResponse): ChosenOver {
-  return { version: read.authority_version ?? null, epoch: read.authority_epoch ?? null };
-}
-
 /// Resolve a live-session conflict explicitly, or adopt the
 /// server-reported on-disk mtime as the classic path's next CAS
 /// token. Another external edit still re-prompts.
@@ -11089,14 +11084,13 @@ async function sendResolution<T>(
 
 /// The Reload itself, the person having chosen the file's text: through the
 /// resolve route where a session holds the tab, by a load otherwise. The
-/// request names what the person chose over (`chosen`): by default what the
-/// tab shows as the person answers.
-async function takeDiskText(t: FileTab, chosen: ChosenOver = chosenOnTab(t)): Promise<void> {
+/// request names what the tab shows as the person answers (`chosenOnTab`).
+async function takeDiskText(t: FileTab): Promise<void> {
   if (sessionReloads(t)) {
     const path = t.path;
     const over = t.content;
     try {
-      await sendResolution(path, "reload", chosen, (response) => {
+      await sendResolution(path, "reload", chosenOnTab(t), (response) => {
         const live = liveFileTabById(t.id);
         if (live && live.path === path) adoptDiskResolution(live, response, over);
       });
@@ -11121,12 +11115,17 @@ async function takeDiskText(t: FileTab, chosen: ChosenOver = chosenOnTab(t)): Pr
 /// edit after the person chose (another window's, or one this page sent after
 /// it gave up on an earlier Reload's request), or another session object holds
 /// the path, and nothing was discarded. The page reads the path once and asks
-/// again over what that read names, so the person chooses over the text the
-/// server holds now; a no, or a read that fails, sends nothing. Only while the
-/// tab is still at that path.
+/// again; a no, or a read that fails, sends nothing. Only while the tab is
+/// still at that path.
+///
+/// A yes names what the tab shows as the person answers, as the first yes
+/// did, and never what the read names: the read can hold text the editor has
+/// not shown (another writer's edit whose frame is still on the socket), and
+/// a Reload chosen over it would discard text the person never saw. Where the
+/// editor has taken that text by the yes, the request names it; where it has
+/// not, the server refuses again and the page asks again.
 async function askReloadAgain(tabId: string, path: string): Promise<void> {
-  const read = await readToAskAgain(path);
-  if (read === null || liveFileTabById(tabId)?.path !== path) return;
+  if (await readToAskAgain(path) === null || liveFileTabById(tabId)?.path !== path) return;
   const ok = await uiConfirm({
     title: "Reload from disk?",
     message: `${path} changed after Reload from disk was chosen, and nothing was reloaded. ${DOC_DISK_CONFLICT_BODY}`,
@@ -11135,7 +11134,7 @@ async function askReloadAgain(tabId: string, path: string): Promise<void> {
   });
   const asked = liveFileTabById(tabId);
   if (!ok || !asked || asked.path !== path) return;
-  await takeDiskText(asked, chosenInRead(read));
+  await takeDiskText(asked);
 }
 
 /// A Reload whose resolve route found no session to resolve (404): the
@@ -11159,17 +11158,18 @@ async function loadWhereNoSessionResolved(tabId: string, path: string, over: str
 export async function overwriteDiskConflict(tabId: string): Promise<void> {
   const found = findFileTabById(tabId);
   if (!found || !found.tab.diskConflicted || found.tab.doc?.firstAttachChoice) return;
-  await askOverwriteDisk(tabId, DOC_DISK_CONFLICT_BODY, null);
+  await askOverwriteDisk(tabId, DOC_DISK_CONFLICT_BODY);
 }
 
 /// Ask Overwrite disk's question with `message` and, on yes, send it, naming
-/// `chosen`, or what the tab shows as the person answers where that is null.
-/// The server refuses an Overwrite chosen over a version the session has
-/// passed, or another session object, and writes nothing: the page reads the
-/// path once and, where a disk conflict still stands, asks again over what
-/// that read names. It sends nothing more where the conflict is over, the
-/// person says no, or the read fails.
-async function askOverwriteDisk(tabId: string, message: string, chosen: ChosenOver | null): Promise<void> {
+/// what the tab shows as the person answers. The server refuses an Overwrite
+/// chosen over a version the session has passed, or another session object,
+/// and writes nothing: the page reads the path once and, where a disk
+/// conflict still stands, asks again, and a yes again names what the tab
+/// shows then, never what the read names, which the editor may not have
+/// shown (`askReloadAgain`). It sends nothing more where the conflict is
+/// over, the person says no, or the read fails.
+async function askOverwriteDisk(tabId: string, message: string): Promise<void> {
   const ok = await uiConfirm({
     title: "Choose the live document or the disk file",
     message,
@@ -11184,7 +11184,7 @@ async function askOverwriteDisk(tabId: string, message: string, chosen: ChosenOv
   if (!asked || !asked.diskConflicted || asked.doc?.firstAttachChoice) return;
   const path = asked.path;
   try {
-    await sendResolution(path, "overwrite", chosen ?? chosenOnTab(asked), (response) => {
+    await sendResolution(path, "overwrite", chosenOnTab(asked), (response) => {
       const live = liveFileTabById(tabId);
       if (live && live.path === path) adoptConflictResolution(live, response, "server");
     });
@@ -11202,11 +11202,7 @@ async function askOverwriteDisk(tabId: string, message: string, chosen: ChosenOv
       notify(`Overwrite disk was not applied: ${path} changed after it was chosen, and its conflict with the disk is over.`);
       return;
     }
-    await askOverwriteDisk(
-      tabId,
-      `${path} changed after Overwrite disk was chosen, and nothing was written. ${DOC_DISK_CONFLICT_BODY}`,
-      chosenInRead(read),
-    );
+    await askOverwriteDisk(tabId, `${path} changed after Overwrite disk was chosen, and nothing was written. ${DOC_DISK_CONFLICT_BODY}`);
   }
 }
 
