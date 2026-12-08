@@ -628,8 +628,9 @@ type FileStreamMeta = Omit<FileResponse, "content"> & { size?: number };
 /// What a person was shown of a live session when they chose a conflict's
 /// resolution: its version and the id of the session object that counts it,
 /// null where the page holds none. An Overwrite also names the disk's file
-/// time its conflict showed (`diskMtimeNs`), where the page holds it: the
-/// server writes over the disk only while the file is still that one.
+/// time its conflict holds (`diskMtimeNs`: null where that conflict is over
+/// a file that is gone, absent where the page was told none), and the server
+/// writes over the disk only while the file is still that one.
 export type ChosenOver = {
   version: number | null;
   epoch: string | null;
@@ -1069,7 +1070,7 @@ const calls = {
       action,
       ...(chosen.version !== null ? { authority_version: chosen.version } : {}),
       ...(chosen.epoch !== null ? { authority_epoch: chosen.epoch } : {}),
-      ...(action === "overwrite" && chosen.diskMtimeNs != null ? { disk_mtime_ns: chosen.diskMtimeNs } : {}),
+      ...(action === "overwrite" && chosen.diskMtimeNs !== undefined ? { disk_mtime_ns: chosen.diskMtimeNs } : {}),
     };
     return action === "overwrite"
       ? mutate<FileResponse>("POST", "/api/session-conflicts/resolve", body)

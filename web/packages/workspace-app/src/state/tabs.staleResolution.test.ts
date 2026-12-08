@@ -25,6 +25,7 @@ import {
   overwriteDiskConflict,
   registerLiveSessionKind,
   reloadConflictedTab,
+  reloadTabFromDisk,
   type FileTab,
 } from "./tabs.svelte";
 import { confirmState, resolveConfirm } from "./confirm.svelte";
@@ -74,10 +75,12 @@ function answer(kind: Kind, content: string): FileResponse {
 }
 
 /// What a read of the path finds once the session has moved on: version 5,
-/// still in conflict unless `conflicted` says otherwise.
+/// still in conflict over the disk's file of time 500 unless `conflicted`
+/// says otherwise.
 function moved(kind: Kind, conflicted = true): FileResponse {
   return { path: KINDS[kind].path, content: "moved on", mtime: 1, mtime_ns: "100", authority_version: 5,
-    authority_epoch: KINDS[kind].epoch ?? undefined, disk_conflicted: conflicted, writable: true };
+    authority_epoch: KINDS[kind].epoch ?? undefined, disk_conflicted: conflicted,
+    ...(conflicted ? { conflict_disk_mtime_ns: "500" } : {}), writable: true };
 }
 
 function stale(kind: Kind): ApiError {
@@ -147,7 +150,7 @@ registerLiveSessionKind({
   fallbackSaved: () => {},
   tookDisk: () => {},
   tookResolution: () => false,
-  diskConflictAt: (tabId) => diskAt.get(tabId) ?? null,
+  diskConflictAt: (tabId) => diskAt.get(tabId),
 });
 
 let resolveSpy: MockInstance;
@@ -184,8 +187,9 @@ describe("a resolution names what the page showed", () => {
     resolveSpy = vi.spyOn(api, "resolveSessionConflict").mockResolvedValue(answer(kind, "base"));
     await CHOICES[choice](kind);
 
-    const disk = choice === "the dialog's Overwrite" ? { diskMtimeNs: "100" } : {};
-    expect(resolveSpy.mock.calls).toEqual([[KINDS[kind].path, ACTION[choice], { version: 3, epoch: KINDS[kind].epoch, ...disk }]]);
+    // The refusal's file time (100) is the session's, never the disk's: the
+    // Overwrite names no disk time the page was not told.
+    expect(resolveSpy.mock.calls).toEqual([[KINDS[kind].path, ACTION[choice], { version: 3, epoch: KINDS[kind].epoch }]]);
   });
 
   // An Overwrite decides over the disk's file as its conflict showed it: the
@@ -213,6 +217,48 @@ describe("a resolution names what the page showed", () => {
       { version: 3, epoch: KINDS[kind].epoch, diskMtimeNs: "700" },
       { version: 3, epoch: KINDS[kind].epoch, diskMtimeNs: "800" },
     ]);
+  });
+
+  // A tab with no session takes the conflict's disk side from its read; a
+  // conflict over a file that is gone names null.
+  test.each([["600", "600"], ["a file that is gone", null]] as const)("a document, the banner's Overwrite disk over a read that named the conflict's disk time %s: the request names it", async (_what, at) => {
+    resetLayout([{ ...conflicted("document"), diskConflicted: false, authorityVersion: null }]);
+    vi.spyOn(api, "readStream").mockResolvedValue({ path: "notes/a.md", content: "base", mtime: 1, mtime_ns: "100",
+      authority_version: 3, authority_epoch: "object-1", disk_conflicted: true, conflict_disk_mtime_ns: at, writable: true });
+    await reloadTabFromDisk(TAB);
+    resolveSpy = vi.spyOn(api, "resolveSessionConflict").mockResolvedValue(answer("document", "base"));
+    await CHOICES["the banner's Overwrite disk"]("document");
+
+    expect(resolveSpy.mock.calls[0]?.[2]).toEqual({ version: 3, epoch: "object-1", diskMtimeNs: at });
+  });
+
+  // A drawing's conflict keeps the disk side it began with: once another
+  // program changed the file, every Overwrite is refused while it stands,
+  // and a read names the same state again. The page offers Reload instead
+  // of asking for the Overwrite again.
+  test.each([
+    ["the banner's Overwrite disk", "drawing"],
+    ["the dialog's Overwrite", "drawing"],
+    ["the banner's Overwrite disk", "document"],
+  ] as const)("%s of a %s refused, and a read naming what it was refused over: Reload is offered, never the Overwrite again", async (choice, kind) => {
+    resetLayout([{ ...conflicted(kind), diskConflictMtimeNs: "500" }]);
+    const same = { ...moved(kind), authority_version: 3 };
+    resolveSpy = vi.spyOn(api, "resolveSessionConflict")
+      .mockRejectedValueOnce(stale(kind))
+      .mockResolvedValue(answer(kind, "from disk"));
+    readSpy = vi.spyOn(api, "read").mockResolvedValue(same);
+    if (choice === "the dialog's Overwrite") conflictDialog.diskMtimeNs = "500";
+    const done = CHOICES[choice](kind);
+    await vi.waitFor(() => expect(readSpy).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => expect(confirmState.open).toBe(true));
+    const asked = { title: confirmState.title, dialog: conflictDialog.open };
+    resolveConfirm(true);
+    await done;
+    await vi.waitFor(() => expect(resolveSpy).toHaveBeenCalledTimes(2));
+
+    expect({ asked, sent: resolveSpy.mock.calls.map((call) => call[1]) }).toEqual({
+      asked: { title: "Reload from disk?", dialog: false }, sent: ["overwrite", "reload"],
+    });
   });
 
   test("Reload from disk names the version the tab holds when the person answers, not one it held before", async () => {
@@ -251,7 +297,7 @@ describe("a resolution the server refuses as asked over a version it has moved p
     // Answered again, the request names what the read found, the disk's file
     // time with an Overwrite.
     await (ACTION[choice] === "reload" ? reloadConflictedTab() : overwriteConflictedTab());
-    const disk = ACTION[choice] === "overwrite" ? { diskMtimeNs: "100" } : {};
+    const disk = ACTION[choice] === "overwrite" ? { diskMtimeNs: "500" } : {};
     expect(resolveSpy.mock.calls.at(-1)).toEqual([KINDS[kind].path, ACTION[choice], { version: 5, epoch: KINDS[kind].epoch, ...disk }]);
   });
 
@@ -277,7 +323,8 @@ describe("a resolution the server refuses as asked over a version it has moved p
     resolveConfirm(true);
     await done;
     await vi.waitFor(() => expect(resolveSpy).toHaveBeenCalledTimes(2));
-    expect(resolveSpy.mock.calls[1]).toEqual([KINDS[kind].path, ACTION[choice], { version: 3, epoch: KINDS[kind].epoch }]);
+    const disk = ACTION[choice] === "overwrite" ? { diskMtimeNs: "500" } : {};
+    expect(resolveSpy.mock.calls[1]).toEqual([KINDS[kind].path, ACTION[choice], { version: 3, epoch: KINDS[kind].epoch, ...disk }]);
   });
 
   test.each([
@@ -301,7 +348,8 @@ describe("a resolution the server refuses as asked over a version it has moved p
     resolveConfirm(true);
     await done;
     await vi.waitFor(() => expect(resolveSpy).toHaveBeenCalledTimes(2));
-    expect(resolveSpy.mock.calls[1]).toEqual([KINDS[kind].path, ACTION[choice], { version: 6, epoch: KINDS[kind].epoch }]);
+    const disk = ACTION[choice] === "overwrite" ? { diskMtimeNs: "500" } : {};
+    expect(resolveSpy.mock.calls[1]).toEqual([KINDS[kind].path, ACTION[choice], { version: 6, epoch: KINDS[kind].epoch, ...disk }]);
   });
 
   test("Reload from disk refused again where the tab still shows the version the server refused: the page asks again, and sends nothing unasked", async () => {

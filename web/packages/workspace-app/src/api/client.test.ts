@@ -855,10 +855,16 @@ describe("raw file writes", () => {
       ));
 
     await api.resolveSessionConflict("notes/a.md", "overwrite", { version: 3, epoch: "object-1", diskMtimeNs: "700" });
+    await api.resolveSessionConflict("notes/a.md", "overwrite", { version: 3, epoch: "object-1", diskMtimeNs: null });
+    await api.resolveSessionConflict("notes/a.md", "overwrite", { version: 3, epoch: "object-1" });
     await api.resolveSessionConflict("notes/a.md", "reload", { version: 3, epoch: "object-1", diskMtimeNs: "700" });
 
+    // A decimal string, null for a conflict over a file that is gone, and
+    // nothing where the page was told no time.
     expect(fetchMock.mock.calls.map(([, init]) => JSON.parse(String(init?.body)))).toEqual([
       { path: "notes/a.md", action: "overwrite", authority_version: 3, authority_epoch: "object-1", disk_mtime_ns: "700" },
+      { path: "notes/a.md", action: "overwrite", authority_version: 3, authority_epoch: "object-1", disk_mtime_ns: null },
+      { path: "notes/a.md", action: "overwrite", authority_version: 3, authority_epoch: "object-1" },
       { path: "notes/a.md", action: "reload", authority_version: 3, authority_epoch: "object-1" },
     ]);
   });

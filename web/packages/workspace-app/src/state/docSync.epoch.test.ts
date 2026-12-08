@@ -1721,7 +1721,9 @@ describe("a push the server refuses", () => {
     expect(f.socket.pushes()).toHaveLength(1);
     // The server read the push and applied none of it.
     f.socket.outbound.length = 0;
-    f.socket.inbound.push({ type: "error", reason, message: "the edit was not applied and is sent again later" });
+    f.socket.inbound.push({ type: "error", reason, message: reason === "moving"
+      ? "the file is being moved; the edit was not applied and is sent again later"
+      : "the edit was not applied and is sent again later" });
     await f.socket.drain();
     f.authority.attachments.delete(f.socket);
     f.socket.drop();

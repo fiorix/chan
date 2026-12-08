@@ -587,6 +587,11 @@ export type FileResponse = {
   /// True when the live authority retained divergent disk state and
   /// requires explicit conflict resolution.
   disk_conflicted?: boolean;
+  /// The disk's file time a disk conflict holds, while `disk_conflicted`: a
+  /// decimal string, or null where the conflict is over a file that is gone.
+  /// What an Overwrite names it decided over. Absent with no conflict, and
+  /// from a server of the previous release.
+  conflict_disk_mtime_ns?: string | null;
   /// True on the resolve route's answer where its reload found the file
   /// gone and the session let go of it: the answer names no file time, and
   /// its text is in no file. Absent elsewhere.

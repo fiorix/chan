@@ -659,8 +659,9 @@ export class DocSession {
   private shadowMtimeNs: string | null = null;
   private shadowConflicted = false;
   /// The disk's file time the conflict frame that began the shadow's
-  /// conflict named, or null where none named one (`diskConflictAt`).
-  private conflictDiskMtimeNs: string | null = null;
+  /// conflict named: null where it named none, which is a conflict over a
+  /// file that is gone, and undefined with no such frame (`diskConflictAt`).
+  private conflictDiskMtimeNs: string | null | undefined = undefined;
   private haveSnapshot = false;
   private firstAttachChoice = false;
   /// The base remains live until collab is installed. An update between a
@@ -2566,7 +2567,7 @@ export class DocSession {
         // text the disk lacks, and its flush, not the conflict's end, says
         // when the disk holds the server's text again.
         this.shadowConflicted = f.active;
-        this.conflictDiskMtimeNs = f.active ? (f.disk_mtime_ns ?? null) : null;
+        this.conflictDiskMtimeNs = f.active ? (f.disk_mtime_ns ?? null) : undefined;
         if (f.active) this.serverDirty = true;
         if (!this.firstAttachChoice && this.firstAttachBase === null) {
           this.tab.diskConflicted = f.active;
@@ -2846,7 +2847,7 @@ export class DocSession {
     this.shadowMtimeNs = f.mtime_ns ?? null;
     // A snapshot names no disk time: a conflict it reports keeps the time a
     // conflict frame named for it, and one it ends drops it.
-    if (f.conflicted !== true) this.conflictDiskMtimeNs = null;
+    if (f.conflicted !== true) this.conflictDiskMtimeNs = undefined;
     this.shadowConflicted = f.conflicted ?? false;
     this.noteDiskStat(f.mtime_ns, f.size);
     this.haveSnapshot = true;
@@ -2960,10 +2961,11 @@ export class DocSession {
   /// whether it has heard text from the server that a tab naming no version
   /// of its own has not shown (`chosenOnTab`).
   /// The disk's file time this session's conflict named, while the session
-  /// holds one: what an Overwrite of the disk decides over. Null with no
-  /// conflict, or one no frame named a time for.
-  diskConflictAt(): string | null {
-    return this.shadowConflicted ? this.conflictDiskMtimeNs : null;
+  /// holds one: what an Overwrite of the disk decides over. Null where the
+  /// conflict is over a file that is gone, undefined with no conflict or
+  /// one no frame has named.
+  diskConflictAt(): string | null | undefined {
+    return this.shadowConflicted ? this.conflictDiskMtimeNs : undefined;
   }
 
   heardAt(): { version: number; epoch: string | null } | null {
@@ -3034,7 +3036,7 @@ export class DocSession {
     this.savedTextInDoubt = false;
     this.serverDirty = false;
     this.shadowConflicted = false;
-    this.conflictDiskMtimeNs = null;
+    this.conflictDiskMtimeNs = undefined;
     this.shadowText = Text.empty;
     this.haveSnapshot = false;
     this.firstAttachBase = null;
@@ -3713,7 +3715,7 @@ registerLiveSessionKind({
     return registry.get(tabId)?.heardAt() ?? null;
   },
   diskConflictAt(tabId: string) {
-    return registry.get(tabId)?.diskConflictAt() ?? null;
+    return registry.get(tabId)?.diskConflictAt();
   },
   // True in every state of a session that has not stopped for good,
   // whatever its socket's state.

@@ -3518,7 +3518,7 @@ describe("conflicts", () => {
   // The conflict frame names the disk's file time, which is the file an
   // Overwrite of the disk decides over: the server writes over it only while
   // the file is still that one.
-  test("Overwrite disk names the disk time the conflict frame named, and none once the conflict ended", async () => {
+  test("Overwrite disk names the disk time the conflict frame named, and null for a frame that names none, a conflict over a file that is gone", async () => {
     const tab = fileTab();
     resetLayout([tab]);
     const { sock, cleanup } = await attached(tab);
@@ -3532,14 +3532,15 @@ describe("conflicts", () => {
     sock.frame({ type: "conflict", active: true, disk_mtime_ns: MTIME });
     await overwrite();
     const first = resolve.mock.calls.at(-1)?.[2];
-    // A conflict that ended and began again with no time named sends none.
+    // A conflict that ended and began again over a file that is gone: the
+    // frame names no time.
     sock.frame({ type: "conflict", active: false });
     sock.frame({ type: "conflict", active: true });
     await overwrite();
 
     expect({ first, second: resolve.mock.calls.at(-1)?.[2] }).toEqual({
       first: expect.objectContaining({ diskMtimeNs: MTIME }),
-      second: expect.not.objectContaining({ diskMtimeNs: expect.anything() }),
+      second: expect.objectContaining({ diskMtimeNs: null }),
     });
     cleanup();
   });

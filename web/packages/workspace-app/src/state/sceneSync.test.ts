@@ -749,7 +749,7 @@ describe("the server's hello, the first frame of a scene socket", () => {
   test("a push refused while a move holds the session: it redials and attaches at the next snapshot, and nothing marks the tab missing", () => {
     const { warn } = silence();
     const { tab, sock } = greeted();
-    sock.frame({ type: "error", message: "the session is moving with its file", reason: "moving" });
+    sock.frame({ type: "error", message: "the file is being moved; the edit was not applied and is sent again later", reason: "moving" });
     sock.drop();
     const refused = { state: tab.doc?.state, missing: tab.fileMissing !== null };
     vi.advanceTimersByTime(600);
