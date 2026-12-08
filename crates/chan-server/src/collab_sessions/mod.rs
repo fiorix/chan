@@ -350,6 +350,43 @@ pub(crate) enum Resolution {
     /// resolve looked it up: it takes and writes nothing, and the resolve
     /// can be asked again of what holds the path now.
     Closed,
+    /// The session no longer holds what the resolve was chosen over
+    /// ([`ChosenOver`]): it took and wrote nothing, and the person is asked
+    /// again over what it holds now.
+    Stale,
+}
+
+/// What the person who chose a resolution was shown of the session: its
+/// version and, for a document, the id of the session object that counts it.
+/// A resolution takes its side only while the session holds that version of
+/// that object, so it never discards or writes over text that reached the
+/// session after the choice. A field the request leaves out is not compared,
+/// so a request that names neither is judged as before.
+#[derive(Clone, Debug)]
+pub(crate) struct ChosenOver {
+    pub(crate) version: Option<u64>,
+    pub(crate) epoch: Option<String>,
+}
+
+impl ChosenOver {
+    /// A resolve that names nothing the person was shown, as a page of the
+    /// previous release sends.
+    #[cfg(test)]
+    pub(crate) const UNNAMED: Self = Self {
+        version: None,
+        epoch: None,
+    };
+
+    /// Whether a session at `version`, of the object `epoch` where it names
+    /// one, holds another text than the one this choice was made over. A
+    /// drawing session names no object, so only its version is compared.
+    pub(crate) fn passed_by(&self, version: u64, epoch: Option<&str>) -> bool {
+        let other_object = matches!(
+            (self.epoch.as_deref(), epoch),
+            (Some(named), Some(own)) if named != own
+        );
+        other_object || self.version.is_some_and(|named| named != version)
+    }
 }
 
 /// How a registry's close ends its sessions.

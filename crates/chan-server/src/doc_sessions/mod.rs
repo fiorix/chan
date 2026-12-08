@@ -90,8 +90,8 @@ use crate::collab_sessions::{
     keep_notices, ClosedSessions, DurableBaseline, FreezeHold, Freezes, HttpReadView,
     HttpWriteView, KeptNotice, RecoveryNotice, SessionConflict, SessionState,
 };
+pub(crate) use crate::collab_sessions::{ChosenOver, HttpReplaceOutcome, Resolution};
 use crate::collab_sessions::{FlushWrite, IoGuard};
-pub(crate) use crate::collab_sessions::{HttpReplaceOutcome, Resolution};
 use crate::disk_echo::{content_hash, DiskEchoRing};
 use crate::doc_sessions::recovery::{
     GoneFiles, RecoveryAuthority, RecoveryBaseline, RecoveryConflict, RecoveryKind, RecoveryRecord,
@@ -2325,6 +2325,12 @@ impl DocSession {
     /// honest error. While `editors` is frozen the session takes nothing, as
     /// it takes no push or classic write then.
     ///
+    /// The reload takes the disk only while the session holds what the
+    /// person chose over (`chosen`), judged under the state lock where the
+    /// reload commits: an edit that reached the session after the choice
+    /// (another window's push, or one a page sent after giving up on its
+    /// request) makes it [`Resolution::Stale`], with nothing discarded.
+    ///
     /// A reload that resolves records the state it leaves (a clean or a
     /// removed session's record removed) before it lets go of `io_lock`,
     /// which the reaper must take: a session the reload left clean is never
@@ -2333,9 +2339,10 @@ impl DocSession {
         self: &Arc<Self>,
         workspace: &Arc<Workspace>,
         editors: &Freezes,
+        chosen: &ChosenOver,
     ) -> Resolution {
         let io = self.lock_io().await;
-        let (resolution, _io) = self.reload_locked(workspace, editors, io).await;
+        let (resolution, _io) = self.reload_locked(workspace, editors, chosen, io).await;
         if resolution == Resolution::Resolved {
             #[cfg(test)]
             self.wait_at_resolve_gate().await;
@@ -2352,6 +2359,7 @@ impl DocSession {
         self: &Arc<Self>,
         workspace: &Arc<Workspace>,
         editors: &Freezes,
+        chosen: &ChosenOver,
         mut io: IoGuard,
     ) -> (Resolution, IoGuard) {
         let ws = Arc::clone(workspace);
@@ -2383,6 +2391,9 @@ impl DocSession {
                 // A close took this session: it takes and writes nothing.
                 if self.closed.load(Ordering::SeqCst) {
                     return (Resolution::Closed, io);
+                }
+                if chosen.passed_by(st.version, Some(self.epoch())) {
+                    return (Resolution::Stale, io);
                 }
                 let was_conflicted = matches!(st.session_state, SessionState::Conflicted(_));
                 st.flushed_mtime_ns = None;
@@ -2416,6 +2427,9 @@ impl DocSession {
                 // A close took this session: it takes and writes nothing.
                 if self.closed.load(Ordering::SeqCst) {
                     return (Resolution::Closed, io);
+                }
+                if chosen.passed_by(st.version, Some(self.epoch())) {
+                    return (Resolution::Stale, io);
                 }
                 if disk_text == st.text {
                     self.commit_reload_locked(&mut st, disk_text, &disk_stat, disk_verbatim, None);
@@ -2509,12 +2523,14 @@ impl DocSession {
     /// told so, and its record says so, unless the failed write met a newer
     /// conflict or the file's removal, which the session then holds instead.
     /// While `editors` is frozen, and once a close took the session, the
-    /// session takes nothing.
+    /// session takes nothing, and so it does where it no longer holds what the
+    /// person chose over (`chosen`, [`Resolution::Stale`]).
     pub(crate) async fn overwrite_conflict(
         self: &Arc<Self>,
         workspace: &Arc<Workspace>,
         self_writes: &SelfWrites,
         editors: &Freezes,
+        chosen: &ChosenOver,
     ) -> Resolution {
         let io = self.lock_io().await;
         let (conflict, flushed_mtime_ns, flushed_size, verbatim) = {
@@ -2525,6 +2541,9 @@ impl DocSession {
             // A close took this session: it takes and writes nothing.
             if self.closed.load(Ordering::SeqCst) {
                 return Resolution::Closed;
+            }
+            if chosen.passed_by(st.version, Some(self.epoch())) {
+                return Resolution::Stale;
             }
             if !matches!(st.session_state, SessionState::Conflicted(_)) {
                 return Resolution::Failed;
@@ -4940,7 +4959,7 @@ pub(crate) async fn characterization_http_trace(
 
     assert_eq!(
         session
-            .reload_from_disk(&workspace, &Freezes::default())
+            .reload_from_disk(&workspace, &Freezes::default(), &ChosenOver::UNNAMED)
             .await,
         Resolution::Resolved
     );
@@ -4956,7 +4975,12 @@ pub(crate) async fn characterization_http_trace(
     session.test_force_conflict("disk external".into(), &second_disk_stat);
     assert_eq!(
         session
-            .overwrite_conflict(&workspace, &SelfWrites::new(), &Freezes::default())
+            .overwrite_conflict(
+                &workspace,
+                &SelfWrites::new(),
+                &Freezes::default(),
+                &ChosenOver::UNNAMED
+            )
             .await,
         Resolution::Resolved
     );
@@ -6137,7 +6161,7 @@ mod tests {
         fx.external_write("a.md", "a\nB\nc\n");
         assert_eq!(
             ha.session()
-                .reload_from_disk(&fx.workspace, &Freezes::default())
+                .reload_from_disk(&fx.workspace, &Freezes::default(), &ChosenOver::UNNAMED)
                 .await,
             Resolution::Resolved
         );
@@ -6583,7 +6607,7 @@ mod tests {
 
         assert_eq!(
             ha.session()
-                .reload_from_disk(&fx.workspace, &Freezes::default())
+                .reload_from_disk(&fx.workspace, &Freezes::default(), &ChosenOver::UNNAMED)
                 .await,
             Resolution::Resolved
         );
@@ -6710,7 +6734,7 @@ mod tests {
         fx.external_write("a.md", disk_two);
         assert_eq!(
             ha.session()
-                .reload_from_disk(&fx.workspace, &Freezes::default())
+                .reload_from_disk(&fx.workspace, &Freezes::default(), &ChosenOver::UNNAMED)
                 .await,
             Resolution::Resolved
         );
@@ -6787,7 +6811,12 @@ mod tests {
         }
         assert_eq!(
             ha.session()
-                .overwrite_conflict(&fx.workspace, &fx.self_writes, &Freezes::default())
+                .overwrite_conflict(
+                    &fx.workspace,
+                    &fx.self_writes,
+                    &Freezes::default(),
+                    &ChosenOver::UNNAMED
+                )
                 .await,
             Resolution::Resolved,
             "keep-mine must land on the first click"
@@ -6871,7 +6900,12 @@ mod tests {
 
         assert_eq!(
             ha.session()
-                .overwrite_conflict(&fx.workspace, &fx.self_writes, &Freezes::default())
+                .overwrite_conflict(
+                    &fx.workspace,
+                    &fx.self_writes,
+                    &Freezes::default(),
+                    &ChosenOver::UNNAMED
+                )
                 .await,
             Resolution::Resolved
         );
@@ -7527,7 +7561,7 @@ mod tests {
         fx.external_write("a.md", "reloaded");
         assert_eq!(
             ha.session()
-                .reload_from_disk(&fx.workspace, &Freezes::default())
+                .reload_from_disk(&fx.workspace, &Freezes::default(), &ChosenOver::UNNAMED)
                 .await,
             Resolution::Resolved
         );
@@ -7535,7 +7569,7 @@ mod tests {
         // An unchanged reload answers with a snapshot.
         assert_eq!(
             ha.session()
-                .reload_from_disk(&fx.workspace, &Freezes::default())
+                .reload_from_disk(&fx.workspace, &Freezes::default(), &ChosenOver::UNNAMED)
                 .await,
             Resolution::Resolved
         );
@@ -8275,7 +8309,7 @@ mod tests {
         drop(handle);
         backdate_detach(&session);
         let resolution = session
-            .reload_from_disk(&fx.workspace, fx.registry.freezes())
+            .reload_from_disk(&fx.workspace, fx.registry.freezes(), &ChosenOver::UNNAMED)
             .await;
         fx.registry.reap_pass();
         session.persist_recovery(&fx.workspace).await;
@@ -8386,7 +8420,11 @@ mod tests {
                 match change {
                     Change::ReloadToClean | Change::ReloadToRemoved => {
                         session
-                            .reload_from_disk(&fx.workspace, fx.registry.freezes())
+                            .reload_from_disk(
+                                &fx.workspace,
+                                fx.registry.freezes(),
+                                &ChosenOver::UNNAMED,
+                            )
                             .await;
                     }
                     Change::Overwrite => {
@@ -8395,6 +8433,7 @@ mod tests {
                                 &fx.workspace,
                                 &fx.self_writes,
                                 fx.registry.freezes(),
+                                &ChosenOver::UNNAMED,
                             )
                             .await;
                     }
@@ -8472,7 +8511,7 @@ mod tests {
             let workspace = Arc::clone(&fx.workspace);
             tokio::spawn(async move {
                 session
-                    .reload_from_disk(&workspace, &Freezes::default())
+                    .reload_from_disk(&workspace, &Freezes::default(), &ChosenOver::UNNAMED)
                     .await
             })
         };
@@ -8534,7 +8573,12 @@ mod tests {
         assert!(session.closed.load(Ordering::Relaxed), "fixture: closed");
         let record_before = record_on_disk(&fx, "a.md");
         let resolution = session
-            .overwrite_conflict(&fx.workspace, &fx.self_writes, &Freezes::default())
+            .overwrite_conflict(
+                &fx.workspace,
+                &fx.self_writes,
+                &Freezes::default(),
+                &ChosenOver::UNNAMED,
+            )
             .await;
         assert_eq!(
             (
@@ -8572,7 +8616,7 @@ mod tests {
         assert!(session.closed.load(Ordering::Relaxed), "fixture: closed");
         let record_before = record_on_disk(&fx, "a.md");
         let resolution = session
-            .reload_from_disk(&fx.workspace, &Freezes::default())
+            .reload_from_disk(&fx.workspace, &Freezes::default(), &ChosenOver::UNNAMED)
             .await;
         assert_eq!(
             (
@@ -8619,10 +8663,15 @@ mod tests {
             )
             .await;
         let reload = session
-            .reload_from_disk(&fx.workspace, fx.registry.freezes())
+            .reload_from_disk(&fx.workspace, fx.registry.freezes(), &ChosenOver::UNNAMED)
             .await;
         let overwrite = session
-            .overwrite_conflict(&fx.workspace, &fx.self_writes, fx.registry.freezes())
+            .overwrite_conflict(
+                &fx.workspace,
+                &fx.self_writes,
+                fx.registry.freezes(),
+                &ChosenOver::UNNAMED,
+            )
             .await;
         assert_eq!(
             (
@@ -8731,7 +8780,12 @@ mod tests {
         fx.external_write("a.md", "alpha disk again\nbeta\n");
         let resolution = handle
             .session()
-            .overwrite_conflict(&fx.workspace, &fx.self_writes, &Freezes::default())
+            .overwrite_conflict(
+                &fx.workspace,
+                &fx.self_writes,
+                &Freezes::default(),
+                &ChosenOver::UNNAMED,
+            )
             .await;
         let last_conflict = drain(&mut frames)
             .into_iter()
@@ -8776,7 +8830,12 @@ mod tests {
             let workspace = Arc::clone(&fx.workspace);
             tokio::spawn(async move {
                 session
-                    .overwrite_conflict(&workspace, &SelfWrites::new(), &Freezes::default())
+                    .overwrite_conflict(
+                        &workspace,
+                        &SelfWrites::new(),
+                        &Freezes::default(),
+                        &ChosenOver::UNNAMED,
+                    )
                     .await
             })
         };
@@ -9105,7 +9164,7 @@ mod tests {
                 tokio::spawn(async move {
                     if reload {
                         session
-                            .reload_from_disk(&workspace, &Freezes::default())
+                            .reload_from_disk(&workspace, &Freezes::default(), &ChosenOver::UNNAMED)
                             .await;
                     } else {
                         reconcile_session(&session, &workspace).await;
@@ -11844,7 +11903,7 @@ mod tests {
         let session = restarted.get("a.md").unwrap();
         assert_eq!(
             session
-                .reload_from_disk(&fx.workspace, &Freezes::default())
+                .reload_from_disk(&fx.workspace, &Freezes::default(), &ChosenOver::UNNAMED)
                 .await,
             Resolution::Resolved
         );

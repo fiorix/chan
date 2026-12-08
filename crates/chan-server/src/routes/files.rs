@@ -13,7 +13,9 @@ use tokio::sync::mpsc;
 
 use chan_workspace::{AtomicWriteKind, BoundedFileReader, DraftPin, FileStat};
 
-use crate::collab_sessions::{HttpReadView, HttpReplaceOutcome, HttpWriteView, Resolution};
+use crate::collab_sessions::{
+    ChosenOver, HttpReadView, HttpReplaceOutcome, HttpWriteView, Resolution,
+};
 use crate::doc_sessions::{flush_session, DocSession};
 use crate::error::{err, err_code, err_from, err_state};
 use crate::extract::{Json, Multipart, Path as AxumPath, Query};
@@ -1836,15 +1838,34 @@ pub struct ConflictResolutionBody {
     root: Option<FileRoot>,
     #[serde(default)]
     draft_id: Option<String>,
+    /// The session version the person was shown when they chose: the
+    /// resolution takes its side only while the session holds it.
+    #[serde(default)]
+    authority_version: Option<u64>,
+    /// The id of the document session object `authority_version` counts in;
+    /// a resolve that names another object takes nothing. A drawing session
+    /// names no object and compares none.
+    #[serde(default)]
+    authority_epoch: Option<String>,
 }
 
 /// Resolve retained disk divergence explicitly. Ordinary PUT remains
 /// non-destructive while a session is conflicted; this route is the
 /// only HTTP surface that may choose either retained side.
+///
+/// A resolution decides only over what the page showed: one that names a
+/// version, or a document's object, the session no longer holds is refused
+/// with 409 `stale_resolution` and takes nothing, so a reload never discards,
+/// and an overwrite never writes, text that reached the session after the
+/// choice. One that names neither is judged without them.
 pub async fn api_resolve_session_conflict(
     State(state): State<Arc<AppState>>,
     Json(body): Json<ConflictResolutionBody>,
 ) -> Response {
+    let chosen = ChosenOver {
+        version: body.authority_version,
+        epoch: body.authority_epoch.clone(),
+    };
     // Ahead of both registries: they are keyed by a bare path, and a
     // draft's path can spell a user file's.
     if crate::routes::doc::names_another_root(body.root, body.draft_id.as_deref()) {
@@ -1873,7 +1894,7 @@ pub async fn api_resolve_session_conflict(
                 Arc::clone(&workspace),
                 Arc::clone(&session),
             );
-            let action = body.action;
+            let (action, chosen) = (body.action, chosen.clone());
             async move {
                 let editors = state.doc_sessions.freezes();
                 match action {
@@ -1884,11 +1905,11 @@ pub async fn api_resolve_session_conflict(
                     // The reload records the state it leaves itself, before
                     // the reaper may close the session.
                     ConflictResolutionAction::Reload => {
-                        session.reload_from_disk(&workspace, editors).await
+                        session.reload_from_disk(&workspace, editors, &chosen).await
                     }
                     ConflictResolutionAction::Overwrite => {
                         session
-                            .overwrite_conflict(&workspace, &state.self_writes, editors)
+                            .overwrite_conflict(&workspace, &state.self_writes, editors, &chosen)
                             .await
                     }
                 }
@@ -1902,6 +1923,7 @@ pub async fn api_resolve_session_conflict(
             Resolution::Resolved => {}
             Resolution::Frozen => return editors_frozen_response("resolution"),
             Resolution::Closed => return session_closed_response("resolution"),
+            Resolution::Stale => return stale_resolution_response("document"),
             Resolution::Failed => {
                 return err(
                     StatusCode::CONFLICT,
@@ -1932,16 +1954,16 @@ pub async fn api_resolve_session_conflict(
                 Arc::clone(&workspace),
                 Arc::clone(&session),
             );
-            let action = body.action;
+            let (action, chosen) = (body.action, chosen);
             async move {
                 let editors = state.scene_sessions.freezes();
                 match action {
                     ConflictResolutionAction::Reload => {
-                        session.reload_conflict(&workspace, editors).await
+                        session.reload_conflict(&workspace, editors, &chosen).await
                     }
                     ConflictResolutionAction::Overwrite => {
                         session
-                            .overwrite_conflict(&workspace, &state.self_writes, editors)
+                            .overwrite_conflict(&workspace, &state.self_writes, editors, &chosen)
                             .await
                     }
                 }
@@ -1955,6 +1977,7 @@ pub async fn api_resolve_session_conflict(
             Resolution::Resolved => {}
             Resolution::Frozen => return editors_frozen_response("resolution"),
             Resolution::Closed => return session_closed_response("resolution"),
+            Resolution::Stale => return stale_resolution_response("drawing"),
             Resolution::Failed => {
                 return err(
                     StatusCode::CONFLICT,
@@ -3664,6 +3687,19 @@ fn session_closed_response(what: &str) -> Response {
         .headers_mut()
         .insert(header::RETRY_AFTER, header::HeaderValue::from_static("1"));
     response
+}
+
+/// The refusal of a resolution whose session no longer holds the version, or
+/// the document object, the person chose over (`Resolution::Stale`): 409
+/// `stale_resolution`, nothing taken. The page reads the path and asks again
+/// over what it holds now rather than send the same request.
+fn stale_resolution_response(kind: &str) -> Response {
+    err_code(
+        StatusCode::CONFLICT,
+        format!("the {kind} changed since this choice was asked; nothing was resolved"),
+        "stale_resolution",
+        serde_json::json!({}),
+    )
 }
 
 async fn write_draft_file(
@@ -12433,6 +12469,275 @@ mod scene_divert_tests {
             (json!("conflicted"), json!("conflicted")),
             "the records after a failed overwrite"
         );
+    }
+
+    /// A resolve that names what the page decided over: the session's
+    /// version and, where given, the session object that counts it.
+    async fn resolve_over(
+        state: &std::sync::Arc<crate::state::AppState>,
+        path: &str,
+        action: &str,
+        version: u64,
+        epoch: Option<&str>,
+    ) -> axum::response::Response {
+        let mut body = json!({ "path": path, "action": action, "authority_version": version });
+        if let Some(epoch) = epoch {
+            body["authority_epoch"] = json!(epoch);
+        }
+        crate::router(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/session-conflicts/resolve")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    }
+
+    /// The ids of a drawing session's elements that are not deleted, from its
+    /// file form.
+    fn scene_ids(canvas: &crate::scene_sessions::SceneAttachHandle) -> Vec<String> {
+        let scene: Value =
+            serde_json::from_str(&canvas.session().http_read_view().content).unwrap();
+        let mut ids: Vec<String> = scene["elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|el| el["isDeleted"] != json!(true))
+            .map(|el| el["id"].as_str().unwrap().to_string())
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    /// A resolution decides only over what the page saw. A reload or an
+    /// overwrite that names a version of a document's or a drawing's session
+    /// the session has moved past since (another window's edit after the
+    /// person chose) is refused with 409 `stale_resolution` and takes
+    /// nothing: the conflict stands, the later edit stays in the session, and
+    /// the file is as it was. Asked again over the version the session holds
+    /// now, each resolves.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_resolution_asked_over_a_version_the_session_has_moved_past_takes_nothing() {
+        for action in ["reload", "overwrite"] {
+            let (_cfg, root, state) = divert_app();
+            let (doc, canvas) = conflicted_note_and_board(&state).await;
+            let doc_seen = doc.session().http_read_view();
+            let scene_seen = canvas.session().http_read_view().authority_version;
+            let board_on_disk = std::fs::read_to_string(root.path().join("b.excalidraw")).unwrap();
+            doc.session()
+                .apply_replace("$peer", "mine\npeer\n")
+                .unwrap();
+            canvas
+                .push(
+                    vec![elem("x", 2, 2, "a1"), elem("y", 1, 1, "a2")],
+                    None,
+                    None,
+                )
+                .unwrap();
+
+            let doc_answer = resolve_over(
+                &state,
+                "n.md",
+                action,
+                doc_seen.authority_version,
+                doc_seen.epoch.as_deref(),
+            )
+            .await;
+            let scene_answer = resolve_over(&state, "b.excalidraw", action, scene_seen, None).await;
+            let (doc_status, scene_status) = (doc_answer.status(), scene_answer.status());
+            let (doc_body, scene_body_seen) =
+                (body_json(doc_answer).await, body_json(scene_answer).await);
+            assert_eq!(
+                (doc_status, scene_status),
+                (StatusCode::CONFLICT, StatusCode::CONFLICT),
+                "a {action} asked over a passed version: {doc_body} {scene_body_seen}"
+            );
+            assert_eq!(
+                doc_body,
+                json!({
+                    "error": "the document changed since this choice was asked; nothing was resolved",
+                    "code": "stale_resolution",
+                }),
+                "the refusal of a document's {action}"
+            );
+            assert_eq!(
+                scene_body_seen,
+                json!({
+                    "error": "the drawing changed since this choice was asked; nothing was resolved",
+                    "code": "stale_resolution",
+                }),
+                "the refusal of a drawing's {action}"
+            );
+            assert_eq!(
+                (
+                    doc.session().authority_view().0,
+                    doc.session().http_read_view().disk_conflicted,
+                    canvas.session().http_read_view().disk_conflicted,
+                    scene_ids(&canvas),
+                ),
+                (
+                    "mine\npeer\n".to_string(),
+                    true,
+                    true,
+                    vec!["x".to_string(), "y".to_string()],
+                ),
+                "(the document's text, its conflict, the drawing's conflict, its elements) after a refused {action}"
+            );
+            assert_eq!(
+                (
+                    std::fs::read_to_string(root.path().join("n.md")).unwrap(),
+                    std::fs::read_to_string(root.path().join("b.excalidraw")).unwrap(),
+                ),
+                ("theirs\n".to_string(), board_on_disk.clone()),
+                "the files after a refused {action}"
+            );
+
+            let doc_now = doc.session().http_read_view();
+            let scene_now = canvas.session().http_read_view().authority_version;
+            assert_eq!(
+                resolve_over(
+                    &state,
+                    "n.md",
+                    action,
+                    doc_now.authority_version,
+                    doc_now.epoch.as_deref()
+                )
+                .await
+                .status(),
+                StatusCode::OK,
+                "a document's {action} asked over the version the session holds"
+            );
+            assert_eq!(
+                resolve_over(&state, "b.excalidraw", action, scene_now, None)
+                    .await
+                    .status(),
+                StatusCode::OK,
+                "a drawing's {action} asked over the version the session holds"
+            );
+            if action == "reload" {
+                assert_eq!(doc.session().authority_view().0, "theirs\n");
+                assert_eq!(scene_ids(&canvas), vec!["x".to_string()]);
+            } else {
+                assert_eq!(
+                    std::fs::read_to_string(root.path().join("n.md")).unwrap(),
+                    "mine\npeer\n"
+                );
+                assert!(std::fs::read_to_string(root.path().join("b.excalidraw"))
+                    .unwrap()
+                    .contains("\"y\""));
+            }
+        }
+    }
+
+    /// A document's version counts in one session object: a resolve that
+    /// names another object is refused whatever version it names, and one
+    /// that names a version and no object is judged by the version alone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_document_resolution_asked_over_another_object_takes_nothing() {
+        for action in ["reload", "overwrite"] {
+            let (_cfg, root, state) = divert_app();
+            let (doc, _canvas) = conflicted_note_and_board(&state).await;
+            let seen = doc.session().http_read_view();
+            let answer = resolve_over(
+                &state,
+                "n.md",
+                action,
+                seen.authority_version,
+                Some("another-object"),
+            )
+            .await;
+            assert_eq!(
+                answer.status(),
+                StatusCode::CONFLICT,
+                "a {action} asked over another object"
+            );
+            assert_eq!(body_json(answer).await["code"], json!("stale_resolution"));
+            assert_eq!(
+                (
+                    doc.session().authority_view().0,
+                    doc.session().http_read_view().disk_conflicted,
+                    std::fs::read_to_string(root.path().join("n.md")).unwrap(),
+                ),
+                ("mine\n".to_string(), true, "theirs\n".to_string()),
+                "(text, conflict, file) after a {action} over another object"
+            );
+            assert_eq!(
+                resolve_over(&state, "n.md", action, seen.authority_version, None)
+                    .await
+                    .status(),
+                StatusCode::OK,
+                "a {action} that names the version the session holds and no object"
+            );
+        }
+    }
+
+    /// Reload from disk works in every state of a document session, and
+    /// discards what the session holds unwritten. Asked over a version the
+    /// session has passed since (a page that gave up on its request and
+    /// typed on, or another window that typed after the click), it is
+    /// refused and discards nothing: the later text stays in the session,
+    /// whether the file is there or gone. Over the version it holds, the
+    /// reload takes the disk.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reload_from_disk_asked_over_a_passed_version_discards_nothing() {
+        for gone in [false, true] {
+            let (_cfg, root, state) = divert_app();
+            let workspace = state.try_workspace().unwrap();
+            workspace.write_text("n.md", "one\n").unwrap();
+            let mut doc = state
+                .doc_sessions
+                .attach(&workspace, "n.md", "win-1", None)
+                .await
+                .unwrap();
+            let _ = doc.take_frames();
+            doc.session().apply_replace("$test", "one\nmine\n").unwrap();
+            let seen = doc.session().http_read_view();
+            doc.session()
+                .apply_replace("$test", "one\nmine\nlater\n")
+                .unwrap();
+            if gone {
+                std::fs::remove_file(root.path().join("n.md")).unwrap();
+            }
+            let answer = resolve_over(
+                &state,
+                "n.md",
+                "reload",
+                seen.authority_version,
+                seen.epoch.as_deref(),
+            )
+            .await;
+            assert_eq!(
+                answer.status(),
+                StatusCode::CONFLICT,
+                "a reload over a passed version (file gone: {gone})"
+            );
+            assert_eq!(body_json(answer).await["code"], json!("stale_resolution"));
+            assert_eq!(
+                (doc.session().authority_view().0, doc.session().is_removed()),
+                ("one\nmine\nlater\n".to_string(), false),
+                "(the session's text, removed) after a refused reload (file gone: {gone})"
+            );
+            let now = doc.session().http_read_view();
+            let answer = resolve_over(
+                &state,
+                "n.md",
+                "reload",
+                now.authority_version,
+                now.epoch.as_deref(),
+            )
+            .await;
+            if gone {
+                assert_eq!(answer.status(), StatusCode::NOT_FOUND);
+                assert!(doc.session().is_removed());
+            } else {
+                assert_eq!(answer.status(), StatusCode::OK);
+                assert_eq!(doc.session().authority_view().0, "one\n");
+            }
+        }
     }
 
     #[tokio::test]

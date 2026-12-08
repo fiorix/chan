@@ -61,8 +61,8 @@ use crate::collab_sessions::{
     keep_notices, ClosedSessions, DurableBaseline, FreezeHold, Freezes, HttpReadView,
     HttpWriteView, KeptNotice, MergeOutcome, RecoveryNotice, SessionConflict, SessionState,
 };
+pub(crate) use crate::collab_sessions::{ChosenOver, HttpReplaceOutcome, Resolution};
 use crate::collab_sessions::{FlushWrite, IoGuard};
-pub(crate) use crate::collab_sessions::{HttpReplaceOutcome, Resolution};
 use crate::disk_echo::{content_hash, DiskEchoRing};
 use crate::doc_sessions::recovery::{
     self, GoneFiles, RecoveryAuthority, RecoveryBaseline, RecoveryConflict, RecoveryKind,
@@ -1496,14 +1496,18 @@ impl SceneSession {
     ///
     /// A reload that resolves records the state it leaves before it lets go
     /// of `io_lock`, which the reaper must take, as a document session's
-    /// reload does.
+    /// reload does. As a document session's, it takes the disk side only
+    /// while the session is at the version the person chose over (`chosen`;
+    /// a drawing session names no object), and is otherwise
+    /// [`Resolution::Stale`] with nothing taken.
     pub(crate) async fn reload_conflict(
         self: &Arc<Self>,
         workspace: &Arc<Workspace>,
         editors: &Freezes,
+        chosen: &ChosenOver,
     ) -> Resolution {
         let _io = self.io_lock.lock().await;
-        let resolution = self.reload_conflict_locked(editors);
+        let resolution = self.reload_conflict_locked(editors, chosen);
         if resolution == Resolution::Resolved {
             #[cfg(test)]
             self.wait_at_resolve_gate().await;
@@ -1515,7 +1519,7 @@ impl SceneSession {
     }
 
     /// [`Self::reload_conflict`] with `io_lock` held by the caller.
-    fn reload_conflict_locked(&self, editors: &Freezes) -> Resolution {
+    fn reload_conflict_locked(&self, editors: &Freezes, chosen: &ChosenOver) -> Resolution {
         let mut st = self.lock_state();
         if editors.held() {
             return Resolution::Frozen;
@@ -1523,6 +1527,9 @@ impl SceneSession {
         // A close took this session: it takes and writes nothing.
         if self.closed.load(Ordering::SeqCst) {
             return Resolution::Closed;
+        }
+        if chosen.passed_by(st.version, None) {
+            return Resolution::Stale;
         }
         let (disk_version, disk_mtime_ns, disk_content) = match &st.session_state {
             SessionState::Conflicted(conflict) => (
@@ -1595,12 +1602,14 @@ impl SceneSession {
     /// over the disk side it held, and its record says so, unless the
     /// failed write met a newer conflict or the file's removal, which the
     /// session then holds instead. While `editors` is frozen the session
-    /// takes nothing.
+    /// takes nothing, and so it does where it is no longer at the version
+    /// the person chose over (`chosen`, [`Resolution::Stale`]).
     pub(crate) async fn overwrite_conflict(
         self: &Arc<Self>,
         workspace: &Arc<Workspace>,
         self_writes: &SelfWrites,
         editors: &Freezes,
+        chosen: &ChosenOver,
     ) -> Resolution {
         let io = self.lock_io().await;
         let (conflict, flushed_mtime_ns, flushed_size, verbatim) = {
@@ -1611,6 +1620,9 @@ impl SceneSession {
             // A close took this session: it takes and writes nothing.
             if self.closed.load(Ordering::SeqCst) {
                 return Resolution::Closed;
+            }
+            if chosen.passed_by(st.version, None) {
+                return Resolution::Stale;
             }
             if !matches!(st.session_state, SessionState::Conflicted(_)) {
                 return Resolution::Failed;
@@ -3432,7 +3444,7 @@ pub(crate) async fn characterization_http_trace(
 
     assert_eq!(
         session
-            .reload_conflict(&workspace, &Freezes::default())
+            .reload_conflict(&workspace, &Freezes::default(), &ChosenOver::UNNAMED)
             .await,
         Resolution::Resolved
     );
@@ -3448,7 +3460,12 @@ pub(crate) async fn characterization_http_trace(
     session.test_force_conflict(second_disk, &second_disk_stat);
     assert_eq!(
         session
-            .overwrite_conflict(&workspace, &SelfWrites::new(), &Freezes::default())
+            .overwrite_conflict(
+                &workspace,
+                &SelfWrites::new(),
+                &Freezes::default(),
+                &ChosenOver::UNNAMED
+            )
             .await,
         Resolution::Resolved
     );
@@ -3982,7 +3999,7 @@ mod tests {
 
         assert_eq!(
             ha.session()
-                .reload_conflict(&fx.workspace, &Freezes::default())
+                .reload_conflict(&fx.workspace, &Freezes::default(), &ChosenOver::UNNAMED)
                 .await,
             Resolution::Resolved
         );
@@ -4054,7 +4071,12 @@ mod tests {
 
         assert_eq!(
             ha.session()
-                .overwrite_conflict(&fx.workspace, &fx.self_writes, &Freezes::default())
+                .overwrite_conflict(
+                    &fx.workspace,
+                    &fx.self_writes,
+                    &Freezes::default(),
+                    &ChosenOver::UNNAMED
+                )
                 .await,
             Resolution::Resolved
         );
@@ -4944,7 +4966,7 @@ mod tests {
         drop(handle);
         backdate_detach(&session);
         let resolution = session
-            .reload_conflict(&fx.workspace, fx.registry.freezes())
+            .reload_conflict(&fx.workspace, fx.registry.freezes(), &ChosenOver::UNNAMED)
             .await;
         fx.registry.reap_pass();
         session.persist_recovery(&fx.workspace).await;
@@ -5068,7 +5090,11 @@ mod tests {
                 match change {
                     Change::ReloadToClean | Change::ReloadToRemoved => {
                         session
-                            .reload_conflict(&fx.workspace, fx.registry.freezes())
+                            .reload_conflict(
+                                &fx.workspace,
+                                fx.registry.freezes(),
+                                &ChosenOver::UNNAMED,
+                            )
                             .await;
                     }
                     Change::Overwrite => {
@@ -5077,6 +5103,7 @@ mod tests {
                                 &fx.workspace,
                                 &fx.self_writes,
                                 fx.registry.freezes(),
+                                &ChosenOver::UNNAMED,
                             )
                             .await;
                     }
@@ -5156,7 +5183,7 @@ mod tests {
             let workspace = Arc::clone(&fx.workspace);
             tokio::spawn(async move {
                 session
-                    .reload_conflict(&workspace, &Freezes::default())
+                    .reload_conflict(&workspace, &Freezes::default(), &ChosenOver::UNNAMED)
                     .await
             })
         };
@@ -5218,7 +5245,7 @@ mod tests {
         let text_before = session.http_read_view().content;
         let record_before = record_on_disk(&fx, "b.excalidraw", "x");
         let resolution = session
-            .reload_conflict(&fx.workspace, &Freezes::default())
+            .reload_conflict(&fx.workspace, &Freezes::default(), &ChosenOver::UNNAMED)
             .await;
         assert_eq!(
             (
@@ -5256,10 +5283,15 @@ mod tests {
             fx.registry.freezes(),
         );
         let reload = session
-            .reload_conflict(&fx.workspace, fx.registry.freezes())
+            .reload_conflict(&fx.workspace, fx.registry.freezes(), &ChosenOver::UNNAMED)
             .await;
         let overwrite = session
-            .overwrite_conflict(&fx.workspace, &fx.self_writes, fx.registry.freezes())
+            .overwrite_conflict(
+                &fx.workspace,
+                &fx.self_writes,
+                fx.registry.freezes(),
+                &ChosenOver::UNNAMED,
+            )
             .await;
         assert_eq!(
             (
@@ -5297,7 +5329,12 @@ mod tests {
         assert!(session.closed.load(Ordering::Relaxed), "fixture: closed");
         let record_before = record_on_disk(&fx, "b.excalidraw", "x");
         let resolution = session
-            .overwrite_conflict(&fx.workspace, &fx.self_writes, &Freezes::default())
+            .overwrite_conflict(
+                &fx.workspace,
+                &fx.self_writes,
+                &Freezes::default(),
+                &ChosenOver::UNNAMED,
+            )
             .await;
         let on_disk = Scene::parse(&fx.workspace.read_text("b.excalidraw").unwrap())
             .unwrap()
@@ -5400,7 +5437,12 @@ mod tests {
         drain(&mut rx);
         let resolution = ha
             .session()
-            .overwrite_conflict(&fx.workspace, &fx.self_writes, &Freezes::default())
+            .overwrite_conflict(
+                &fx.workspace,
+                &fx.self_writes,
+                &Freezes::default(),
+                &ChosenOver::UNNAMED,
+            )
             .await;
         let on_disk = Scene::parse(&fx.workspace.read_text("b.excalidraw").unwrap())
             .unwrap()
@@ -5456,7 +5498,12 @@ mod tests {
             let workspace = Arc::clone(&fx.workspace);
             tokio::spawn(async move {
                 session
-                    .overwrite_conflict(&workspace, &SelfWrites::new(), &Freezes::default())
+                    .overwrite_conflict(
+                        &workspace,
+                        &SelfWrites::new(),
+                        &Freezes::default(),
+                        &ChosenOver::UNNAMED,
+                    )
                     .await
             })
         };
@@ -7453,7 +7500,12 @@ mod tests {
         let session = restarted.get("b.excalidraw").unwrap();
         assert_eq!(
             session
-                .overwrite_conflict(&fx.workspace, &fx.self_writes, &Freezes::default())
+                .overwrite_conflict(
+                    &fx.workspace,
+                    &fx.self_writes,
+                    &Freezes::default(),
+                    &ChosenOver::UNNAMED
+                )
                 .await,
             Resolution::Resolved
         );
