@@ -1290,6 +1290,11 @@ const SCHEDULES: Record<string, readonly string[]> = {
     "dial remove wsAll save http reload peer dial peer revert",
     "dial wsAll drop reload peer t1 dial peer revert",
   ],
+  "Overwrite disk's answer older than the session's frames ends no conflict the session has said since": [
+    "dial wsAll type srvRead type extEdit wsAll overwriteDisk yes srvRead revert",
+    "dial wsAll type srvRead type extEdit wsAll overwriteDisk yes srvRead revert wsAll http",
+    "dial wsAll type srvRead type extEdit wsAll overwriteDisk yes srvRead revert http wsAll",
+  ],
   "a close or a move to another window whose save waited while a load began keeps the text": [
     "reload extEdit type close",
     "reload extEdit type moveOut",

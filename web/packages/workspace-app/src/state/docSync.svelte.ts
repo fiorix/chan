@@ -2802,6 +2802,15 @@ export class DocSession {
   /// in doubt for the next snapshot to judge.
   takeResolvedText(answer: ResolvedText, took: ResolutionTook): void {
     if (took === "server") {
+      // The answer says what the server held when it resolved, and it can
+      // reach the page after frames the server sent later. Where the shadow
+      // is past the version the answer names, this session has heard the
+      // server since, another conflict with the disk included, and the tab's
+      // conflict is as the socket last said, not as the older answer says.
+      if (this.haveSnapshot && answer.version !== null && versionLineage(answer.epoch, this.shadowEpoch) !== "other" &&
+          this.shadowVersion > answer.version) {
+        this.tab.diskConflicted = this.shadowConflicted;
+      }
       if (this.textKnownWritten()) endUnsavedMark(this.tab, "chosen");
       return;
     }
