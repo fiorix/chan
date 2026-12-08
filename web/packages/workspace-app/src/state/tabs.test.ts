@@ -4028,7 +4028,9 @@ describe("file tab loading", () => {
       writable: true,
     });
 
-    beginMissingFileReopen(tab.id, "open");
+    // Armed with the person's answer: the tab's text may be its only copy,
+    // and the re-open asked before replacing it.
+    beginMissingFileReopen(tab.id, "open", true);
     await openInPane(activePane().id, "notes/new.md");
 
     expect(activePane().tabs).toHaveLength(1);
