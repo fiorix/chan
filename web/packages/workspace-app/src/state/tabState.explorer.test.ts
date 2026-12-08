@@ -1873,6 +1873,17 @@ const SCHEDULES: Record<string, readonly string[]> = {
     "dial wsAll type srvRead wsAll extEdit wsAll slow overwriteDisk yes timeout type srvRead wsAll srvHttp wsAll",
     "dial wsAll type srvRead wsAll extEdit wsAll stalled overwriteDisk yes timeout srvHttp wsAll",
     "dial wsAll srvClosed wsAll extEdit type save http slow dlgReload timeout type srvHttp",
+    // A tab whose session has not heard the server names no version and has
+    // shown none of the session's text: its Reload is not sent, so no request
+    // the page gave up on reaches the server after what is typed.
+    "slow reload type timeout",
+    "stalled reload timeout type",
+    "t35 type reload slow yes timeout t35 typeInLine",
+    // The same while Reload from disk asks over a missing file's text, and a
+    // session takes the file another save put back, and a peer edits it.
+    "dial remove wsAll save reload http dial peer yes",
+    "dial remove wsAll save http dial peer reload",
+    "dial remove wsAll save slow http reload dial peer",
   ],
   "a move's own removed, heard before the move is answered, marks nothing, and what is typed meanwhile goes with the tab": [
     // The removed first, then the answer.
@@ -2169,13 +2180,7 @@ const SCHEDULES: Record<string, readonly string[]> = {
 /// Schedules that break a rule, each pinned as the open defect it is. An
 /// event written with a leading "!" is let through where the walks would
 /// hold it back.
-const OPEN: Record<string, string> = {
-  // A Reload from a tab whose session has heard nothing names no version, so
-  // the server judges it without one; given up at its deadline, it can reach
-  // the server after the page sent an edit typed since, and discard it.
-  "a Reload that names no version, given up and taken after an edit typed since": "slow reload type timeout",
-  "a Reload that names no version, answered yes, given up and taken after an edit typed since": "t35 type reload slow yes timeout t35 typeInLine",
-};
+const OPEN: Record<string, string> = {};
 
 describe.each(Object.entries(SCHEDULES))("%s", (_what, schedules) => {
   test.each(schedules)("%s", async (events) => {

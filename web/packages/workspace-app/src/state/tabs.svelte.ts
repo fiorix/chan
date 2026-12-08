@@ -7524,15 +7524,19 @@ function chosenInDialog(asked: ConflictEntry): ChosenOver {
 ///
 /// A tab that names no version has shown none of a session's text: its text
 /// was read over the files route, and a choice holds it, or no editor has
-/// taken the session's text in. Where its live session has heard the server,
-/// that session holds text the person never saw, and a resolution named over
-/// a version the tab never showed would decide over it: null, and nothing is
-/// sent (`notShownSentence`). A tab whose session has heard nothing yet names
-/// nothing, and its resolution is judged as one from the previous release
-/// is.
+/// taken the session's text in, or its session has not heard the server yet.
+/// Where a live session of the page holds such a tab, or has heard the
+/// server for it, the server's session can hold text the person never saw
+/// (another writer's, or this page's sent after a request it gave up on), and
+/// a resolution that names nothing would be judged with no guard and decide
+/// over all of it: null, and nothing is sent (`notShownSentence`). With no
+/// such session the tab names nothing, and its resolution is judged as one
+/// from the previous release is.
 function chosenOnTab(t: FileTab): ChosenOver | null {
   if (t.authorityVersion != null) return { version: t.authorityVersion, epoch: t.authorityEpoch ?? null };
-  if (sessionHeardQueries.some((heard) => heard(t.id) !== null)) return null;
+  if (isDocAttached(t) || docSavePausedQueries.some((q) => q(t.id)) || sessionHeardQueries.some((heard) => heard(t.id) !== null)) {
+    return null;
+  }
   return { version: null, epoch: null };
 }
 

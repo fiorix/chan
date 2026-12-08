@@ -124,10 +124,10 @@ describe("forceReloadFromDisk", () => {
   });
 
   test("an attached clean tab resolves server-side without a prompt", async () => {
-    const tab = fileTab({ doc: { state: "attached", peers: 0 } });
+    const tab = fileTab({ doc: { state: "attached", peers: 0 }, authorityVersion: 2, authorityEpoch: "object-1" });
     resetLayout([tab]);
     await forceReloadFromDisk(tab.id);
-    expect(resolveSpy).toHaveBeenCalledWith("notes/a.md", "reload", { version: null, epoch: null });
+    expect(resolveSpy).toHaveBeenCalledWith("notes/a.md", "reload", { version: 2, epoch: "object-1" });
     expect(readTab(tab.id)?.content).toBe("disk content");
   });
 
@@ -142,7 +142,7 @@ describe("forceReloadFromDisk", () => {
 
   test("a 404 (no live session) falls back to the classic re-fetch", async () => {
     resolveSpy.mockRejectedValue(new ApiError(404, "no live session"));
-    const tab = fileTab({ doc: { state: "attached", peers: 0 } });
+    const tab = fileTab({ doc: { state: "attached", peers: 0 }, authorityVersion: 2, authorityEpoch: "object-1" });
     resetLayout([tab]);
     await forceReloadFromDisk(tab.id);
     expect(readStreamSpy).toHaveBeenCalled();
@@ -153,7 +153,7 @@ describe("forceReloadFromDisk", () => {
     // The diverted GET would re-serve the stale authority as if it
     // were a reload; the client must not fall back there.
     resolveSpy.mockRejectedValue(new ApiError(409, "could not be resolved"));
-    const tab = fileTab({ doc: { state: "attached", peers: 0 } });
+    const tab = fileTab({ doc: { state: "attached", peers: 0 }, authorityVersion: 2, authorityEpoch: "object-1" });
     resetLayout([tab]);
     await forceReloadFromDisk(tab.id);
     expect(readStreamSpy).not.toHaveBeenCalled();
@@ -161,7 +161,7 @@ describe("forceReloadFromDisk", () => {
   });
 
   test("confirmed-but-unflushed authority edits still prompt", async () => {
-    const tab = fileTab({ doc: { state: "attached", peers: 0 } });
+    const tab = fileTab({ doc: { state: "attached", peers: 0 }, authorityVersion: 2, authorityEpoch: "object-1" });
     unflushedIds.add(tab.id);
     resetLayout([tab]);
     const done = forceReloadFromDisk(tab.id);

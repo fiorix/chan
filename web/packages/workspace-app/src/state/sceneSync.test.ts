@@ -2220,19 +2220,24 @@ describe("Overwrite disk's answer on a drawing whose board holds its session's s
   // Guards, as the classic adoption has them: the answer is all such a tab has.
   const THEIRS = bufferOf("e1", "theirs");
 
-  test("a session that has heard nothing yet has no word of its own: the tab takes the answer's scene, version and conflict", async () => {
+  // The tab names no version of the session, which has heard nothing yet:
+  // an Overwrite that names nothing would be judged with no guard, so none
+  // is sent, and the tab keeps its scene and its conflict.
+  test("a session that has heard nothing yet: Overwrite disk is not sent, and the tab keeps its scene and conflict", async () => {
     const [tab] = installTabs([sceneTab({ content: E1, saved: E1, diskConflicted: true })]);
     const session = acquireSceneSession(tab!)!;
     const binding = new FakeBinding();
     binding.session = session;
     session.bindCanvas(binding);
     lastSocket().open();
-    const chosen = await overwriteChosen(tab!);
-    chosen.answer(answered(THEIRS, 4));
-    await chosen.done;
+    const resolve = vi.spyOn(api, "resolveSessionConflict");
+    const done = overwriteDiskConflict(tab!.id);
+    await vi.waitFor(() => expect(confirmState.open).toBe(true));
+    resolveConfirm(true);
+    await done;
 
-    expect({ state: tab!.doc?.state, ...reads(tab!) }).toEqual({
-      state: "connecting", content: THEIRS, saved: THEIRS, version: 4, conflicted: false,
+    expect({ sent: resolve.mock.calls.length, content: tab!.content, conflicted: tab!.diskConflicted === true }).toEqual({
+      sent: 0, content: E1, conflicted: true,
     });
   });
 

@@ -1451,23 +1451,22 @@ describe("Overwrite disk whose answer is older than what the session has heard s
     });
   });
 
-  // A guard: a session that has heard the server say nothing yet has no word
-  // of its own, and the tab takes the answer's, whichever it is.
-  test.each([[false, "ended"], [true, "still held"]] as const)("before the session's first snapshot, the tab takes the answer's word of the conflict: %s, %s", async (held, _what) => {
+  // A session that has heard the server say nothing yet holds the tab, and
+  // the tab has shown none of the session's text: an Overwrite that names
+  // nothing would be judged with no guard, so none is sent.
+  test("before the session's first snapshot, Overwrite disk is not sent, and the tab keeps its conflict", async () => {
     resetLayout([fileTab({ id: "writer", mode: "source", content: "hello", saved: "hello", diskConflicted: true })]);
     const authority = new Authority("hello");
     server = authority;
     acquireDocSession(readTab("writer")!);
-    vi.spyOn(api, "resolveSessionConflict").mockResolvedValue({ path: "notes/a.md", content: "hello", mtime: 3, mtime_ns: "3000000000",
-      authority_version: 0, authority_epoch: authority.epoch, disk_conflicted: held, writable: true } as Awaited<ReturnType<typeof api.resolveSessionConflict>>);
-    const before = writer().diskConflicted === true;
+    const resolve = vi.spyOn(api, "resolveSessionConflict");
     const overwriting = overwriteDiskConflict("writer");
     await micro();
     if (confirmState.open) resolveConfirm(true);
     await overwriting;
     await micro();
 
-    expect({ before, after: writer().diskConflicted === true }).toEqual({ before: true, after: held });
+    expect({ sent: resolve.mock.calls.length, conflict: writer().diskConflicted === true }).toEqual({ sent: 0, conflict: true });
   });
 });
 
@@ -8730,20 +8729,20 @@ describe("a disk conflict's resolution ends nothing that is not settled and eras
     });
   });
 
-  test("Reload from disk over an empty file before the session's first snapshot names the answer's version, server object and file time on the tab", async () => {
+  // The session holds the tab and has heard nothing: a Reload that names
+  // nothing would be judged with no guard, so none is sent.
+  test("Reload from disk over an empty file before the session's first snapshot is not sent, and the tab names nothing new", async () => {
     await greeted("");
-    vi.spyOn(api, "resolveSessionConflict").mockResolvedValue({ path: "notes/a.md", content: "", mtime: 2,
-      mtime_ns: "2000000000", authority_version: 0, authority_epoch: "epoch-real", disk_conflicted: false, writable: true });
+    const resolve = vi.spyOn(api, "resolveSessionConflict");
+    const before = { saved: writer().saved, version: writer().authorityVersion ?? null, mtimeNs: writer().savedMtimeNs ?? null };
     const reloading = forceReloadFromDisk("writer");
     await micro();
     if (confirmState.open) resolveConfirm(true);
     await reloading;
     await micro();
     const t = writer();
-    expect({ saved: t.saved, version: t.authorityVersion ?? null, epoch: t.authorityEpoch ?? null,
-      mtimeNs: t.savedMtimeNs ?? null, mtime: t.savedMtime ?? null }).toEqual({
-      saved: "", version: 0, epoch: "epoch-real", mtimeNs: "2000000000", mtime: 2,
-    });
+    expect({ sent: resolve.mock.calls.length, after: { saved: t.saved, version: t.authorityVersion ?? null, mtimeNs: t.savedMtimeNs ?? null } })
+      .toEqual({ sent: 0, after: before });
   });
 
   test("Hybrid Nav committed while Overwrite disk asks to confirm: the answer is adopted on the tab the layout holds after the commit", async () => {
@@ -10880,14 +10879,16 @@ describe("what a Reload from disk names for a tab that holds no version of its o
     expect(await reloadNames(authority)).toEqual([{ version: null, epoch: null }]);
   });
 
-  test("with a session that has heard nothing yet, it names nothing", async () => {
+  // That session can take an edit before the request reaches the server,
+  // which would judge a request that names nothing with no guard.
+  test("with a session that holds the tab and has heard nothing yet, it sends nothing", async () => {
     resetLayout([fileTab({ id: "writer", mode: "source", content: "helloZ", saved: "hello", savedMtimeNs: "1000000000", diskConflicted: true })]);
     const authority = new Authority("hello");
     server = authority;
     acquireDocSession(writer());
     await micro();
 
-    expect(await reloadNames(authority)).toEqual([{ version: null, epoch: null }]);
+    expect(await reloadNames(authority)).toEqual([]);
   });
 
   // A guard: a tab that names a version names that one, whatever its session
