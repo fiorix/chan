@@ -627,15 +627,26 @@ type FileStreamMeta = Omit<FileResponse, "content"> & { size?: number };
 
 /// What a person was shown of a live session when they chose a conflict's
 /// resolution: its version and the id of the session object that counts it,
-/// null where the page holds none. An Overwrite also names the disk's file
-/// time its conflict holds (`diskMtimeNs`: null where that conflict is over
-/// a file that is gone, absent where the page was told none), and the server
-/// writes over the disk only while the file is still that one.
+/// null where the page holds none. An Overwrite also names the disk side its
+/// conflict holds: its file time (`diskMtimeNs`: null where that conflict is
+/// over a file that is gone, absent where the page was told none) and its
+/// name (`diskSide`, absent where the page was told none). The server writes
+/// over the disk only while the file is still that one, and only while its
+/// conflict holds the side of that name, so an Overwrite chosen before the
+/// conflict took in another side, at the same time included, writes nothing.
 export type ChosenOver = {
   version: number | null;
   epoch: string | null;
   diskMtimeNs?: string | null;
+  diskSide?: string;
 };
+
+/// The disk side a live session's conflict holds, as an answer that told the
+/// page of the conflict named it: the file's time (`mtimeNs`, null for a file
+/// that is gone) and the side's name (`side`), which moves with the side's
+/// bytes or its time and so tells apart two sides at one time. A server of
+/// the previous release names no side.
+export type ConflictDisk = { mtimeNs: string | null; side?: string };
 
 export type FileReadStreamProgress = {
   loadedBytes: number;
@@ -808,6 +819,13 @@ async function readFileStream(
           typeof event.authority_epoch === "string" ? event.authority_epoch : null,
         disk_conflicted:
           typeof event.disk_conflicted === "boolean" ? event.disk_conflicted : false,
+        // The disk side a session's conflict holds, as the JSON read names it.
+        conflict_disk_mtime_ns:
+          typeof event.conflict_disk_mtime_ns === "string" || event.conflict_disk_mtime_ns === null
+            ? event.conflict_disk_mtime_ns
+            : undefined,
+        conflict_disk_side:
+          typeof event.conflict_disk_side === "string" ? event.conflict_disk_side : undefined,
         path_class: event.path_class as FileResponse["path_class"],
         writable: event.writable,
         size: typeof event.size === "number" ? event.size : undefined,
@@ -872,6 +890,8 @@ async function readFileStream(
     authority_version: meta.authority_version ?? null,
     authority_epoch: meta.authority_epoch ?? null,
     disk_conflicted: meta.disk_conflicted ?? false,
+    conflict_disk_mtime_ns: meta.conflict_disk_mtime_ns,
+    conflict_disk_side: meta.conflict_disk_side,
     path_class: meta.path_class,
     writable: meta.writable,
   };
@@ -1057,9 +1077,11 @@ const calls = {
   ///
   /// `chosen` is what the person was shown when they chose: the session's
   /// version and the id of the object that counts it, each named where the
-  /// page holds it. The server takes the side only while the session holds
-  /// that version of that object, and refuses it otherwise with 409
-  /// `stale_resolution`, taking nothing.
+  /// page holds it, and for an overwrite the disk side by its time and its
+  /// name. The server takes the side only while the session holds that
+  /// version of that object, and an overwrite only while its conflict holds
+  /// that disk side, and refuses it otherwise with 409 `stale_resolution`,
+  /// taking nothing.
   resolveSessionConflict: (
     path: string,
     action: "reload" | "overwrite",
@@ -1071,6 +1093,7 @@ const calls = {
       ...(chosen.version !== null ? { authority_version: chosen.version } : {}),
       ...(chosen.epoch !== null ? { authority_epoch: chosen.epoch } : {}),
       ...(action === "overwrite" && chosen.diskMtimeNs !== undefined ? { disk_mtime_ns: chosen.diskMtimeNs } : {}),
+      ...(action === "overwrite" && chosen.diskSide !== undefined ? { disk_side: chosen.diskSide } : {}),
     };
     return action === "overwrite"
       ? mutate<FileResponse>("POST", "/api/session-conflicts/resolve", body)

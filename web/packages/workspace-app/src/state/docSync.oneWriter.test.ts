@@ -216,7 +216,7 @@ class Authority {
   snapshot(): Frame {
     return this.versioned({ type: "snapshot", path: "notes/a.md", version: this.version,
       doc: this.text.toString(), dirty: this.unflushed(), conflicted: this.conflicted,
-      ...(this.conflicted ? { conflict_disk_mtime_ns: this.conflictDisk } : {}),
+      ...(this.conflicted ? { conflict_disk_mtime_ns: this.conflictDisk, conflict_disk_side: this.conflictSide } : {}),
       mtime_ns: this.gone ? null : this.mtimeNs, size: this.disk.length, cursors: [] });
   }
   /// The flush frame of an answer, which names no file time where the
@@ -389,10 +389,27 @@ class Authority {
   conflict(active: boolean) {
     this.conflicted = active;
     this.conflictDisk = active ? this.touch() : null;
-    this.broadcast({ type: "conflict", active, ...(active ? { disk_mtime_ns: this.conflictDisk } : {}) });
+    this.conflictSide = active ? this.sideName() : null;
+    this.broadcast({ type: "conflict", active, ...(active ? { disk_mtime_ns: this.conflictDisk, disk_side: this.conflictSide } : {}) });
   }
-  /// The disk's file time the session's conflict holds, while it holds one.
+  /// The disk's file time the session's conflict holds, while it holds one,
+  /// and that disk side's name, which moves with its bytes or its time.
   conflictDisk: string | null = null;
+  conflictSide: string | null = null;
+  /// An opaque name of the disk side the file is now, as chan-server derives
+  /// one from the side's bytes and its time.
+  private sideName(): string {
+    return `side(${this.mtimeNs}:${this.disk})`;
+  }
+  /// Another program rewrites the file of a session in conflict and puts its
+  /// time back: the conflict takes in the side at the same time, under
+  /// another name, and says so to every attachment.
+  rewriteKeepingTime(text: string) {
+    if (!this.conflicted) throw new Error("only a conflict takes in a side");
+    this.disk = text;
+    this.conflictSide = this.sideName();
+    this.broadcast({ type: "conflict", active: true, disk_mtime_ns: this.conflictDisk, disk_side: this.conflictSide });
+  }
   /// A write of the whole text over the files route, as the session takes
   /// it (chan-server's `http_replace_refusal` and
   /// `check_write_preconditions_based`). A write of the text it holds is
@@ -537,8 +554,14 @@ class Authority {
   }
   /// The resolve route's "overwrite", as chan-server's `overwrite_conflict`
   /// makes it: the conflict ends, then the server writes its text over the
-  /// disk's (`overwriteWrite`).
-  async resolveOverwrite() {
+  /// disk's (`overwriteWrite`). One that names a disk side (`named`) other
+  /// than its conflict holds, or where it holds none, takes nothing and is
+  /// refused as stale; one that names none is not judged by it.
+  async resolveOverwrite(named?: { diskSide?: string }) {
+    if (named?.diskSide !== undefined && (!this.conflicted || named.diskSide !== this.conflictSide)) {
+      const error = "the document changed since this choice was asked; nothing was resolved";
+      throw new ApiError(409, error, { error, code: "stale_resolution" });
+    }
     this.conflict(false);
     return this.overwriteWrite();
   }
@@ -553,7 +576,8 @@ class Authority {
     if (this.failing !== null) {
       this.conflicted = true;
       this.conflictDisk = this.mtimeNs;
-      this.broadcast({ type: "conflict", active: true, disk_mtime_ns: this.mtimeNs });
+      this.conflictSide = this.sideName();
+      this.broadcast({ type: "conflict", active: true, disk_mtime_ns: this.mtimeNs, disk_side: this.conflictSide });
       for (const socket of this.attachments) await socket.drain();
       throw new ApiError(409, "document session conflict could not be resolved");
     }
@@ -656,7 +680,8 @@ type Fixture = Awaited<ReturnType<typeof setup>>;
 function sessionRead(authority: Authority) {
   return { path: "notes/a.md", content: authority.text.toString(), mtime: Number(authority.mtimeNs) / 1e9,
     mtime_ns: authority.mtimeNs, authority_version: authority.version, authority_epoch: authority.names ? authority.epoch : null,
-    disk_conflicted: authority.conflicted, ...(authority.conflicted ? { conflict_disk_mtime_ns: authority.conflictDisk } : {}),
+    disk_conflicted: authority.conflicted,
+    ...(authority.conflicted ? { conflict_disk_mtime_ns: authority.conflictDisk, conflict_disk_side: authority.conflictSide ?? undefined } : {}),
     writable: true };
 }
 /// Overwrite server text chosen in the writer, over a line the observer, a
@@ -1348,6 +1373,50 @@ describe("text the server holds unwritten, heard of in a resume's answer or at a
       writes: [], line: null, unsaved: false, mark: false, pushUnanswered: false, state: "attached",
     });
     converged(f, "hello");
+  });
+});
+
+// Another program rewrites the conflicted file and puts its time back after
+// Overwrite disk was chosen, and the session takes that side in before the
+// request reaches it: the time the page names is still the conflict's, and
+// only the side's name tells the two apart. The Overwrite names the side the
+// page was shown, so the server refuses it and writes nothing over the
+// rewrite; the page asks again over what a read names, and that yes writes.
+describe("Overwrite disk chosen before its conflict took in a rewrite that kept the file's time", () => {
+  test("is refused and writes nothing over the rewrite; asked again over the read's side, its yes writes the live text", async () => {
+    const f = await setup();
+    await confirmed(f, "Y");
+    f.authority.disk = "from disk";
+    f.authority.conflict(true);
+    await f.socket.drain(); await f.observerSocket.drain();
+    const shown = f.authority.conflictSide;
+    let rewritten: string | null = null;
+    const named: (string | undefined)[] = [];
+    vi.spyOn(api, "resolveSessionConflict").mockImplementation(async (_path, _action, over) => {
+      named.push(over?.diskSide);
+      if (rewritten === null) {
+        // The rewrite's frame is on its way; the request reaches the server
+        // first.
+        f.authority.rewriteKeepingTime("rewritten, its time put back");
+        rewritten = f.authority.conflictSide;
+      }
+      return await f.authority.resolveOverwrite(over) as Awaited<ReturnType<typeof api.resolveSessionConflict>>;
+    });
+    vi.spyOn(api, "read").mockImplementation(async () => sessionRead(f.authority) as Awaited<ReturnType<typeof api.read>>);
+    const overwriting = overwriteDiskConflict("writer");
+    await micro();
+    if (confirmState.open) resolveConfirm(true);
+    for (let i = 0; i < 20 && !confirmState.open; i++) await micro();
+    const refused = { asked: confirmState.open ? confirmState.title : null, file: f.authority.disk, conflicted: f.authority.conflicted };
+    if (confirmState.open) resolveConfirm(true);
+    await overwriting;
+    await f.socket.drain(); await f.observerSocket.drain();
+
+    expect({ refused, named, differ: shown !== rewritten, file: f.authority.disk, conflicted: f.authority.conflicted }).toEqual({
+      refused: { asked: "Choose the live document or the disk file", file: "rewritten, its time put back", conflicted: true },
+      named: [shown, rewritten], differ: true,
+      file: "helloY", conflicted: false,
+    });
   });
 });
 
@@ -11080,7 +11149,7 @@ describe("a Reload from disk whose redial attaches while its request is out", ()
 // read of the path that names it (the server moves that time with no frame
 // where another program rewrites the file with the same bytes).
 describe("the disk side a document's conflict holds, as the session last heard it", () => {
-  test("a snapshot that reports a conflict names its disk time, which the session takes", async () => {
+  test("a snapshot that reports a conflict names its disk side, its time and its name, which the session takes", async () => {
     resetLayout([fileTab({ id: "writer", mode: "source", content: "hello", saved: "hello" })]);
     const authority = new Authority("hello");
     server = authority;
@@ -11092,11 +11161,11 @@ describe("the disk side a document's conflict holds, as the session last heard i
     authority.attach(socket); await socket.drain();
 
     expect({ conflicted: writer().diskConflicted, disk: session.diskConflictAt() }).toEqual({
-      conflicted: true, disk: authority.conflictDisk,
+      conflicted: true, disk: { mtimeNs: authority.conflictDisk, side: authority.conflictSide },
     });
   });
 
-  test("a read that asks Overwrite disk again and names a later disk time gives the session that time", async () => {
+  test("a read that asks Overwrite disk again and names a later disk side gives the session that side, its time and its name", async () => {
     const f = await setup();
     f.authority.conflict(true);
     await f.socket.drain(); await f.observerSocket.drain();
@@ -11105,7 +11174,7 @@ describe("the disk side a document's conflict holds, as the session last heard i
     vi.spyOn(api, "resolveSessionConflict").mockRejectedValue(new ApiError(409, error, { error, code: "stale_resolution" }));
     vi.spyOn(api, "read").mockResolvedValue({ path: "notes/a.md", content: "hello", mtime: 1, mtime_ns: f.authority.mtimeNs,
       authority_version: f.authority.version, authority_epoch: f.authority.epoch, disk_conflicted: true,
-      conflict_disk_mtime_ns: "9000000000", writable: true });
+      conflict_disk_mtime_ns: "9000000000", conflict_disk_side: "side(9000000000)", writable: true });
     const overwriting = overwriteDiskConflict("writer");
     await micro();
     if (confirmState.open) resolveConfirm(true);
@@ -11114,8 +11183,8 @@ describe("the disk side a document's conflict holds, as the session last heard i
     if (confirmState.open) resolveConfirm(false);
     await overwriting;
 
-    expect({ framed: framed !== undefined && framed !== "9000000000", askedAgain }).toEqual({
-      framed: true, askedAgain: { open: true, disk: "9000000000" },
+    expect({ framed: framed !== undefined && framed.mtimeNs !== "9000000000", askedAgain }).toEqual({
+      framed: true, askedAgain: { open: true, disk: { mtimeNs: "9000000000", side: "side(9000000000)" } },
     });
   });
 });

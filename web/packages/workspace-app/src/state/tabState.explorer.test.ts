@@ -215,6 +215,9 @@ class Sess {
   conflicted = false;
   /// The disk's time the conflict retains, or null for a removal.
   diskToken: string | null = null;
+  /// The name of the disk side the conflict retains, which moves with that
+  /// side's bytes or its time (`sideName`).
+  diskSide: string | null = null;
   /// The file went and the session let go of it; it keeps its text.
   removed = false;
   /// A move wrote this session and marked it: until that move's rename has
@@ -314,6 +317,9 @@ class World {
   over = false;
   /// The reasons of the refusals the page heard (`error` frames).
   refusals: string[] = [];
+  /// The Overwrites the server refused as naming a disk side its conflict
+  /// does not hold.
+  staleSides = 0;
   constructor(readonly tabId: string) {}
 }
 
@@ -442,7 +448,7 @@ function settleMovesAt(path: string): void {
 
 function snapshot(s: Sess): Frame {
   return { type: "snapshot", path: s.path, version: s.version, epoch: s.epoch, doc: s.text, dirty: s.dirty || s.conflicted,
-    conflicted: s.conflicted, ...(s.conflicted ? { conflict_disk_mtime_ns: s.diskToken } : {}), mtime_ns: s.token,
+    conflicted: s.conflicted, ...(s.conflicted ? { conflict_disk_mtime_ns: s.diskToken, conflict_disk_side: s.diskSide } : {}), mtime_ns: s.token,
     size: s.text.length, cursors: [] };
 }
 
@@ -473,7 +479,8 @@ function attach(sock: Sock): void {
   if (resumes) {
     sock.inbound.push(
       { type: "updates", version: Number(version), epoch: s.epoch, updates: s.log.slice(Number(version) - logBase) },
-      { type: "conflict", active: s.conflicted, ...(s.conflicted && s.diskToken !== null ? { disk_mtime_ns: s.diskToken } : {}) },
+      { type: "conflict", active: s.conflicted, ...(s.conflicted && s.diskToken !== null ? { disk_mtime_ns: s.diskToken } : {}),
+        ...(s.conflicted ? { disk_side: s.diskSide } : {}) },
       { type: "flush", dirty: s.dirty || s.conflicted, ...(s.token !== null ? { mtime_ns: s.token, size: s.text.length } : {}) },
     );
   } else {
@@ -547,10 +554,19 @@ function refusesNext(sock: Sock): boolean {
   return s.removed || s.leaving || (frame.epoch !== undefined && frame.epoch !== s.epoch);
 }
 
+/// The name chan-server gives the disk side `path`'s file is now: it moves
+/// with the file's bytes or its time, and a gone file has one of its own.
+function sideName(path: string): string {
+  const file = w.files.get(path);
+  return file ? `${file.mtime}:${lf(file.text)}` : "gone";
+}
+
 /// The reconciler meets a change another program made to `path`'s file. A
 /// clean session folds the file's text in as one `$disk` update, or says
 /// the file is gone; one that holds unwritten text holds the conflict. A
-/// session that let its file go is reconciled later (`reconcileRemoved`).
+/// conflict takes in each change of its file, and every change of the side
+/// it holds is told to its pages with the side's time and name. A session
+/// that let its file go is reconciled later (`reconcileRemoved`).
 function reconcile(path: string): void {
   const s = w.sessions.get(path);
   if (!s || s.removed || s.leaving) return;
@@ -559,7 +575,8 @@ function reconcile(path: string): void {
     if (s.dirty || s.conflicted) {
       s.conflicted = true;
       s.diskToken = null;
-      fan(s, { type: "conflict", active: true });
+      s.diskSide = sideName(path);
+      fan(s, { type: "conflict", active: true, disk_side: s.diskSide });
     } else {
       s.removed = true;
       s.token = null;
@@ -569,12 +586,15 @@ function reconcile(path: string): void {
   }
   if (s.conflicted) {
     s.diskToken = ns(file.mtime);
+    s.diskSide = sideName(path);
+    fan(s, { type: "conflict", active: true, disk_mtime_ns: s.diskToken, disk_side: s.diskSide });
     return;
   }
   if (s.dirty && lf(file.text) !== s.text) {
     s.conflicted = true;
     s.diskToken = ns(file.mtime);
-    fan(s, { type: "conflict", active: true, disk_mtime_ns: s.diskToken });
+    s.diskSide = sideName(path);
+    fan(s, { type: "conflict", active: true, disk_mtime_ns: s.diskToken, disk_side: s.diskSide });
     return;
   }
   if (lf(file.text) !== s.text) applyUpdate(s, "$disk", lf(file.text));
@@ -600,6 +620,9 @@ function refusal(status: 409 | 428, s: Sess | undefined, file: { mtime: number }
     ...(token === null ? {} : { current_mtime_ns: token }),
     ...(s ? { current_authority_version: s.version, current_authority_epoch: s.epoch } : {}),
     disk_conflicted: s?.conflicted ?? false,
+    // A session that refuses the write because it holds a conflict names
+    // the disk side that conflict holds.
+    ...(s?.conflicted ? { conflict_disk_mtime_ns: s.diskToken, conflict_disk_side: s.diskSide } : {}),
   });
 }
 
@@ -670,7 +693,8 @@ function get(path: string) {
   if (s) {
     return { path, content: s.text, mtime: s.token === null ? null : Number(s.token) / 1e9,
       ...(s.token === null ? {} : { mtime_ns: s.token }), authority_version: s.version, authority_epoch: s.epoch,
-      disk_conflicted: s.conflicted, ...(s.conflicted ? { conflict_disk_mtime_ns: s.diskToken } : {}), writable: true };
+      disk_conflicted: s.conflicted, ...(s.conflicted ? { conflict_disk_mtime_ns: s.diskToken, conflict_disk_side: s.diskSide } : {}),
+      writable: true };
   }
   const file = w.files.get(path);
   if (!file) throw new ApiError(404, `not found: ${path}`);
@@ -682,8 +706,9 @@ function get(path: string) {
 /// its tabs and editors, and the session objects it had heard.
 type Seen = { shown: Set<string>; heard: Set<string> };
 
-/// The object and version a resolution names, as the page showed them.
-type Over = { version: number | null; epoch: string | null };
+/// The object and version a resolution names, as the page showed them, and
+/// an Overwrite's disk side by its name.
+type Over = { version: number | null; epoch: string | null; diskSide?: string };
 
 /// A resolution of the page's let `s`'s text go for `after`. It must not take
 /// out text another writer put in that document after the page last showed
@@ -703,8 +728,10 @@ function checkLetGo(s: Sess, after: string, seen: Seen): void {
 /// POST /api/session-conflicts/resolve. A resolution that names another
 /// object than the session's, or a version the session has moved from, takes
 /// nothing (409 `stale_resolution`); one that names neither is judged without
-/// them. Its frames are queued before the answer is built, and the two travel
-/// apart.
+/// them. An Overwrite that names a disk side other than the one the session's
+/// conflict holds, or where it holds none, takes nothing alike; one that
+/// names none is not judged by it. Its frames are queued before the answer
+/// is built, and the two travel apart.
 function resolve(path: string, action: "reload" | "overwrite", over: Over | null, seen: Seen) {
   sweep();
   settleMovesAt(path);
@@ -738,6 +765,11 @@ function resolve(path: string, action: "reload" | "overwrite", over: Over | null
       fan(s, snapshot(s));
     }
     return get(path);
+  }
+  if (over?.diskSide !== undefined && (!s.conflicted || over.diskSide !== s.diskSide)) {
+    w.staleSides += 1;
+    const error = "the document changed since this choice was asked; nothing was resolved";
+    throw new ApiError(409, error, { error, code: "stale_resolution" });
   }
   if (!s.conflicted) throw new ApiError(409, "document session conflict could not be resolved");
   s.conflicted = false;
@@ -1862,6 +1894,17 @@ describe("the explorer runs what it is given", () => {
     expect({ violation: o.violation, refusals: w.refusals, moved: w.files.get(PATH_B)?.text }).toEqual({
       violation: null, refusals: ["moving"], moved: "hello\n[T1]",
     });
+  });
+
+  // As chan-server does, the model refuses an Overwrite that names a disk
+  // side its conflict no longer holds: one chosen before another program's
+  // write that the conflict took in, whose frame has not reached the page.
+  // The page reads, asks again over the side that read names, and that yes
+  // writes the session's text.
+  test("the model refuses an Overwrite chosen before its conflict took in another side, and the page asks again over the read's", async () => {
+    const o = await replay("dial wsAll type srvRead wsAll extEdit wsAll overwriteDisk slow yes extEdit srvHttp http http yes http wsAll".split(" "));
+    expect({ violation: o.violation, staleSides: w.staleSides, file: w.files.get(PATH_A)?.text, conflicted: w.sessions.get(PATH_A)?.conflicted })
+      .toEqual({ violation: null, staleSides: 1, file: "hello\n[T1]", conflicted: false });
   });
 
   test("an edit typed, taken and written leaves the tab saved over the file's text", async () => {

@@ -1880,6 +1880,7 @@ describe("a save's answer heard by a tab that holds another buffer than the save
     readTab(TAB)!.diskConflicted = true;
     // A read named the disk side the conflict holds, which the Overwrite names.
     readTab(TAB)!.diskConflictMtimeNs = "150";
+    readTab(TAB)!.diskConflictSide = "side@150";
     resolveAnswer = { path: PATH, content: "old", mtime: 1, mtime_ns: "200", writable: true, authority_version: null,
       disk_conflicted: false };
     const overwriting = overwriteDiskConflict(TAB);

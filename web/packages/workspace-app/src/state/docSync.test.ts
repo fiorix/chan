@@ -9,7 +9,7 @@
 // convergence through a pure-TS authority. The wire shapes match the
 // serde pins in crates/chan-server/src/routes/doc.rs (d117edb2).
 
-import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi, type MockInstance } from "vitest";
 import { ChangeSet, EditorState, Text } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
 import { history, redo, undo } from "@codemirror/commands";
@@ -3544,34 +3544,127 @@ describe("conflicts", () => {
     cleanup();
   });
 
-  // The conflict frame names the disk's file time, which is the file an
-  // Overwrite of the disk decides over: the server writes over it only while
-  // the file is still that one.
-  test("Overwrite disk names the disk time the conflict frame named, and null for a frame that names none, a conflict over a file that is gone", async () => {
+  // The conflict frame names the disk side, which is the file an Overwrite of
+  // the disk decides over: the server writes over it only while the file is
+  // still that one. A frame that names a time and no side's name, from a
+  // server of the previous release, is no side the page was shown: Overwrite
+  // disk reads the path first and names what that read names, its time alone
+  // where it names no side either, and null for a file that is gone.
+  test.each([
+    ["a time", { disk_mtime_ns: MTIME }, "1751234567890999999"],
+    ["a file that is gone", {}, null],
+  ] as const)("Overwrite disk over a conflict frame that names %s and no side reads the path first and names the read's disk time", async (_what, named, readAt) => {
     const tab = fileTab();
     resetLayout([tab]);
     const { sock, cleanup } = await attached(tab);
     const resolve = vi.spyOn(api, "resolveSessionConflict").mockRejectedValue(new Error("offline"));
-    const overwrite = async () => {
+    const live = readTab(tab.id)!;
+    const read = vi.spyOn(api, "read").mockResolvedValue({ path: live.path, content: live.content, mtime: 1, mtime_ns: "100",
+      authority_version: live.authorityVersion ?? null, authority_epoch: live.authorityEpoch ?? null, disk_conflicted: true,
+      conflict_disk_mtime_ns: readAt, writable: true });
+    sock.frame({ type: "conflict", active: true, ...named });
+    const done = overwriteDiskConflict(tab.id);
+    await vi.waitFor(() => expect(confirmState.open).toBe(true));
+    resolveConfirm(true);
+    await done;
+    const sent = resolve.mock.calls.at(-1)?.[2] as { diskMtimeNs?: string | null; diskSide?: string } | undefined;
+
+    expect({ disk: sent?.diskMtimeNs, side: sent?.diskSide, reads: read.mock.calls.length }).toEqual({
+      disk: readAt, side: undefined, reads: 1,
+    });
+    cleanup();
+  });
+
+  // The disk side's name tells apart two sides at one time: a rewrite of the
+  // file that kept its time moves the name and not the time. Overwrite disk
+  // names the side the conflict showed by its name, beside its time, and the
+  // server refuses it where its conflict took in another side since.
+  describe("the disk side Overwrite disk names, by its name", () => {
+    async function overwriteNamed(tab: FileTab, resolve: MockInstance): Promise<unknown> {
       const done = overwriteDiskConflict(tab.id);
       await vi.waitFor(() => expect(confirmState.open).toBe(true));
       resolveConfirm(true);
       await done;
-    };
-    sock.frame({ type: "conflict", active: true, disk_mtime_ns: MTIME });
-    await overwrite();
-    const first = resolve.mock.calls.at(-1)?.[2];
-    // A conflict that ended and began again over a file that is gone: the
-    // frame names no time.
-    sock.frame({ type: "conflict", active: false });
-    sock.frame({ type: "conflict", active: true });
-    await overwrite();
+      return resolve.mock.calls.at(-1)?.[2];
+    }
 
-    expect({ first, second: resolve.mock.calls.at(-1)?.[2] }).toEqual({
-      first: expect.objectContaining({ diskMtimeNs: MTIME }),
-      second: expect.objectContaining({ diskMtimeNs: null }),
+    test("a conflict frame names the side, and a frame that moved the side at the same time names the new one; a gone side names its own", async () => {
+      const tab = fileTab();
+      resetLayout([tab]);
+      const { sock, cleanup } = await attached(tab);
+      const resolve = vi.spyOn(api, "resolveSessionConflict").mockRejectedValue(new Error("offline"));
+      const read = vi.spyOn(api, "read");
+      sock.frame({ type: "conflict", active: true, disk_mtime_ns: MTIME, disk_side: "aaaaaaaaaaaaaaaa" });
+      const first = await overwriteNamed(tab, resolve);
+      sock.frame({ type: "conflict", active: true, disk_mtime_ns: MTIME, disk_side: "bbbbbbbbbbbbbbbb" });
+      const moved = await overwriteNamed(tab, resolve);
+      sock.frame({ type: "conflict", active: true, disk_side: "cccccccccccccccc" });
+      const gone = await overwriteNamed(tab, resolve);
+
+      expect({ first, moved, gone, reads: read.mock.calls.length }).toEqual({
+        first: expect.objectContaining({ diskMtimeNs: MTIME, diskSide: "aaaaaaaaaaaaaaaa" }),
+        moved: expect.objectContaining({ diskMtimeNs: MTIME, diskSide: "bbbbbbbbbbbbbbbb" }),
+        gone: expect.objectContaining({ diskMtimeNs: null, diskSide: "cccccccccccccccc" }),
+        reads: 0,
+      });
+      cleanup();
     });
-    cleanup();
+
+    test("a conflicted snapshot names the side, and Overwrite disk names it with no read first", async () => {
+      const tab = fileTab();
+      resetLayout([tab]);
+      const live = readTab(tab.id)!;
+      const session = acquireDocSession(live)!;
+      const { cleanup } = mountEditor(live, session);
+      const sock = lastSocket();
+      sock.open();
+      sock.frame({ ...snap(live.content, 0, { dirty: true }), conflicted: true, conflict_disk_mtime_ns: MTIME,
+        conflict_disk_side: "dddddddddddddddd" });
+      await flushMicro();
+      const resolve = vi.spyOn(api, "resolveSessionConflict").mockRejectedValue(new Error("offline"));
+      const read = vi.spyOn(api, "read");
+
+      expect({ named: await overwriteNamed(live, resolve), reads: read.mock.calls.length }).toEqual({
+        named: expect.objectContaining({ diskMtimeNs: MTIME, diskSide: "dddddddddddddddd" }), reads: 0,
+      });
+      cleanup();
+    });
+
+    // A read of the path is the session's freshest word of the side, as of
+    // its time: an Overwrite refused over a side taken in at the same time,
+    // and its question asked again answered no, names the read's side the
+    // next time it is chosen, with no read of its own.
+    test("a read after a refusal names the side taken in at the same time, and the session takes it as its word", async () => {
+      const tab = fileTab();
+      resetLayout([tab]);
+      const { sock, cleanup } = await attached(tab);
+      sock.frame({ type: "conflict", active: true, disk_mtime_ns: MTIME, disk_side: "aaaaaaaaaaaaaaaa" });
+      const error = "the document changed since this choice was asked; nothing was resolved";
+      const resolve = vi.spyOn(api, "resolveSessionConflict")
+        .mockRejectedValueOnce(new ApiError(409, error, { error, code: "stale_resolution" }))
+        .mockRejectedValue(new Error("offline"));
+      const live = readTab(tab.id)!;
+      const read = vi.spyOn(api, "read").mockResolvedValue({ path: live.path, content: live.content, mtime: 1, mtime_ns: "100",
+        authority_version: live.authorityVersion ?? null, authority_epoch: live.authorityEpoch ?? null, disk_conflicted: true,
+        conflict_disk_mtime_ns: MTIME, conflict_disk_side: "eeeeeeeeeeeeeeee", writable: true });
+      const done = overwriteDiskConflict(tab.id);
+      await vi.waitFor(() => expect(confirmState.open).toBe(true));
+      resolveConfirm(true);
+      // The question asked again over the read's side, answered no.
+      await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(1));
+      await vi.waitFor(() => expect(confirmState.open).toBe(true));
+      resolveConfirm(false);
+      await done;
+      const refused = resolve.mock.calls[0]?.[2];
+      const later = await overwriteNamed(tab, resolve);
+
+      expect({ refused, later, reads: read.mock.calls.length }).toEqual({
+        refused: expect.objectContaining({ diskMtimeNs: MTIME, diskSide: "aaaaaaaaaaaaaaaa" }),
+        later: expect.objectContaining({ diskMtimeNs: MTIME, diskSide: "eeeeeeeeeeeeeeee" }),
+        reads: 1,
+      });
+      cleanup();
+    });
   });
 
   test("a conflicted snapshot marks the tab on attach", async () => {

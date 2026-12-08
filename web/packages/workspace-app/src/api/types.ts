@@ -592,6 +592,11 @@ export type FileResponse = {
   /// What an Overwrite names it decided over. Absent with no conflict, and
   /// from a server of the previous release.
   conflict_disk_mtime_ns?: string | null;
+  /// The name of that disk side, while `disk_conflicted`: an opaque string
+  /// that moves whenever the side's bytes or its time do, so it tells apart
+  /// two sides at one time. An Overwrite names it back with the time.
+  /// Absent with no conflict, and from a server of the previous release.
+  conflict_disk_side?: string;
   /// True on the resolve route's answer where its reload found the file
   /// gone and the session let go of it: the answer names no file time, and
   /// its text is in no file. Absent elsewhere.

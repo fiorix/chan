@@ -50,7 +50,7 @@ function answer(kind: Kind, content: string) {
 
 /// A tab the server's session holds in disk conflict, holding `content`
 /// over the base it loaded, with the disk side a read named for it (time
-/// 200), which an Overwrite names.
+/// 200, named `side@200`), which an Overwrite names.
 function conflicted(kind: Kind, content: string): FileTab {
   const k = KINDS[kind];
   return fileTab({
@@ -66,6 +66,7 @@ function conflicted(kind: Kind, content: string): FileTab {
     authorityEpoch: "object-1",
     diskConflicted: true,
     diskConflictMtimeNs: "200",
+    diskConflictSide: "side@200",
   });
 }
 

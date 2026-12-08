@@ -166,20 +166,24 @@ function elem(id: string, version = 1, extra: Record<string, unknown> = {}): Wir
   };
 }
 
-/// The disk file's time a conflicted snapshot names by default.
+/// The disk file's time a conflicted snapshot names by default, and that
+/// disk side's name.
 const DISK_SIDE_MTIME = "1500000000";
+const DISK_SIDE_NAME = "1500150015001500";
 
 /// A snapshot as chan-server sends it (`ServerFrame::Snapshot` in
 /// routes/scene.rs), which always says whether the authority holds a disk
-/// conflict and, while it holds one, names the disk file's time that
-/// conflict holds (`conflict_disk_mtime_ns`, null for a gone file). A test
-/// sets that field undefined for a server that names none.
+/// conflict and, while it holds one, names the disk side that conflict
+/// holds: the file's time (`conflict_disk_mtime_ns`, null for a gone file)
+/// and the side's name (`conflict_disk_side`). A test sets both undefined
+/// for a server of the previous release, which names neither.
 function snap(
   elements: WireElement[] = [],
   extra: Partial<{
     dirty: boolean;
     conflicted: boolean;
     conflict_disk_mtime_ns: string | null | undefined;
+    conflict_disk_side: string | undefined;
     mtime_ns: string | null;
     cursors: unknown[];
     appState: WireAppState;
@@ -197,7 +201,7 @@ function snap(
     conflicted: false,
     mtime_ns: MTIME,
     cursors: [],
-    ...(extra.conflicted === true ? { conflict_disk_mtime_ns: DISK_SIDE_MTIME } : {}),
+    ...(extra.conflicted === true ? { conflict_disk_mtime_ns: DISK_SIDE_MTIME, conflict_disk_side: DISK_SIDE_NAME } : {}),
     ...extra,
   };
 }
@@ -2177,7 +2181,7 @@ const WRITTEN = "2000000000";
 /// A snapshot of the scene `ids` at `version`, as the authority holds it in
 /// conflict with the disk or, with a file time, written.
 const scene = (ids: string[], version: number,
-  word: { conflicted: boolean; mtime_ns?: string; conflict_disk_mtime_ns?: string | null }) => ({
+  word: { conflicted: boolean; mtime_ns?: string; conflict_disk_mtime_ns?: string | null; conflict_disk_side?: string }) => ({
   ...snap(ids.map((id) => elem(id, 2)), { dirty: word.conflicted, ...word }),
   version,
 });
@@ -2234,20 +2238,22 @@ const mirror = (f: Board, buffer: string) => {
 };
 
 /// A read of `tab`'s path while its session holds a conflict with the disk:
-/// the session's scene and version, and the disk's file time the conflict
-/// holds.
-function conflictRead(tab: FileTab) {
+/// the session's scene and version, and the disk side the conflict holds,
+/// its file time and its name, which a server of the previous release does
+/// not name (`named` false).
+function conflictRead(tab: FileTab, named = true) {
   return vi.spyOn(api, "read").mockResolvedValue({ path: tab.path, content: tab.content, mtime: 1, mtime_ns: "100",
-    authority_version: 1, disk_conflicted: true, conflict_disk_mtime_ns: "150", writable: true });
+    authority_version: 1, disk_conflicted: true, conflict_disk_mtime_ns: "150",
+    ...(named ? { conflict_disk_side: "0150015001500150" } : {}), writable: true });
 }
 
 /// A resolution chosen on `tab` and answered yes, its request out: Reload
 /// from disk, or Overwrite disk.
 async function resolutionChosen(tab: FileTab, action: "reload" | "overwrite") {
   const held = heldResolve();
-  // Scene frames name no disk time for a conflict, so Overwrite disk reads
-  // the path first, which names the one the server's conflict holds.
-  if (action === "overwrite") conflictRead(tab);
+  // Where no frame named the conflict's disk side, Overwrite disk reads the
+  // path first, which names the one the server's conflict holds.
+  if (action === "overwrite" && !vi.isMockFunction(api.read)) conflictRead(tab);
   const done = action === "reload" ? forceReloadFromDisk(tab.id) : overwriteDiskConflict(tab.id);
   await vi.waitFor(() => expect(confirmState.open).toBe(true));
   resolveConfirm(true);
@@ -3020,62 +3026,80 @@ describe("a drawing's pushes while a resolution of its path is out", () => {
   });
 });
 
-// The disk file's time a drawing's conflict holds is what Overwrite disk
-// decides over: the server refuses it where the file is not that one any
-// more. A snapshot names it while the conflict stands, and a conflict frame
-// names the side the conflict moved to.
+// The disk side a drawing's conflict holds is what Overwrite disk decides
+// over: the server refuses it where its conflict holds another side, a side
+// taken in at the same time included, or where the file is not that one any
+// more. A snapshot names it while the conflict stands, by its file time and
+// its name, and a conflict frame names the side the conflict moved to.
 describe("the disk side a drawing's conflict holds", () => {
   const named = (chosen: Awaited<ReturnType<typeof resolutionChosen>>) => chosen.sent.mock.calls.at(-1)?.[2];
+  const reads = () => vi.mocked(api.read).mock.calls.length;
 
-  test("a conflicted snapshot names the disk's time, and Overwrite disk names it", async () => {
+  test("a conflicted snapshot names the disk side, and Overwrite disk names it by its time and its name, with no read first", async () => {
     const f = conflictedBoard();
     const chosen = await resolutionChosen(f.tab, "overwrite");
 
-    expect(named(chosen)).toEqual({ version: 1, epoch: null, diskMtimeNs: DISK_SIDE_MTIME });
+    expect({ named: named(chosen), reads: reads() }).toEqual({
+      named: { version: 1, epoch: null, diskMtimeNs: DISK_SIDE_MTIME, diskSide: DISK_SIDE_NAME }, reads: 0,
+    });
   });
 
   test("a conflict frame names the side the conflict moved to, and Overwrite disk names that", async () => {
     const f = conflictedBoard();
-    f.sock.frame({ type: "conflict", active: true, disk_mtime_ns: "1600000000" });
+    f.sock.frame({ type: "conflict", active: true, disk_mtime_ns: "1600000000", disk_side: "1600160016001600" });
     const chosen = await resolutionChosen(f.tab, "overwrite");
 
-    expect(named(chosen)).toEqual({ version: 1, epoch: null, diskMtimeNs: "1600000000" });
+    expect(named(chosen)).toEqual({ version: 1, epoch: null, diskMtimeNs: "1600000000", diskSide: "1600160016001600" });
+  });
+
+  // Another program rewrote the file and put its time back: the side moved
+  // and its time did not.
+  test("a conflict frame that moved the side at the same time: Overwrite disk names the new side", async () => {
+    const f = conflictedBoard();
+    f.sock.frame({ type: "conflict", active: true, disk_mtime_ns: DISK_SIDE_MTIME, disk_side: "5a5a5a5a5a5a5a5a" });
+    const chosen = await resolutionChosen(f.tab, "overwrite");
+
+    expect(named(chosen)).toEqual({ version: 1, epoch: null, diskMtimeNs: DISK_SIDE_MTIME, diskSide: "5a5a5a5a5a5a5a5a" });
   });
 
   test.each([
-    ["a snapshot over a gone file", (f: Board) => f.sock.frame(scene(["e1"], 1, { conflicted: true, conflict_disk_mtime_ns: null }))],
-    ["a conflict frame over a gone file", (f: Board) => f.sock.frame({ type: "conflict", active: true })],
-  ] as const)("%s: Overwrite disk names the file as gone", async (_what, heard) => {
+    ["a snapshot over a gone file",
+      (f: Board) => f.sock.frame(scene(["e1"], 1, { conflicted: true, conflict_disk_mtime_ns: null, conflict_disk_side: "9090909090909090" }))],
+    ["a conflict frame over a gone file", (f: Board) => f.sock.frame({ type: "conflict", active: true, disk_side: "9090909090909090" })],
+  ] as const)("%s: Overwrite disk names the file as gone, and the gone side by its name", async (_what, heard) => {
     const f = conflictedBoard();
     heard(f);
     const chosen = await resolutionChosen(f.tab, "overwrite");
 
-    expect(named(chosen)).toEqual({ version: 1, epoch: null, diskMtimeNs: null });
+    expect(named(chosen)).toEqual({ version: 1, epoch: null, diskMtimeNs: null, diskSide: "9090909090909090" });
   });
 
-  // A guard: a server of the previous release names no time on a snapshot,
-  // and the Overwrite names what a read of the path named.
-  test("a snapshot that names no disk time: Overwrite disk names what a read named", async () => {
+  // A guard: a server of the previous release names no disk side on a
+  // snapshot or a read. With no side named, the Overwrite reads the path
+  // first, whatever time the tab was told, and names what that read names.
+  test("a snapshot that names no disk side: Overwrite disk reads the path first and names what the read names", async () => {
     const f = conflictedBoard();
-    f.sock.frame(scene(["e1"], 1, { conflicted: true, conflict_disk_mtime_ns: undefined }));
+    f.sock.frame(scene(["e1"], 1, { conflicted: true, conflict_disk_mtime_ns: undefined, conflict_disk_side: undefined }));
     f.tab.diskConflictMtimeNs = "1400000000";
+    conflictRead(f.tab, false);
     const chosen = await resolutionChosen(f.tab, "overwrite");
 
-    expect(named(chosen)).toEqual({ version: 1, epoch: null, diskMtimeNs: "1400000000" });
+    expect({ named: named(chosen), reads: reads() }).toEqual({ named: { version: 1, epoch: null, diskMtimeNs: "150" }, reads: 1 });
   });
 
   // A Reload ends the conflict the session named. A conflict a read reports
   // afterwards is named as the read names it.
-  test("after a Reload, Overwrite disk over a conflict a read reports names the read's disk time", async () => {
+  test("after a Reload, Overwrite disk over a conflict a read reports names the read's disk side", async () => {
     const f = conflictedBoard();
     const reload = await resolutionChosen(f.tab, "reload");
     reload.answer(answered(bufferOf("on-disk"), 2));
     await reload.done;
     f.tab.diskConflicted = true;
     f.tab.diskConflictMtimeNs = "1700000000";
+    f.tab.diskConflictSide = "1700170017001700";
     const chosen = await resolutionChosen(f.tab, "overwrite");
 
-    expect(named(chosen)).toEqual({ version: 2, epoch: null, diskMtimeNs: "1700000000" });
+    expect(named(chosen)).toEqual({ version: 2, epoch: null, diskMtimeNs: "1700000000", diskSide: "1700170017001700" });
   });
 });
 

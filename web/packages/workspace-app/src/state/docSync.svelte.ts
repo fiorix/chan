@@ -81,7 +81,7 @@ import {
   WS_RECONNECT_BACKOFF_MIN_MS,
   WS_RECONNECT_BACKOFF_MAX_MS,
 } from "../api/transport";
-import { sessionWindowId } from "../api/client";
+import { sessionWindowId, type ConflictDisk } from "../api/client";
 import { externalValue } from "../editor/base";
 import { isDraftPath } from "./workspace.svelte";
 import { isEditableText, isExcalidraw } from "./fileTypes";
@@ -490,6 +490,9 @@ type ServerFrame =
       /// The disk's file time a conflict the snapshot reports holds: null over
       /// a file that is gone. A server of the previous release sends none.
       conflict_disk_mtime_ns?: string | null;
+      /// That disk side's name, which tells apart two sides at one time. A
+      /// server of the previous release sends none.
+      conflict_disk_side?: string;
       mtime_ns: string | null;
       size?: number;
       cursors: PeerCursorFrame[];
@@ -500,7 +503,7 @@ type ServerFrame =
   | ({ type: "cursor" } & PeerCursorFrame)
   | { type: "cursor-gone"; id: number }
   | { type: "flush"; dirty: boolean; mtime_ns?: string | null; size?: number; error?: string }
-  | { type: "conflict"; active: boolean; disk_mtime_ns?: string | null }
+  | { type: "conflict"; active: boolean; disk_mtime_ns?: string | null; disk_side?: string }
   | { type: "removed" }
   | { type: "error"; message: string; reason?: string }
   | { type: "closed"; reason?: string };
@@ -687,10 +690,11 @@ export class DocSession {
   private socketEpoch: string | null | undefined = undefined;
   private shadowMtimeNs: string | null = null;
   private shadowConflicted = false;
-  /// The disk's file time the conflict frame that began the shadow's
-  /// conflict named: null where it named none, which is a conflict over a
-  /// file that is gone, and undefined with no such frame (`diskConflictAt`).
-  private conflictDiskMtimeNs: string | null | undefined = undefined;
+  /// The disk side the shadow's conflict holds, as the freshest word of it
+  /// named it (a conflict frame, a snapshot, a read): its file time, null
+  /// where a frame named none, which is a conflict over a file that is gone,
+  /// and its name. Undefined where none named it (`diskConflictAt`).
+  private conflictDisk: ConflictDisk | undefined = undefined;
   private haveSnapshot = false;
   private firstAttachChoice = false;
   /// The two texts the person said yes over when asked whether Overwrite
@@ -2636,7 +2640,7 @@ export class DocSession {
         // text the disk lacks, and its flush, not the conflict's end, says
         // when the disk holds the server's text again.
         this.shadowConflicted = f.active;
-        this.conflictDiskMtimeNs = f.active ? (f.disk_mtime_ns ?? null) : undefined;
+        this.conflictDisk = f.active ? { mtimeNs: f.disk_mtime_ns ?? null, side: f.disk_side } : undefined;
         if (f.active) this.serverDirty = true;
         if (!this.firstAttachChoice && this.firstAttachBase === null) {
           this.tab.diskConflicted = f.active;
@@ -2914,12 +2918,12 @@ export class DocSession {
     this.shadowVersion = f.version;
     this.shadowEpoch = epoch;
     this.shadowMtimeNs = f.mtime_ns ?? null;
-    // A conflict the snapshot reports takes the disk time the snapshot names
-    // with it; one that names none (a server of the previous release) keeps
-    // the time a conflict frame named for it, and a snapshot with no conflict
-    // drops it.
-    if (f.conflicted !== true) this.conflictDiskMtimeNs = undefined;
-    else if (f.conflict_disk_mtime_ns !== undefined) this.conflictDiskMtimeNs = f.conflict_disk_mtime_ns;
+    // A conflict the snapshot reports takes the disk side the snapshot names
+    // with it, its time and its name; one that names none (a server of the
+    // previous release) keeps the side a conflict frame named for it, and a
+    // snapshot with no conflict drops it.
+    if (f.conflicted !== true) this.conflictDisk = undefined;
+    else if (f.conflict_disk_mtime_ns !== undefined) this.conflictDisk = { mtimeNs: f.conflict_disk_mtime_ns, side: f.conflict_disk_side };
     this.shadowConflicted = f.conflicted ?? false;
     this.noteDiskStat(f.mtime_ns, f.size);
     this.haveSnapshot = true;
@@ -3032,20 +3036,20 @@ export class DocSession {
   /// null before its first snapshot, a session that has stopped included:
   /// whether it has heard text from the server that a tab naming no version
   /// of its own has not shown (`chosenOnTab`).
-  /// The disk's file time this session's conflict named, while the session
-  /// holds one: what an Overwrite of the disk decides over. Null where the
-  /// conflict is over a file that is gone, undefined with no conflict or
-  /// one no frame has named.
-  diskConflictAt(): string | null | undefined {
-    return this.shadowConflicted ? this.conflictDiskMtimeNs : undefined;
+  /// The disk side this session's conflict named, its time and its name,
+  /// while the session holds one: what an Overwrite of the disk decides
+  /// over. Its time is null where the conflict is over a file that is gone;
+  /// undefined with no conflict or one no frame has named.
+  diskConflictAt(): ConflictDisk | undefined {
+    return this.shadowConflicted ? this.conflictDisk : undefined;
   }
 
-  /// A read of the path named the disk's file time the server's conflict
-  /// holds now. The server moves that time without a frame where another
-  /// program rewrites the file with the same bytes, so the freshest word,
-  /// a frame's or a read's, is what an Overwrite decides over.
-  heardConflictDisk(mtimeNs: string | null): void {
-    this.conflictDiskMtimeNs = mtimeNs;
+  /// A read of the path named the disk side the server's conflict holds
+  /// now. The read can be ahead of the frame that tells the session of a
+  /// side the conflict took in, so the freshest word, a frame's or a read's,
+  /// is what an Overwrite decides over.
+  heardConflictDisk(disk: ConflictDisk): void {
+    this.conflictDisk = disk;
   }
 
   heardAt(): { version: number; epoch: string | null } | null {
@@ -3117,7 +3121,7 @@ export class DocSession {
     this.savedTextInDoubt = false;
     this.serverDirty = false;
     this.shadowConflicted = false;
-    this.conflictDiskMtimeNs = undefined;
+    this.conflictDisk = undefined;
     this.shadowText = Text.empty;
     this.haveSnapshot = false;
     this.firstAttachBase = null;
@@ -3861,8 +3865,8 @@ registerLiveSessionKind({
   diskConflictAt(tabId: string) {
     return registry.get(tabId)?.diskConflictAt();
   },
-  readConflictDisk(path: string, mtimeNs: string | null) {
-    for (const session of registry.values()) if (session.path === path) session.heardConflictDisk(mtimeNs);
+  readConflictDisk(path: string, disk: ConflictDisk) {
+    for (const session of registry.values()) if (session.path === path) session.heardConflictDisk(disk);
   },
   // True in every state of a session that has not stopped for good,
   // whatever its socket's state.

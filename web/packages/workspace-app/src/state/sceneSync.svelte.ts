@@ -44,7 +44,7 @@ import {
   WS_RECONNECT_BACKOFF_MIN_MS,
   WS_RECONNECT_BACKOFF_MAX_MS,
 } from "../api/transport";
-import { sessionWindowId } from "../api/client";
+import { sessionWindowId, type ConflictDisk } from "../api/client";
 import { isDraftPath } from "./workspace.svelte";
 import { isExcalidraw } from "./fileTypes";
 import { readStorageFlag } from "./storage";
@@ -193,6 +193,9 @@ type ServerFrame =
       /// Overwrite names, and null for a gone file. Absent from a server
       /// that names none.
       conflict_disk_mtime_ns?: string | null;
+      /// While `conflicted`, that disk side's name, which an Overwrite names
+      /// with the time. Absent from a server that names none.
+      conflict_disk_side?: string;
       mtime_ns: string | null;
       size?: number;
       cursors: ScenePeerCursorFrame[];
@@ -213,10 +216,10 @@ type ServerFrame =
   | { type: "flush"; dirty: boolean; mtime_ns?: string | null; size?: number; error?: string }
   /// The disk side of the conflict the session holds moved: another program
   /// wrote, removed or created the file again. `disk_mtime_ns` is the file's
-  /// time the conflict now holds, absent for a gone file. A conflict's start
-  /// and end are a snapshot's `conflicted` and a resolution's frames and
-  /// answer, never this frame.
-  | { type: "conflict"; active: boolean; disk_mtime_ns?: string | null }
+  /// time the conflict now holds, absent for a gone file, and `disk_side` the
+  /// side's name. A conflict's start and end are a snapshot's `conflicted`
+  /// and a resolution's frames and answer, never this frame.
+  | { type: "conflict"; active: boolean; disk_mtime_ns?: string | null; disk_side?: string }
   | { type: "removed" }
   | { type: "error"; message: string; reason?: string }
   | { type: "closed"; reason?: string };
@@ -522,10 +525,10 @@ export class SceneSession {
   /// the conflict where a resolution's answer says another
   /// (`takesResolution`).
   private shadowConflicted = false;
-  /// The disk file's time that conflict holds, as the snapshot that told it
-  /// or a later conflict frame named it: null for a gone file, undefined
-  /// where none named it (`diskConflictAt`).
-  private conflictDiskMtimeNs: string | null | undefined = undefined;
+  /// The disk side that conflict holds, its file time and its name, as the
+  /// snapshot that told it or a later conflict frame named it: its time null
+  /// for a gone file; undefined where none named it (`diskConflictAt`).
+  private conflictDisk: ConflictDisk | undefined = undefined;
   /// The server refused an attach for good: an error frame no redial changes,
   /// which answers no push of this session's. It attached the page to no
   /// session, so none of its is known to hold, or to be about to write, the
@@ -742,13 +745,14 @@ export class SceneSession {
     return true;
   }
 
-  /// The disk file's time the conflict this session heard holds, while it
-  /// holds one: what an Overwrite decides over, which the server refuses
-  /// where the file is another by then. Null over a gone file; undefined with
-  /// no conflict, or one no frame named a time for, where a read's word
-  /// stands instead (`conflictDiskOf`).
-  diskConflictAt(): string | null | undefined {
-    return this.shadowConflicted ? this.conflictDiskMtimeNs : undefined;
+  /// The disk side the conflict this session heard holds, its time and its
+  /// name, while it holds one: what an Overwrite decides over, which the
+  /// server refuses where its conflict holds another side by then, or the
+  /// file is another. Its time is null over a gone file; undefined with no
+  /// conflict, or one no frame named a side for, where a read's word stands
+  /// instead (`conflictDiskOf`).
+  diskConflictAt(): ConflictDisk | undefined {
+    return this.shadowConflicted ? this.conflictDisk : undefined;
   }
 
   /// True when the session is degraded specifically by a CONNECTION-class
@@ -1438,7 +1442,7 @@ export class SceneSession {
     this.offeredVersions.clear();
     this.offeredAppState = null;
     this.shadowConflicted = false;
-    this.conflictDiskMtimeNs = undefined;
+    this.conflictDisk = undefined;
     this.unshadowQueued();
     if (!keepsScene) this.serverDirty = false;
     if (this.queued !== null) {
@@ -1761,7 +1765,7 @@ export class SceneSession {
       }
       case "conflict":
         // The conflict's disk side moved; its start and end come otherwise.
-        if (f.active) this.conflictDiskMtimeNs = f.disk_mtime_ns ?? null;
+        if (f.active) this.conflictDisk = { mtimeNs: f.disk_mtime_ns ?? null, side: f.disk_side };
         return;
       case "closed":
         // Registry-initiated teardown (storage reset, shutdown): stop
@@ -1876,7 +1880,9 @@ export class SceneSession {
     // question and the resolve route key on, follows it either way, over
     // what a read or an earlier snapshot left.
     this.shadowConflicted = f.conflicted === true;
-    this.conflictDiskMtimeNs = this.shadowConflicted ? f.conflict_disk_mtime_ns : undefined;
+    this.conflictDisk = this.shadowConflicted && f.conflict_disk_mtime_ns !== undefined
+      ? { mtimeNs: f.conflict_disk_mtime_ns, side: f.conflict_disk_side }
+      : undefined;
     this.tab.diskConflicted = this.shadowConflicted;
     this.cursors.clear();
     for (const c of f.cursors) {

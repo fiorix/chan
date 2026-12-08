@@ -111,6 +111,7 @@ function loadedFileTab(): FileTab {
     authorityEpoch: "object-1",
     diskConflicted: false,
     diskConflictMtimeNs: null,
+    diskConflictSide: "0123456789abcdef",
     mode: "wysiwyg",
     loading: false,
     error: null,

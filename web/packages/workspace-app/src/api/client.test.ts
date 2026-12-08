@@ -620,6 +620,34 @@ describe("file read streaming", () => {
     expect({ version: file.authority_version, epoch: file.authority_epoch }).toEqual({ version, epoch });
   });
 
+  // A streamed read of a path whose session holds a disk conflict names that
+  // conflict's disk side as the JSON read does: the file's time (null for a
+  // gone file) and the side's name, which an Overwrite names back.
+  test.each([
+    ['"disk_conflicted":true,"conflict_disk_mtime_ns":"700","conflict_disk_side":"0123456789abcdef",', true, "700", "0123456789abcdef"],
+    ['"disk_conflicted":true,"conflict_disk_mtime_ns":null,"conflict_disk_side":"fedcba9876543210",', true, null, "fedcba9876543210"],
+    ['"disk_conflicted":false,', false, undefined, undefined],
+  ])("a streamed read names the disk side its session's conflict holds (%s)", async (fields, conflicted, mtimeNs, side) => {
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(
+          `{"type":"meta","path":"a.md","size":1,"mtime":1,"authority_version":4,${fields}"writable":true}\n{"type":"chunk","content":"x","bytes":1}\n{"type":"done"}\n`,
+        ));
+        controller.close();
+      },
+    });
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(body, { status: 200 }));
+    const metas: unknown[] = [];
+
+    const file = await api.readStream("a.md", {
+      onMeta: (meta) => metas.push([meta.disk_conflicted, meta.conflict_disk_mtime_ns, meta.conflict_disk_side]),
+    });
+
+    expect({ metas, file: [file.disk_conflicted, file.conflict_disk_mtime_ns, file.conflict_disk_side] }).toEqual({
+      metas: [[conflicted, mtimeNs, side]], file: [conflicted, mtimeNs, side],
+    });
+  });
+
   test("refuses a meta event that does not say whether the file is writable", async () => {
     const body = new ReadableStream<Uint8Array>({
       start(controller) {
@@ -865,6 +893,26 @@ describe("raw file writes", () => {
       { path: "notes/a.md", action: "overwrite", authority_version: 3, authority_epoch: "object-1", disk_mtime_ns: "700" },
       { path: "notes/a.md", action: "overwrite", authority_version: 3, authority_epoch: "object-1", disk_mtime_ns: null },
       { path: "notes/a.md", action: "overwrite", authority_version: 3, authority_epoch: "object-1" },
+      { path: "notes/a.md", action: "reload", authority_version: 3, authority_epoch: "object-1" },
+    ]);
+  });
+
+  // The disk side's name tells apart two sides at one time: chan-server
+  // refuses an Overwrite that names another than its conflict holds.
+  test("an Overwrite names the disk side its conflict showed by name, beside its time, and a Reload names neither", async () => {
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
+      new Response(
+        JSON.stringify({ path: "notes/a.md", content: "x\n", mtime: 2, mtime_ns: "200", authority_version: 8, disk_conflicted: false, writable: true }),
+        { status: 200 },
+      ));
+
+    await api.resolveSessionConflict("notes/a.md", "overwrite", { version: 3, epoch: "object-1", diskMtimeNs: "700", diskSide: "0123456789abcdef" });
+    await api.resolveSessionConflict("notes/a.md", "overwrite", { version: 3, epoch: "object-1", diskMtimeNs: null, diskSide: "fedcba9876543210" });
+    await api.resolveSessionConflict("notes/a.md", "reload", { version: 3, epoch: "object-1", diskMtimeNs: "700", diskSide: "0123456789abcdef" });
+
+    expect(fetchMock.mock.calls.map(([, init]) => JSON.parse(String(init?.body)))).toEqual([
+      { path: "notes/a.md", action: "overwrite", authority_version: 3, authority_epoch: "object-1", disk_mtime_ns: "700", disk_side: "0123456789abcdef" },
+      { path: "notes/a.md", action: "overwrite", authority_version: 3, authority_epoch: "object-1", disk_mtime_ns: null, disk_side: "fedcba9876543210" },
       { path: "notes/a.md", action: "reload", authority_version: 3, authority_epoch: "object-1" },
     ]);
   });
