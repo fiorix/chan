@@ -7452,9 +7452,18 @@ function chosenInDialog(asked: ConflictEntry): ChosenOver {
 /// through collab that base is the session's shadow, as the editor shows it;
 /// otherwise it is the base the tab's text descends from, which the session
 /// may have passed, and the server then refuses the choice and the page asks
-/// again.
+/// again. A tab that names no version (its text was read over the files
+/// route, and a choice holds it, or no editor has taken the session's text
+/// in) names what its live session last heard of the server, where one has:
+/// the person chose with the page knowing that much, and the server takes
+/// nothing of an edit that reached it since.
 function chosenOnTab(t: FileTab): ChosenOver {
-  return { version: t.authorityVersion ?? null, epoch: t.authorityEpoch ?? null };
+  if (t.authorityVersion != null) return { version: t.authorityVersion, epoch: t.authorityEpoch ?? null };
+  for (const heard of sessionHeardQueries) {
+    const over = heard(t.id);
+    if (over !== null) return over;
+  }
+  return { version: null, epoch: null };
 }
 
 /// Whether the resolve route refused a resolution as chosen over a version, or
@@ -7684,6 +7693,11 @@ export type LiveSessionKind = {
   /// that its file went while that move was on its way asks the server again
   /// where the session is still at a path under `source`.
   ownMoveEnded?: (source: string) => void;
+  /// The version and object `tabId`'s session last heard the server at, or
+  /// null where it holds the tab with nothing heard, or does not hold it.
+  /// What a resolution names for a tab that names no version of its own
+  /// (`chosenOnTab`).
+  heard?: (tabId: string) => ChosenOver | null;
   /// Does `tabId`'s session hold the tab's classic save? A document
   /// session answers true in every state until it has stopped for good,
   /// whatever its socket's state: it is the tab's one writer, and a write
@@ -7734,6 +7748,7 @@ const docFallbackSavedHooks: ((tabId: string) => void)[] = [];
 const docTookDiskHooks: ((tabId: string) => void)[] = [];
 const docResolvingHooks: ((path: string, out: boolean) => void)[] = [];
 const ownMoveEndedHooks: ((source: string) => void)[] = [];
+const sessionHeardQueries: ((tabId: string) => ChosenOver | null)[] = [];
 const docResolutionHooks: ((tabId: string, answer: ResolvedText, took: ResolutionTook) => boolean)[] = [];
 const docFirstAttachChoices: ((tabId: string, action: "reload" | "overwrite") => boolean)[] = [];
 
@@ -7749,6 +7764,7 @@ export function registerLiveSessionKind(kind: LiveSessionKind): void {
   docTookDiskHooks.push(kind.tookDisk);
   if (kind.resolving) docResolvingHooks.push(kind.resolving);
   if (kind.ownMoveEnded) ownMoveEndedHooks.push(kind.ownMoveEnded);
+  if (kind.heard) sessionHeardQueries.push(kind.heard);
   docResolutionHooks.push(kind.tookResolution);
   if (kind.firstAttachChoice) docFirstAttachChoices.push(kind.firstAttachChoice);
 }

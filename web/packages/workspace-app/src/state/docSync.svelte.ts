@@ -2945,6 +2945,15 @@ export class DocSession {
     this.checkFlushWaiters();
   }
 
+  /// The version and server object of the last word this session heard, or
+  /// null before its first snapshot. A session that has stopped names what
+  /// it last heard too: where the server has moved on since, it refuses what
+  /// is chosen over that, and the page asks again.
+  heardAt(): { version: number; epoch: string | null } | null {
+    if (!this.haveSnapshot) return null;
+    return { version: this.shadowVersion, epoch: this.shadowEpoch };
+  }
+
   /// Resolve the first-snapshot choice through this session's existing
   /// collab channel. The prompt's click is the only path that permits a
   /// pending diff over a changed authority.
@@ -3681,6 +3690,9 @@ registerLiveSessionKind({
   },
   ownMoveEnded(source: string) {
     for (const session of [...registry.values()]) if (isAtOrUnder(session.path, source)) session.ownMoveEnded();
+  },
+  heard(tabId: string) {
+    return registry.get(tabId)?.heardAt() ?? null;
   },
   // True in every state of a session that has not stopped for good,
   // whatever its socket's state.

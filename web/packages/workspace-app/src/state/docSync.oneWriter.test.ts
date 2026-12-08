@@ -10794,6 +10794,78 @@ describe("a move this page asked for, whose server says removed at the path the 
   });
 });
 
+describe("what a Reload from disk names for a tab that holds no version of its own", () => {
+  /// The writer with Z typed over text it read from the files route, which
+  /// named no session's version, meets a session whose text another writer
+  /// has changed: the session holds the tab's text and asks.
+  async function heldWithNoVersion() {
+    resetLayout([fileTab({ id: "writer", mode: "source", content: "helloZ", saved: "hello", savedMtimeNs: "1000000000" })]);
+    const authority = new Authority("theirs");
+    server = authority;
+    const session = acquireDocSession(writer())!;
+    const socket = last();
+    const view = mount(writer(), session);
+    await micro();
+    authority.attach(socket); await socket.drain();
+    expect({ asks: session.firstAttachChoicePending(), version: writer().authorityVersion ?? null },
+      "fixture: the tab asks, and names no version").toEqual({ asks: true, version: null });
+    return { authority, session, socket, view };
+  }
+  /// Reload from disk, answered yes: what its request names.
+  async function reloadNames(authority: Authority) {
+    const named: unknown[] = [];
+    vi.spyOn(api, "resolveSessionConflict").mockImplementation(async (_path, _action, chosen) => {
+      named.push(chosen);
+      return authority.resolveReload();
+    });
+    const reloading = forceReloadFromDisk("writer");
+    await micro();
+    if (confirmState.open) resolveConfirm(true);
+    await reloading;
+    return named;
+  }
+
+  test("it names the version and object its session last heard, so the server takes nothing of an edit the page has not heard", async () => {
+    const f = await heldWithNoVersion();
+    const heard = { version: f.authority.version, epoch: f.authority.epoch };
+    // Another writer's edit the server has taken and this page has not heard.
+    f.authority.take("theirs\nlater");
+
+    expect(await reloadNames(f.authority)).toEqual([heard]);
+  });
+
+  // A guard: with no session that has heard the server, there is nothing to
+  // name, and the resolution is judged as one from the previous release.
+  test("with no session that has heard the server, it names nothing", async () => {
+    resetLayout([fileTab({ id: "writer", mode: "source", content: "helloZ", saved: "hello", savedMtimeNs: "1000000000", diskConflicted: true })]);
+    const authority = new Authority("hello");
+    server = authority;
+
+    expect(await reloadNames(authority)).toEqual([{ version: null, epoch: null }]);
+  });
+
+  test("with a session that has heard nothing yet, it names nothing", async () => {
+    resetLayout([fileTab({ id: "writer", mode: "source", content: "helloZ", saved: "hello", savedMtimeNs: "1000000000", diskConflicted: true })]);
+    const authority = new Authority("hello");
+    server = authority;
+    acquireDocSession(writer());
+    await micro();
+
+    expect(await reloadNames(authority)).toEqual([{ version: null, epoch: null }]);
+  });
+
+  // A guard: a tab that names a version names that one, whatever its session
+  // has heard since.
+  test("a tab that names a version names it, not what its session heard since", async () => {
+    const f = await setup();
+    await confirmed(f, "Y");
+    const named = { version: writer().authorityVersion ?? null, epoch: writer().authorityEpoch ?? null };
+
+    expect(named).toEqual({ version: 1, epoch: f.authority.epoch });
+    expect(await reloadNames(f.authority)).toEqual([named]);
+  });
+});
+
 describe("text typed while a Reload's request to the resolve route is on its way", () => {
   /// Reload from disk on the attached writer, its request held on its way:
   /// the server has not seen it until `arrive` runs, and the page hears the
