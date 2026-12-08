@@ -58,11 +58,12 @@ export async function until(label, timeoutMs, probe, describe = null) {
 /// (`state_proxy_equality_mismatch`, the ownership ones), so a clean record
 /// says nothing of them unless `svelteDevBundle` answered true.
 ///
-/// One console error is answered here and not counted: the 404 a page's
-/// boot gets from `POST /api/library/command-capabilities`, a route `chan
-/// serve` does not mount, which every page of the suite logs whatever it
-/// does. It is matched by the resource the message names and kept in
-/// `allowed`; every 4xx and 5xx answer the pages got is kept in `http`.
+/// One console error is answered here and not counted: the refusal a page's
+/// boot gets from `POST /api/library/command-capabilities` (404 from `chan
+/// serve`, which does not mount it, 403 from a devserver's workspace tenant),
+/// which every page of the suite logs whatever it does. It is matched by the
+/// resource the message names and kept in `allowed`; every 4xx and 5xx
+/// answer the pages got is kept in `http`.
 export function consoleRecord() {
   const entries = [];
   const allowed = [];
@@ -84,7 +85,7 @@ export function consoleRecord() {
         const text = maskTokens(message.text()).slice(0, 2_000);
         let resource = "";
         try { resource = new URL(message.location()?.url ?? "").pathname; } catch {}
-        if (type === "error" && text.includes("status of 404") && resource.endsWith("/api/library/command-capabilities")) {
+        if (type === "error" && /status of 40[34]\b/.test(text) && resource.endsWith("/api/library/command-capabilities")) {
           allowed.push({ page: label, text, resource });
           return;
         }
@@ -262,6 +263,7 @@ export function readPanes(page) {
     stale: document.querySelector(".pane-mode-stale-warning")?.textContent?.trim() ?? null,
     activeInEditor: !!document.activeElement?.closest?.(".cm-content"),
     focused: document.querySelector(".pane.focused")?.getAttribute("data-pane-id") ?? null,
+    status: document.querySelector(".status-msg")?.textContent?.trim() ?? null,
     panes: [...document.querySelectorAll(".pane")].map((pane) => ({
       id: pane.getAttribute("data-pane-id"),
       tabs: [...pane.querySelectorAll(".tab")].map((tab) => tab.getAttribute("title") ?? tab.getAttribute("aria-label") ?? tab.textContent.trim()),
@@ -358,11 +360,11 @@ export async function openInPane(page, traffic, shell, windowId, paneId, path, t
   const since = Date.now();
   const args = ["open", path, "--window", windowId, "--focus"];
   if (paneId) args.push("--pane", paneId);
-  await shell(args);
+  const said = await shell(args);
   const opened = await until(`${path} open in ${paneId ?? "the active pane"}`, 30_000, async () => {
     const read = await readFileTab(page, path);
     return read.strips === 1 && (!paneId || read.paneId === paneId) && read.doc === text ? read : null;
-  }, () => readFileTab(page, path));
+  }, async () => ({ tab: await readFileTab(page, path), panes: await readPanes(page), shell: { stdout: String(said.stdout).slice(0, 500), stderr: String(said.stderr).slice(0, 500) } }));
   if (live) await until(`${path}'s document session snapshot`, 20_000, () => traffic.snapshotFor(path, since), () => traffic.summary(path));
   return opened;
 }

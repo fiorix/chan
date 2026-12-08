@@ -192,7 +192,10 @@ export default {
       }, TERMINAL_SURFACE), () => readPanes(w.page));
       await waitLive(wShell, wWin);
       check(tmuxPaneCount() === 1, `tmux starts with ${tmuxPaneCount()} panes`);
-      await openInPane(w.page, w.traffic, wShell, wWin, null, left, `${head}${tail}`);
+      const wPanes = await readPanes(w.page);
+      result.readings.beforeOpen = wPanes;
+      check(wPanes.panes.length === 1, `W does not draw one pane for its tmux pane: ${JSON.stringify(wPanes)}`);
+      await openInPane(w.page, w.traffic, wShell, wWin, wPanes.panes[0].id, left, `${head}${tail}`);
       // A tmux window's layout is tmux's; where the server keeps none for it,
       // the reading says so and the mode begins anyway.
       result.readings.layoutSaved = await waitLayoutSaved(w.page, wWin, [left], 1).then(() => true, (e) => e.message);
