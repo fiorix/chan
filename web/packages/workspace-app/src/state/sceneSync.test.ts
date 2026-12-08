@@ -268,6 +268,15 @@ class FakeBinding implements SceneCanvasBinding {
     this.pending.push(...elements);
     if (files !== undefined) this.pendingFiles = { ...this.pendingFiles, ...files };
   }
+  replaced: { elements: WireElement[]; appState: WireAppState; files: WireFiles }[] = [];
+  /// The canvas puts the scene in place of its own: nothing of the board's
+  /// is pending after it.
+  replaceScene(elements: WireElement[], appState: WireAppState, files: WireFiles): void {
+    this.replaced.push({ elements, appState, files });
+    this.pending = [];
+    this.pendingFiles = {};
+    this.pendingAppState = null;
+  }
 }
 
 /// Acquire + snapshot: a fully attached session with a bound canvas.
@@ -2886,6 +2895,59 @@ describe("a drawing's pushes while a resolution of its path is out", () => {
       await chosen.done;
 
       expect({ offeredAgain, said, sent: sent(next, 0) }).toEqual({ offeredAgain: ["stroke"], said: [], sent: [] });
+    });
+  });
+
+  // chan-server sends a Reload's update before it answers, and another
+  // writer's change can reach the session between the two: the answer then
+  // names an older version than the session holds. With no edit of the
+  // person's since the choice, the tab keeps the scene the session heard,
+  // and what was given up goes.
+  describe("a Reload answered after another writer's later change", () => {
+    const NOT_APPLIED = "Reload of boards/b.excalidraw was not applied: the tab was edited while it read. The tab keeps its text.";
+    const held = (el: WireElement) => `${String(el.id)}@${String(el.version)}${el.isDeleted === true ? " deleted" : ""}`;
+
+    /// A board whose stroke `a` is on the wire and whose stroke `b` and edit
+    /// of e1 wait behind it as Reload is chosen; the server takes `a`, then
+    /// the Reload, which deletes it and brings the disk's element, then a
+    /// peer's element, before the answer made at the Reload's version.
+    async function queuedThenPassed() {
+      const said: string[] = [];
+      setNotifyHandler((msg) => said.push(msg));
+      const f = conflictedBoard();
+      f.binding.pending = [elem("a", 2)];
+      f.binding.flushPendingLocal();
+      f.binding.pending = [elem("b", 2), elem("e1", 3)];
+      f.binding.flushPendingLocal();
+      const chosen = await resolutionChosen(f.tab, "reload");
+      f.sock.frame({ type: "push-ok", version: 2, changed: true });
+      f.sock.frame({ type: "update", version: 3, elements: [elem("a", 3, { isDeleted: true }), elem("on-disk", 2)] });
+      f.sock.frame({ type: "update", version: 4, elements: [elem("peer", 1)] });
+      const from = f.sock.frames("push").length;
+      return { f, said, chosen, from };
+    }
+
+    test("a push queued as Reload was chosen: the board takes the session's scene without it, the peer's element kept, and nothing is sent", async () => {
+      const { f, said, chosen, from } = await queuedThenPassed();
+      chosen.answer(answered(DISK, 3));
+      await chosen.done;
+
+      expect({ said, replaced: f.binding.replaced.map((r) => r.elements.map(held).sort()),
+        sent: f.sock.frames("push").slice(from).length, conflicted: f.tab.diskConflicted ?? false,
+        unflushed: isDocUnflushed(f.tab.id) }).toEqual({
+        said: [], replaced: [["a@3 deleted", "e1@2", "on-disk@2", "peer@1"]], sent: 0, conflicted: false, unflushed: true,
+      });
+    });
+
+    // A guard: with no board bound, the session has no board to put the
+    // scene it heard on, and the Reload is not applied.
+    test("with no board bound: the Reload is not applied", async () => {
+      const { f, said, chosen } = await queuedThenPassed();
+      f.session.unbindCanvas(f.binding);
+      chosen.answer(answered(DISK, 3));
+      await chosen.done;
+
+      expect({ said, replaced: f.binding.replaced.length }).toEqual({ said: [NOT_APPLIED], replaced: 0 });
     });
   });
 });

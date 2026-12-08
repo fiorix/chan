@@ -7390,9 +7390,24 @@ function adoptConflictResolution(tab: FileTab, response: FileResponse, took: Res
 /// outside one the drawing's tab takes the conflict's end from the answer
 /// too, as it must: a Reload that changes the scene reaches the session as
 /// an update, which says nothing of the conflict.
+///
+/// An answer set aside only for another writer's change past it, the
+/// person having made no edit since, replaces nothing of theirs either: a
+/// session that keeps the scene it heard drops what the person gave up and
+/// says nothing (`keptPastReload`); without one, the Reload is not applied.
 function adoptDiskResolution(tab: FileTab, response: FileResponse, over: string, editsAt: number): void {
   const asked = liveFileTabById(tab.id) ?? tab;
   if (!resolutionMetNoFile(response) && editedSince(asked, over, response, editsAt)) {
+    // With no edit of the person's since the choice, the answer was set aside
+    // for another writer's change past it, which the session heard. A session
+    // that keeps the scene it heard drops what the person gave up; the
+    // conflict's end is the answer's word, as a Reload that changes the scene
+    // sends no snapshot.
+    if (localEditsOf(asked.id) === editsAt && keptPastReloadHooks.some((kept) => kept(asked.id))) {
+      asked.diskConflicted = response.disk_conflicted ?? false;
+      asked.diskConflictMtimeNs = response.disk_conflicted ? response.conflict_disk_mtime_ns : undefined;
+      return;
+    }
     if (!docSavePausedQueries.some((q) => q(asked.id))) {
       asked.diskConflicted = response.disk_conflicted ?? false;
       if (response.content !== asked.saved) asked.externalChange = true;
@@ -7963,6 +7978,14 @@ export type LiveSessionKind = {
   /// ends its appState claim and drops the push it had queued. A load tells
   /// a session the same by releasing it while the tab loads.
   tookDisk: (tabId: string) => void;
+  /// A Reload `tabId` asked for was answered with a version older than a
+  /// later writer's change its session heard, and the person made no edit
+  /// since the choice. A session that can keep the scene it heard drops what
+  /// of this window's it held for the scene the person gave up, as at
+  /// `tookDisk`, puts the scene it heard on the tab, and answers true; the
+  /// answer then replaces nothing and says nothing. An answer of false
+  /// leaves the Reload not applied.
+  keptPastReload?: (tabId: string) => boolean;
   /// `tabId` takes the answer of a disk conflict's resolution, which kept the
   /// text `took` names. A session that holds the tab's saves takes what the
   /// tab takes of it, its text and the base it names, through its own gate,
@@ -7983,6 +8006,7 @@ const docSavePausedQueries: ((tabId: string) => boolean)[] = [];
 const docUnflushedQueries: ((tabId: string) => boolean)[] = [];
 const docFallbackSavedHooks: ((tabId: string) => void)[] = [];
 const docTookDiskHooks: ((tabId: string) => void)[] = [];
+const keptPastReloadHooks: ((tabId: string) => boolean)[] = [];
 const docResolvingHooks: ((path: string, out: boolean) => void)[] = [];
 const ownMoveEndedHooks: ((source: string) => void)[] = [];
 const sessionHeardQueries: ((tabId: string) => ChosenOver | null)[] = [];
@@ -8001,6 +8025,7 @@ export function registerLiveSessionKind(kind: LiveSessionKind): void {
   docUnflushedQueries.push(kind.unflushed);
   docFallbackSavedHooks.push(kind.fallbackSaved);
   docTookDiskHooks.push(kind.tookDisk);
+  if (kind.keptPastReload) keptPastReloadHooks.push(kind.keptPastReload);
   if (kind.resolving) docResolvingHooks.push(kind.resolving);
   if (kind.ownMoveEnded) ownMoveEndedHooks.push(kind.ownMoveEnded);
   if (kind.heard) sessionHeardQueries.push(kind.heard);

@@ -530,6 +530,35 @@
         for (const k of Object.keys(files)) knownFiles.delete(k);
       }
     },
+    replaceScene(elements, appState, files) {
+      if (!api || !ex) return;
+      // The session's scene in place of the board's, unlike an adopt's
+      // reconcile, which keeps the board's own newer copies and the elements
+      // only the board holds: those are what the person gave up. Of the
+      // appState only what the serializer keeps is handed, as at an adopt.
+      const kept = keptAppState(ex, appState);
+      hand(api, kept);
+      api.updateScene({
+        elements,
+        appState: kept,
+        captureUpdate: ex.CaptureUpdateAction.NEVER,
+      } as unknown as Parameters<ExcalidrawImperativeAPI["updateScene"]>[0]);
+      const list = Object.values(files);
+      if (list.length > 0) {
+        api.addFiles(list as unknown as Parameters<ExcalidrawImperativeAPI["addFiles"]>[0]);
+      }
+      lastBroadcast.clear();
+      noteAuthority(elements);
+      // The library keeps a file once added, and a file the board holds
+      // beyond the session's is the given-up scene's, which no element left
+      // references: none is offered.
+      for (const k of Object.keys(api.getFiles())) knownFiles.add(k);
+      appStateBaseline = cleanedAppState = kept;
+      // The tab's buffer takes the board's scene now, not at the debounce:
+      // until then it would hold what was given up.
+      if (serializeTimer !== null) clearTimeout(serializeTimer);
+      flushSerialize();
+    },
   };
 
   // Bind the session once the board has taken its first seed, and bind again

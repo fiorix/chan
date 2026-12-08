@@ -400,6 +400,9 @@ describe("library-discarded window socket guards vs file-content sync", () => {
         if (pending.length === 0) return;
         if (session.pushScene([...pending])) pending.length = 0;
       },
+      replaceScene: () => {
+        pending.length = 0;
+      },
     };
     session.bindCanvas(binding);
     try {

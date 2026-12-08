@@ -307,6 +307,12 @@ export type SceneCanvasBinding = {
   /// references bytes it does not have. An appState is not handed back: the
   /// session keeps it as this window's claim and offers it again itself.
   forgetBroadcast(elements: WireElement[], files?: WireFiles): void;
+  /// Put the session's scene on the board in place of what the board holds:
+  /// each element as the authority holds it, an element the authority lacks
+  /// gone, the authority's appState, and its files; then mirror the board
+  /// into the tab. What the board held beyond that scene is what the person
+  /// gave up for it, so nothing of it is offered again (`tookDisk`).
+  replaceScene(elements: WireElement[], appState: WireAppState, files: WireFiles): void;
 };
 
 // ---- session ---------------------------------------------------------------
@@ -382,6 +388,12 @@ type QueuedPush = {
   /// Both end the claim and empty the push's appState (`endAppStateClaim`).
   claim: WireAppState | null;
   files: WireFiles | null;
+  /// For a push queued behind the one on the wire, what the session's shadow
+  /// held before the push folded its parts in: each element's copy, undefined
+  /// where it held none, and the file ids it lacked. The authority has none
+  /// of a queued push, so a scene kept while the push is dropped
+  /// (`tookDisk`) takes these back.
+  shadowed?: { elements: Map<string, WireElement | undefined>; files: Set<string> };
 };
 
 /// What a push claimed, so the wire payload and the coalesced one are one
@@ -880,10 +892,11 @@ export class SceneSession {
       appState !== undefined || this.uncarriedAppStateClaim() !== null
         ? { ...this.sceneAppState(), ...appState }
         : undefined;
+    const q = this.pushInFlight ? (this.queued ?? claimedPush([], undefined, undefined)) : null;
+    if (q !== null) this.noteShadowed(q, elements, files);
     for (const el of elements) this.foldIntoShadow(el);
     if (files !== undefined) this.shadowFiles = { ...this.shadowFiles, ...files };
-    if (this.pushInFlight) {
-      const q = this.queued ?? claimedPush([], undefined, undefined);
+    if (q !== null) {
       for (const el of elements) {
         const id = el.id;
         if (typeof id === "string") q.elements.set(id, el);
@@ -1265,6 +1278,35 @@ export class SceneSession {
     if (typeof id === "string") this.shadowElements.set(id, el);
   }
 
+  /// Record what the shadow holds of the parts a push queued as `q` is about
+  /// to fold in, the first time it folds each (`QueuedPush.shadowed`).
+  private noteShadowed(q: QueuedPush, elements: WireElement[], files: WireFiles | undefined): void {
+    const shadowed = (q.shadowed ??= { elements: new Map(), files: new Set() });
+    for (const el of elements) {
+      const id = el.id;
+      if (typeof id === "string" && !shadowed.elements.has(id)) shadowed.elements.set(id, this.shadowElements.get(id));
+    }
+    for (const id of Object.keys(files ?? {})) {
+      if (!(id in this.shadowFiles)) shadowed.files.add(id);
+    }
+  }
+
+  /// Take the queued push's parts back out of the shadow wherever no frame
+  /// has put another copy there since: the authority never had them.
+  private unshadowQueued(): void {
+    const q = this.queued;
+    if (q?.shadowed === undefined) return;
+    for (const [id, before] of q.shadowed.elements) {
+      if (this.shadowElements.get(id) !== q.elements.get(id)) continue;
+      if (before === undefined) this.shadowElements.delete(id);
+      else this.shadowElements.set(id, before);
+    }
+    const files = q.shadowed.files;
+    this.shadowFiles = Object.fromEntries(
+      Object.entries(this.shadowFiles).filter(([id, file]) => !(files.has(id) && file === q.files?.[id])),
+    );
+  }
+
   /// Send the queued push in its turn, with nothing of this window's on the
   /// wire. While a resolution's request for this path is out it stays
   /// queued: its elements were taken from the canvas before the request went
@@ -1370,30 +1412,53 @@ export class SceneSession {
   }
 
   /// The tab takes the disk's scene through a conflict's resolution, which
-  /// runs no load: its buffer is the answer's, and its board is seeded again
-  /// from it. What this session held of the scene that goes is void with it,
-  /// and the server holds nothing unwritten of the scene it took.
-  /// The appState claim ends (`endAppStateClaim`). The queued push is
+  /// runs no load. What this session held of the scene that goes is void with
+  /// it. The appState claim ends (`endAppStateClaim`). The queued push is
   /// dropped: its elements are of the scene the person gave up, and sent
   /// after the Reload they would come back on the server alone, on no board.
-  /// And nothing held for the resolution's request is offered again when it
-  /// settles, since the board that held it is the one that goes. The
-  /// versions and the appState the board offered are forgotten
+  /// Nothing held for the resolution's request is offered again when it
+  /// settles. The versions and the appState the board offered are forgotten
   /// (`noteOffer`), and so is the conflict this session heard, which the
   /// Reload ended. A push on the wire is the authority's to answer.
-  tookDisk(): void {
+  ///
+  /// Mostly the tab's buffer is the answer's and its board is seeded again
+  /// from it, which drops what the board held, and the server holds nothing
+  /// unwritten of the disk's scene, whatever an update of the Reload said
+  /// before its answer. With `keepsScene` the session has heard another
+  /// writer's change past the answer, and the tab keeps the scene the session
+  /// heard instead of the answer's older one: the board takes that scene in
+  /// place of its own, without the queued push's parts, and the server's
+  /// dirty state stays as the frames said it, the later change unwritten
+  /// until its flush.
+  tookDisk(keepsScene = false): void {
     this.endAppStateClaim();
     this.heldForResolution = false;
     this.offeredVersions.clear();
     this.offeredAppState = null;
     this.shadowConflicted = false;
     this.conflictDiskMtimeNs = undefined;
-    // The disk's scene is the file's: the server holds nothing unwritten of
-    // it, whatever an update of the Reload said before its answer.
-    this.serverDirty = false;
-    if (this.queued === null) return;
-    this.queued = null;
-    if (!this.pushInFlight) this.clearPushInFlight("settled");
+    if (keepsScene) this.unshadowQueued();
+    else this.serverDirty = false;
+    if (this.queued !== null) {
+      this.queued = null;
+      if (!this.pushInFlight) this.clearPushInFlight("settled");
+    }
+    if (keepsScene && this.binding !== null && this.haveSnapshot) {
+      this.binding.replaceScene([...this.shadowElements.values()], this.sceneAppState(), this.shadowFiles);
+    }
+  }
+
+  /// A Reload this tab asked for was answered with a scene older than a
+  /// later writer's change this session heard, and the person made no edit
+  /// since the choice (`keptPastReload`). Where a bound board holds this
+  /// session's scene from this socket's snapshot on, the tab keeps the scene
+  /// the session heard: what the person gave up goes as at any Reload, and
+  /// the board takes that scene in place of its own (`tookDisk`). Elsewhere
+  /// no board can take the authority's scene from here, and it answers false.
+  keepsHeardScene(): boolean {
+    if (this.status !== "attached" || this.binding === null || !this.haveSnapshot || !this.canvasAdopted) return false;
+    this.tookDisk(true);
+    return true;
   }
 
   /// The backing file vanished on disk. Route into the missing-file
@@ -1759,6 +1824,12 @@ export class SceneSession {
     if (later) {
       for (const push of [this.unacked, this.queued]) {
         if (push === null) continue;
+        // What the shadow holds before a queued push's parts is this
+        // snapshot's now, with the push on the wire laid over it.
+        if (push === this.queued) {
+          push.shadowed = undefined;
+          this.noteShadowed(push, [...push.elements.values()], push.files ?? undefined);
+        }
         // The authority applies the push after this snapshot, so the scene
         // keeps the snapshot's element wherever the authority keeps it.
         for (const el of push.elements.values()) {
@@ -2149,6 +2220,9 @@ registerLiveSessionKind({
   },
   diskConflictAt(tabId: string) {
     return registry.get(tabId)?.diskConflictAt();
+  },
+  keptPastReload(tabId: string) {
+    return registry.get(tabId)?.keepsHeardScene() ?? false;
   },
   // A session whose board holds its scene takes an Overwrite's answer: the
   // board's scene and the conflict with the disk are the session's word.

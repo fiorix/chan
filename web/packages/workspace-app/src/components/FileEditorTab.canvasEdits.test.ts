@@ -2078,8 +2078,90 @@ describe("a live drawing", () => {
   const conflictedOf = (tab: FileTab) => ({
     ...snapshotOf(tab, { elements: [ON_DISK], appState: {} }), dirty: true, conflicted: true, conflict_disk_mtime_ns: "1500000000",
   });
+  const liveIds = (elements: unknown[]) =>
+    elements.filter((e) => (e as { isDeleted?: boolean }).isDeleted !== true).map((e) => (e as { id: string }).id).sort();
+  const pushedIdsOf = (socket: SceneSocket) =>
+    socket.pushes().map((p) => (p.elements as { id: string }[]).map((el) => el.id));
   const versionIn = (elements: unknown[], id: string) =>
     (elements.find((e) => (e as { id: string }).id === id) as { version?: number } | undefined)?.version ?? null;
+
+  // A peer's edit can reach the session after the Reload's own update and
+  // before the Reload's answer, which then names an older version than the
+  // session holds. The answer is not installed over that edit, but where the
+  // person made no edit since the choice, what they gave up goes all the
+  // same: the board holds the session's scene with the peer's edit in it,
+  // and nothing given up is sent.
+  test.each([
+    ["the Reload's update", false],
+    ["the Reload's update and its flush", true],
+  ] as const)("a stroke drawn while Reload from disk asked, then %s and a peer's edit heard before its answer: the board keeps the peer's edit, sends nothing it gave up, and nothing says the Reload was not applied", async (_what, flushed) => {
+    const THEIRS = { id: "theirs", type: "rectangle", version: 1, versionNonce: 9, isDeleted: false };
+    const PEER_AFTER = { id: "peer-after", type: "rectangle", version: 1, versionNonce: 5, isDeleted: false };
+    const { tab, board, socket } = await attachedDrawing();
+    socket.frame(conflictedOf(tab));
+    const reloading = reloadAnswered(tab);
+    vi.useFakeTimers();
+    const reload = forceReloadFromDisk(tab.id);
+    await vi.advanceTimersByTimeAsync(0);
+    board.stroke({ id: "given-up", type: "rectangle", version: 1, versionNonce: 4, isDeleted: false });
+    resolveConfirm(true);
+    await vi.advanceTimersByTimeAsync(250);
+    socket.frame({ type: "update", version: 2, elements: [{ ...ON_DISK, version: 2, isDeleted: true }, THEIRS] });
+    if (flushed) socket.frame({ type: "flush", dirty: false, mtime_ns: "2000000000" });
+    socket.frame({ type: "update", version: 3, elements: [PEER_AFTER] });
+    await vi.advanceTimersByTimeAsync(250);
+    reloading.answer({
+      content: JSON.stringify({ type: "excalidraw", version: 2, source: "chan", elements: [THEIRS], appState: {}, files: {} }),
+      mtime_ns: "2000000000", authority_version: 2,
+    });
+    await reload;
+    await vi.advanceTimersByTimeAsync(250);
+    // The server writes the peer's edit.
+    socket.frame({ type: "flush", dirty: false, mtime_ns: "3000000000" });
+    await vi.advanceTimersByTimeAsync(250);
+    vi.useRealTimers();
+    setNotifyHandler(() => {});
+
+    expect({ pushed: pushedIdsOf(socket), board: liveIds(board.elements), notApplied: reloading.notApplied(),
+      buffer: liveIds((JSON.parse(tab.content) as { elements: unknown[] }).elements), version: tab.authorityVersion ?? null,
+      conflicted: tab.diskConflicted ?? false, dirty: isDirty(tab), unflushed: isDocUnflushed(tab.id) }).toEqual({
+      pushed: [], board: ["peer-after", "theirs"], notApplied: false, buffer: ["peer-after", "theirs"], version: 3,
+      conflicted: false, dirty: false, unflushed: false,
+    });
+  });
+
+  // A guard: an edit made since the choice is the person's text, which the
+  // Reload does not replace: it is not applied, and the stroke goes once the
+  // answer is in.
+  test("a stroke drawn after Reload from disk's yes, and a peer's edit heard before its answer: the Reload is not applied, and the stroke is kept and sent", async () => {
+    const THEIRS = { id: "theirs", type: "rectangle", version: 1, versionNonce: 9, isDeleted: false };
+    const PEER_AFTER = { id: "peer-after", type: "rectangle", version: 1, versionNonce: 5, isDeleted: false };
+    const { tab, board, socket } = await attachedDrawing();
+    socket.frame(conflictedOf(tab));
+    const reloading = reloadAnswered(tab);
+    vi.useFakeTimers();
+    const reload = forceReloadFromDisk(tab.id);
+    await vi.advanceTimersByTimeAsync(0);
+    resolveConfirm(true);
+    await vi.advanceTimersByTimeAsync(0);
+    board.stroke({ id: "kept", type: "rectangle", version: 1, versionNonce: 4, isDeleted: false });
+    await vi.advanceTimersByTimeAsync(250);
+    socket.frame({ type: "update", version: 2, elements: [{ ...ON_DISK, version: 2, isDeleted: true }, THEIRS] });
+    socket.frame({ type: "update", version: 3, elements: [PEER_AFTER] });
+    await vi.advanceTimersByTimeAsync(250);
+    reloading.answer({
+      content: JSON.stringify({ type: "excalidraw", version: 2, source: "chan", elements: [THEIRS], appState: {}, files: {} }),
+      mtime_ns: "2000000000", authority_version: 2,
+    });
+    await reload;
+    await vi.advanceTimersByTimeAsync(250);
+    vi.useRealTimers();
+    setNotifyHandler(() => {});
+
+    expect({ pushed: pushedIdsOf(socket), board: liveIds(board.elements), notApplied: reloading.notApplied() }).toEqual({
+      pushed: [["kept"]], board: ["kept", "peer-after", "theirs"], notApplied: true,
+    });
+  });
 
   // A Reload's answer seeds the board again from the file's scene. That can
   // put back an element at a lower version than the board offered before it,

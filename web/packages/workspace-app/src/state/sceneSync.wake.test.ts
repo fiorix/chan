@@ -152,6 +152,9 @@ function openAttachedBoundScene(path = "board.excalidraw") {
       if (pending.length === 0) return;
       if (session.pushScene([...pending])) pending.length = 0;
     },
+    replaceScene: () => {
+      pending.length = 0;
+    },
   };
   session.bindCanvas(binding);
   const s0 = sockets.at(-1)!;
