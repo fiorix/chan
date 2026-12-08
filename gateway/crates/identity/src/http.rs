@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -1117,11 +1118,20 @@ fn ct_eq(a: &str, b: &str) -> bool {
 #[derive(Serialize)]
 struct ProvidersResponse {
     providers: Vec<&'static str>,
+    /// Button text by provider name, for a provider whose text the
+    /// operator sets; always present, `{}` when none has one. The page
+    /// keeps its own names for the others.
+    labels: BTreeMap<&'static str, String>,
 }
 
 async fn providers_list(State(state): State<AppState>) -> Json<ProvidersResponse> {
+    let providers = &state.cfg.providers;
     Json(ProvidersResponse {
-        providers: state.cfg.providers.iter().map(|p| p.name()).collect(),
+        providers: providers.iter().map(|p| p.name()).collect(),
+        labels: providers
+            .iter()
+            .filter_map(|p| Some((p.name(), p.label()?.to_owned())))
+            .collect(),
     })
 }
 

@@ -1531,10 +1531,30 @@ mod tests {
             let providers = providers_from_vars(lookup(vars), None).expect(shape);
             assert_eq!(
                 api_providers(providers).await,
-                serde_json::json!({ "providers": ["github"] }),
+                serde_json::json!({ "providers": ["github"], "labels": {} }),
                 "{shape}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn oidc_only_deployment_lists_oidc_with_its_label() {
+        let vars = packaged_identity_env()
+            .into_iter()
+            .chain(
+                oidc_vars(OIDC_SENTINELS)
+                    .into_iter()
+                    .map(|(name, value)| (name.to_owned(), value)),
+            )
+            .collect::<Vec<_>>();
+        let providers = providers_from_vars(lookup(vars), None).expect("OIDC alone starts");
+        assert_eq!(
+            api_providers(providers).await,
+            serde_json::json!({
+                "providers": ["oidc"],
+                "labels": { "oidc": OIDC_SENTINELS[3] },
+            })
+        );
     }
 }
 

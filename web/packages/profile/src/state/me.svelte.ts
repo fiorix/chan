@@ -6,6 +6,7 @@ class MeStore {
   status = $state<Status>("idle");
   me = $state<Me | null>(null);
   providers = $state<string[]>([]);
+  labels = $state<Record<string, string>>({});
   error = $state<string | null>(null);
 
   async load() {
@@ -20,6 +21,7 @@ class MeStore {
       ]);
       if (providersResult.status === "fulfilled") {
         this.providers = providersResult.value.providers;
+        this.labels = providersResult.value.labels ?? {};
       }
       if (meResult.status === "fulfilled") {
         this.me = meResult.value;

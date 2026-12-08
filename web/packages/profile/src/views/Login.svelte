@@ -1,17 +1,19 @@
 <script lang="ts">
   // Provider buttons are driven by GET /api/providers; only those
   // the operator has wired up appear here. Each anchor points at
-  // /auth/<name>, the backend handles the redirect dance.
+  // /auth/<name>, the backend handles the redirect dance. A label the
+  // answer carries (the operator's text for a generic OpenID Connect
+  // issuer) wins over the page's own name.
   import { meStore } from "../state/me.svelte";
 
-  const labels: Record<string, string> = {
+  const names: Record<string, string> = {
     github: "GitHub",
     google: "Google",
     gitlab: "GitLab",
   };
 
   function label(p: string): string {
-    return labels[p] ?? p;
+    return meStore.labels[p] ?? names[p] ?? p;
   }
 
   // OAuth callback can 303 back with ?denied=<flag> when the user
@@ -100,6 +102,9 @@
     border-radius: 8px;
     padding: .55rem 1rem;
     font-weight: 500;
+    /* An operator's label may be one long word. */
+    overflow-wrap: anywhere;
+    text-align: center;
   }
   .provider:hover { border-color: var(--btn-hover); }
   .error { color: var(--warn-text); }

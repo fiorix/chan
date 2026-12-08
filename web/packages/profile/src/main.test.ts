@@ -10,6 +10,7 @@ vi.mock("./state/me.svelte", () => ({
     status: "anon",
     me: null,
     providers: [],
+    labels: {},
     error: null,
     load,
   },

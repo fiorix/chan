@@ -64,7 +64,13 @@ export type AuditEntry = {
   user_agent: string | null;
 };
 
-export type ProvidersResponse = { providers: string[] };
+// `labels` holds the button text an operator set, by provider name; the page
+// keeps its own names for the rest. An identity older than the labels sends
+// none.
+export type ProvidersResponse = {
+  providers: string[];
+  labels?: Record<string, string>;
+};
 export type GatewayDiscovery = { tunnel_url: string };
 
 export type DevserverGrant = {
