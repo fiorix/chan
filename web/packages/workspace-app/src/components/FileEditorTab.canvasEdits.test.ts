@@ -25,6 +25,7 @@ import {
   clearRecentlyClosedTabsForTest, isDirty, reloadTabFromDisk, reopenClosedTab, scheduleAutosave, setTabReadMode,
   forceReloadFromDisk, refreshTabFromDisk, layout, moveTab, rekeyTabsForRename, setTabContent, splitPane,
   conflictDialog, isDocUnflushed, reloadConflictedTab, overwriteConflictedTab, overwriteDiskConflict, applyFsWritable,
+  ownMoveIsOut,
   type FileTab, type SerNode,
 } from "../state/tabs.svelte";
 import { demoFile, draftPath, writeDemoFile } from "../__tests__/drafts";
@@ -1862,6 +1863,55 @@ describe("a live drawing", () => {
         renamed: { dirty: true, mark: true },
         dirty: false, mark: false, pushed: [], board: ["on-disk", "stroke"],
       });
+    });
+  });
+
+  // chan-server refuses as `removed` a push it reads after a move's write of
+  // the session, and the answer of the move takes the tab to where the file
+  // is.
+  test("a stroke drawn while the page's own move of the drawing is out, its push refused as removed, stays on the board with the tab at its file, and lands once at the new path", async () => {
+    const pushedIds = (socket: SceneSocket) =>
+      socket.pushes().map((p) => (p.elements as { id: string }[]).map((el) => el.id));
+    const { tab, board, socket } = await attachedDrawing();
+    const from = tab.path;
+    vi.useFakeTimers();
+    ownMoveIsOut([from], true);
+    board.stroke(STROKE);
+    await vi.advanceTimersByTimeAsync(250);
+    // The server read the push after the move's write: it refuses it by the
+    // name `removed` and closes the socket.
+    socket.frame({ type: "error", reason: "removed", message: "the file was moved" });
+    socket.drop();
+    await vi.advanceTimersByTimeAsync(5000);
+    const during = { missing: tab.fileMissing !== null, token: tab.savedMtimeNs ?? null, dirty: isDirty(tab),
+      pushed: pushedIds(socket), board: shownIds(board), dials: sceneSockets.length };
+    // The move's answer: the tab follows the file, and the move has ended.
+    rekeyTabsForRename(from, "notes/renamed.excalidraw");
+    ownMoveIsOut([from], false);
+    await vi.advanceTimersByTimeAsync(0);
+    const next = sceneSockets.at(-1)!;
+    next.open();
+    // The session at the new path was built from the file the move brought,
+    // which lacks the stroke.
+    next.frame(snapshotOf(tab, { elements: [ON_DISK], appState: {} }));
+    await vi.advanceTimersByTimeAsync(400);
+    const offered = pushedIds(next);
+    next.frame({ type: "push-ok", version: 2, changed: true });
+    next.frame({ type: "flush", dirty: false, mtime_ns: "2000000000" });
+    await vi.advanceTimersByTimeAsync(400);
+    vi.useRealTimers();
+
+    expect({ during, dials: sceneSockets.map((s) => s.url.includes("renamed")), offered, pushed: pushedIds(next), board: shownIds(board),
+      buffer: tab.content.includes("stroke"), dirty: isDirty(tab), missing: tab.fileMissing !== null, path: tab.path }).toEqual({
+      during: { missing: false, token: "1000000000", dirty: true, pushed: [["stroke"]], board: ["on-disk", "stroke"], dials: 1 },
+      dials: [false, true],
+      offered: [["stroke"]],
+      pushed: [["stroke"]],
+      board: ["on-disk", "stroke"],
+      buffer: true,
+      dirty: false,
+      missing: false,
+      path: "notes/renamed.excalidraw",
     });
   });
 

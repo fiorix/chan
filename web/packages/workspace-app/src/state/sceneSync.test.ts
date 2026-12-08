@@ -35,6 +35,7 @@ import { resetDocSyncForTests } from "./docSync.svelte";
 import {
   activeLayout,
   cancelPaneMode,
+  clearTabError,
   closePane,
   closeTab,
   commitPaneMode,
@@ -47,6 +48,7 @@ import {
   isDocUnflushed,
   isDirty,
   overwriteDiskConflict,
+  ownMoveIsOut,
   rekeyTabsForRename,
   reorderTab,
   saveTab,
@@ -2435,6 +2437,299 @@ describe("a drawing's pushes while a resolution of its path is out", () => {
     draw(f, "stroke", bufferOf("e1", "stroke"));
 
     expect(pushed(f.sock)).toEqual([["stroke"]]);
+  });
+});
+
+// chan-server writes the sessions at a move's sources, renames, and then has
+// each of them let its file go and say `removed` on the path the file left,
+// before it answers the move; a push it reads after that write is refused as
+// `removed`. The page that asked for the move hears those words first, and
+// they are not of a file that went: the file is where the move put it, and
+// the answer takes the tab there.
+describe("a move this page asked for, whose server says removed at the path the drawing leaves before the move is answered", () => {
+  const FROM = "boards/b.excalidraw";
+  const TO = "boards/moved.excalidraw";
+  const STROKE = bufferOf("e1", "stroke");
+  const pushed = (sock: FakeSocket) => sock.frames("push").map((p) => (p.elements as WireElement[]).map((el) => el.id));
+
+  /// A board attached over e1 at the path the move takes away, whose file
+  /// holds e1.
+  function board() {
+    const [tab] = installTabs([sceneTab({ content: E1, saved: E1 })]);
+    return { tab: tab!, id: tab!.id, ...attached(tab!, [elem("e1", 2)]) };
+  }
+  type Moving = ReturnType<typeof board>;
+
+  /// The board draws a stroke: it offers it to its session and mirrors its
+  /// scene into the tab.
+  function draw(f: Moving): void {
+    f.binding.pending.push(elem("stroke", 2));
+    f.binding.flushPendingLocal();
+    f.tab.content = STROKE;
+    f.session.bufferMirrored();
+  }
+
+  /// The sources of the move this page has out, which `afterEach` ends where
+  /// a test did not.
+  let out: string[] = [];
+  function moveOut(sources: string[] = [FROM]): void {
+    out = sources;
+    ownMoveIsOut(sources, true);
+  }
+  /// The move ends with the tab still at its path: refused, failed, or
+  /// answered where the page could not hear it.
+  function moveEnded(): void {
+    const sources = out;
+    out = [];
+    ownMoveIsOut(sources, false);
+  }
+  /// What the file browser does at a move's answer: its tabs follow the file,
+  /// and the move is no longer on its way.
+  function moveAnswered(f: Moving): void {
+    rekeyTabsForRename(FROM, TO);
+    clearTabError(f.id);
+    moveEnded();
+  }
+
+  /// The server's session refuses the push on the wire, which it read after
+  /// the move's write, by the name `removed`, and closes the socket.
+  function refusedAsRemoved(sock: FakeSocket): void {
+    sock.frame({ type: "error", reason: "removed", message: "the file was moved" });
+    sock.drop();
+  }
+
+  /// The tab at its new path, taken by a session whose server object was
+  /// built from the file the move put there, which holds `moved`. The board
+  /// that was bound at the old path binds to it.
+  function takenAt(f: Moving, moved: WireElement[]) {
+    const tab = readTab(f.id)!;
+    const session = acquireSceneSession(tab)!;
+    const sock = lastSocket();
+    f.binding.session = session;
+    session.bindCanvas(f.binding);
+    sock.open();
+    sock.frame(snap(moved));
+    return { tab, session, sock };
+  }
+
+  const reads = (id: string) => {
+    const t = readTab(id)!;
+    return { path: t.path, missing: t.fileMissing !== null, unsaved: isDirty(t), mark: t.unresolvedLiveSave === true,
+      line: t.saveError ?? null, token: t.savedMtimeNs ?? null, version: t.authorityVersion ?? null };
+  };
+  const AS_IT_WAS = { path: FROM, missing: false, unsaved: false, mark: false, line: null, token: MTIME, version: 0 };
+
+  let read: ReturnType<typeof vi.spyOn>;
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    read = vi.spyOn(api, "read").mockRejectedValue(new ApiError(404, `not found: ${FROM}`));
+  });
+  afterEach(() => {
+    if (out.length > 0) moveEnded();
+  });
+
+  test("the removed reaches a clean drawing first: the tab is not missing its file and keeps what it names, and at the answer the session at the new path takes it with nothing sent", () => {
+    const f = board();
+    moveOut();
+    f.sock.frame({ type: "removed" });
+    vi.advanceTimersByTime(SCENE_FLUSH_TIMEOUT_MS + 1);
+    const during = { ...reads(f.id), state: f.tab.doc?.state, redials: sockets.length - 1 };
+    moveAnswered(f);
+    const next = takenAt(f, [elem("e1", 2)]);
+
+    expect({ during, after: reads(f.id), out: { pushed: pushed(next.sock), state: next.tab.doc?.state, asked: read.mock.calls.length } }).toEqual({
+      during: { ...AS_IT_WAS, state: "attached", redials: 0 },
+      after: { ...AS_IT_WAS, path: TO },
+      out: { pushed: [], state: "attached", asked: 0 },
+    });
+  });
+
+  test("a stroke the server took before the move's write goes with the file: the removed marks nothing, and the tab reads saved at its new path", () => {
+    const f = board();
+    draw(f);
+    f.sock.frame({ type: "push-ok", version: 1, changed: true });
+    moveOut();
+    // The move's write of what the session holds, said with a flush, then
+    // the rename's word.
+    f.sock.frame({ type: "flush", dirty: false, mtime_ns: "2000000000" });
+    f.sock.frame({ type: "removed" });
+    const during = reads(f.id);
+    moveAnswered(f);
+    const renamed = reads(f.id);
+    const next = takenAt(f, [elem("e1", 2), elem("stroke", 2)]);
+
+    const WRITTEN = { ...AS_IT_WAS, token: "2000000000", version: 1 };
+    expect({ during, renamed, after: { ...reads(f.id), content: next.tab.content, pushed: pushed(next.sock) } }).toEqual({
+      during: WRITTEN,
+      renamed: { ...WRITTEN, path: TO },
+      after: { ...AS_IT_WAS, path: TO, content: STROKE, pushed: [] },
+    });
+  });
+
+  test("a stroke drawn while the move is on its way, its push read after the move's write and refused as removed: the stroke stays the board's and the tab's unsaved scene, the tab is not missing its file, and the session at the new path is sent it once", () => {
+    const f = board();
+    moveOut();
+    draw(f);
+    refusedAsRemoved(f.sock);
+    vi.advanceTimersByTime(SCENE_FLUSH_TIMEOUT_MS + 1);
+    const during = { ...reads(f.id), sent: pushed(f.sock), board: f.binding.pending.map((el) => el.id),
+      pushUnanswered: f.tab.unresolvedLivePush === true, redials: sockets.length - 1 };
+    moveAnswered(f);
+    const next = takenAt(f, [elem("e1", 2)]);
+    const offered = { ...reads(f.id), pushed: pushed(next.sock) };
+    next.sock.frame({ type: "push-ok", version: 1, changed: true });
+    next.sock.frame({ type: "flush", dirty: false, mtime_ns: "3000000000" });
+
+    expect({ during, offered, after: { ...reads(f.id), content: next.tab.content, pushed: pushed(next.sock) } }).toEqual({
+      during: { ...AS_IT_WAS, unsaved: true, sent: [["stroke"]], board: ["stroke"], pushUnanswered: false, redials: 0 },
+      offered: { ...AS_IT_WAS, path: TO, unsaved: true, pushed: [["stroke"]] },
+      after: { ...AS_IT_WAS, path: TO, token: "3000000000", version: 1, content: STROKE, pushed: [["stroke"]] },
+    });
+  });
+
+  test("a stroke drawn after the removed was heard is not sent to the session that said it, and the session at the new path is sent it once", () => {
+    const f = board();
+    moveOut();
+    f.sock.frame({ type: "removed" });
+    draw(f);
+    vi.advanceTimersByTime(SCENE_FLUSH_TIMEOUT_MS + 1);
+    const during = { ...reads(f.id), sent: pushed(f.sock), board: f.binding.pending.map((el) => el.id), redials: sockets.length - 1 };
+    moveAnswered(f);
+    const next = takenAt(f, [elem("e1", 2)]);
+
+    expect({ during, after: { ...reads(f.id), pushed: pushed(next.sock) } }).toEqual({
+      during: { ...AS_IT_WAS, unsaved: true, sent: [], board: ["stroke"], redials: 0 },
+      after: { ...AS_IT_WAS, path: TO, unsaved: true, pushed: [["stroke"]] },
+    });
+  });
+
+  // A save whose flush cannot complete falls back to a classic write of the
+  // buffer, which here would go to the path the file has left.
+  test("a save asked for while that word is held writes the buffer no other way, and its session stays as it is", async () => {
+    const write = vi.spyOn(api, "write").mockResolvedValue({ mtime: 3, mtime_ns: "3000000000" });
+    const f = board();
+    moveOut();
+    f.sock.frame({ type: "removed" });
+    draw(f);
+    const saving = saveTab(f.tab);
+    await vi.advanceTimersByTimeAsync(SCENE_FLUSH_TIMEOUT_MS + SCENE_FALLBACK_SETTLE_MS + 1);
+    await saving;
+
+    expect({ ...reads(f.id), writes: write.mock.calls.length, sent: pushed(f.sock), state: f.tab.doc?.state }).toEqual({
+      ...AS_IT_WAS, unsaved: true, writes: 0, sent: [], state: "attached",
+    });
+  });
+
+  // The rename failed after the move's write: the server's session is as it
+  // was, and said nothing but the refusal of the push it read meanwhile.
+  test.each([
+    ["the drawing", [FROM]],
+    ["its folder", ["boards"]],
+  ])("a push refused as removed by a move of %s whose rename then failed: at the move's failure the session takes a snapshot again and sends the stroke to the session it was refused by, once", (_what, sources) => {
+    const f = board();
+    moveOut(sources);
+    draw(f);
+    refusedAsRemoved(f.sock);
+    const during = { ...reads(f.id), redials: sockets.length - 1 };
+    moveEnded();
+    const redial = lastSocket();
+    redial.open();
+    redial.frame(snap([elem("e1", 2)]));
+    const offered = pushed(redial);
+    redial.frame({ type: "push-ok", version: 1, changed: true });
+    redial.frame({ type: "flush", dirty: false, mtime_ns: "3000000000" });
+
+    expect({ during, another: redial !== f.sock, offered, after: { ...reads(f.id), state: f.tab.doc?.state, pushed: pushed(redial) },
+      asked: read.mock.calls.length }).toEqual({
+      during: { ...AS_IT_WAS, unsaved: true, redials: 0 },
+      another: true,
+      offered: [["stroke"]],
+      after: { ...AS_IT_WAS, token: "3000000000", version: 1, state: "attached", pushed: [["stroke"]] },
+      asked: 0,
+    });
+  });
+
+  // The file moved and the page never heard the move's answer: the tab did
+  // not follow, so the word that its file went stands.
+  test("the removed heard, then the move ends with no answer the page could follow: the session asks the server again, and the tab is missing its file with its scene", () => {
+    const f = board();
+    moveOut();
+    draw(f);
+    refusedAsRemoved(f.sock);
+    const during = reads(f.id).missing;
+    moveEnded();
+    const redial = lastSocket();
+    redial.open();
+    hello(redial);
+    // The answer is the scene the server's session let go, then `removed`.
+    redial.frame(snap([elem("e1", 2)], { mtime_ns: null }));
+    redial.frame({ type: "removed" });
+    // What the tab's host does for a tab missing its file.
+    if (f.tab.fileMissing !== null) releaseSceneSession(f.id, { immediate: true });
+
+    expect({ during, another: redial !== f.sock, redials: sockets.length - 1, sent: pushed(redial),
+      after: { ...reads(f.id), content: f.tab.content, pushUnanswered: f.tab.unresolvedLivePush === true } }).toEqual({
+      during: false, another: true, redials: 1, sent: [],
+      after: { ...AS_IT_WAS, missing: true, unsaved: true, token: null, version: null, content: STROKE, pushUnanswered: false },
+    });
+  });
+
+  test("a session that stopped for good while it held that word dials nothing at the move's end, and the files route is asked about its tab", async () => {
+    const f = board();
+    moveOut();
+    f.sock.frame({ type: "removed" });
+    f.sock.frame({ type: "closed", reason: "shutdown" });
+    const during = { ...reads(f.id), state: f.tab.doc?.state };
+    moveEnded();
+    await flushMicro();
+
+    expect({ during, redials: sockets.length - 1, asked: read.mock.calls.map((call) => call[0]), missing: f.tab.fileMissing !== null }).toEqual({
+      during: { ...AS_IT_WAS, state: "off" }, redials: 0, asked: [FROM], missing: true,
+    });
+  });
+
+  // A guard: the server refused the move (409 `unwritten_edits`) and marked
+  // nothing, so no session heard of it.
+  test("a move the server refused leaves the tab as it was: its session goes on, and a stroke drawn is sent to it", () => {
+    const f = board();
+    moveOut();
+    draw(f);
+    moveEnded();
+    f.sock.frame({ type: "push-ok", version: 1, changed: true });
+    f.sock.frame({ type: "flush", dirty: false, mtime_ns: "2000000000" });
+
+    expect({ ...reads(f.id), sent: pushed(f.sock), redials: sockets.length - 1, state: f.tab.doc?.state }).toEqual({
+      ...AS_IT_WAS, token: "2000000000", version: 1, sent: [["stroke"]], redials: 0, state: "attached",
+    });
+  });
+
+  // The tab's dial is answered only once the move has let go of the path,
+  // where no session and no file are left.
+  test.each([
+    ["the move is answered", true],
+    ["the move ends with no answer the page could follow", false],
+  ])("an attach refused for good while the move is on its way asks the files route nothing until %s", async (_how, answered) => {
+    const [tab] = installTabs([sceneTab({ content: E1, saved: E1 })]);
+    const session = acquireSceneSession(tab!)!;
+    const sock = lastSocket();
+    const binding = new FakeBinding();
+    binding.session = session;
+    session.bindCanvas(binding);
+    moveOut();
+    sock.open();
+    hello(sock);
+    sock.frame({ type: "error", reason: "attach-failed", message: "not found" });
+    sock.drop();
+    await flushMicro();
+    const during = { missing: tab!.fileMissing !== null, asked: read.mock.calls.length };
+    if (answered) moveAnswered({ id: tab!.id } as Moving);
+    else moveEnded();
+    await flushMicro();
+
+    expect({ during, path: readTab(tab!.id)!.path, missing: readTab(tab!.id)!.fileMissing !== null, asked: read.mock.calls.map((call) => call[0]) }).toEqual({
+      during: { missing: false, asked: 0 }, path: answered ? TO : FROM, missing: !answered, asked: answered ? [] : [FROM],
+    });
   });
 });
 

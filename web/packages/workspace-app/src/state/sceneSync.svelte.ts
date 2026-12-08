@@ -54,7 +54,9 @@ import {
   liveFileTabById,
   checkFileAfterRefusedAttach,
   draftHoldsClosedFileTab,
+  isAtOrUnder,
   isClassicSaveRunning,
+  leavesByOwnMove,
   markTabFileMissing,
   clearUnresolvedLiveSave,
   noteSavedStat,
@@ -518,6 +520,16 @@ export class SceneSession {
   /// the queued one at its turn, which stays queued. What was held goes when
   /// the last such request for the path is dealt with (`resolutionSettled`).
   private heldForResolution = false;
+  /// The server said this session's file went while a move this page asked
+  /// for was taking the path away (`leavesByOwnMove`): the word of that
+  /// move's own rename, which chan-server says before it answers the move,
+  /// or its refusal as `removed` of a push it read after the move's write.
+  /// The file is where the move put it and the answer takes the tab there, so
+  /// nothing is marked and nothing the tab names is dropped (`fileWent`).
+  /// Nothing more is sent here either, where a push would be refused, and a
+  /// move that ends with the tab still at this path has the server asked
+  /// again (`ownMoveEnded`).
+  private removedHeld = false;
   /// Elements and files released without a canvas survive until a new
   /// canvas can replay and offer them after the next socket's snapshot.
   private unboundClaims: QueuedPush | null = null;
@@ -805,6 +817,10 @@ export class SceneSession {
     // it, and the snapshot that heals also replays what stayed local.
     if (this.status === "degraded" || this.status === "off") return false;
     if (this.isReadOnlyAttach()) return false;
+    // The session said its file went as the page's own move took the path
+    // away: it takes no push, and the board keeps what it offers for the
+    // session at the path the move takes the tab to.
+    if (this.removedHeld) return false;
     // A resolution's request for this path is on its way to the server. The
     // elements and files stay the caller's, as for any push not taken, and
     // an offered appState is this window's claim already.
@@ -1256,10 +1272,12 @@ export class SceneSession {
     this.checkFlushWaiters();
   }
 
-  /// Whether a resolution's request for this session's path is out, so that
-  /// the session sends no push.
-  holdsForResolution(): boolean {
-    return resolutionsOut.has(this.path);
+  /// Whether the session sends no push for now and its board keeps what it
+  /// offers: a resolution's request for its path is out, or it holds the
+  /// server's word that its file went while the page's own move was taking
+  /// the path away. A save asked for meanwhile falls back to no classic write.
+  holdsPushes(): boolean {
+    return resolutionsOut.has(this.path) || this.removedHeld;
   }
 
   /// The tab takes the disk's scene through a conflict's resolution, which
@@ -1292,13 +1310,49 @@ export class SceneSession {
   /// back: the board's changes are the tab's unsaved scene, and Save here is
   /// the person's way to write it again. A push whose socket was lost before
   /// this one is answered by nothing heard here, and stays in doubt.
+  ///
+  /// While a move this page asked for is taking the path away, that word is
+  /// the move's own: chan-server says it on the path the file left once the
+  /// rename is done, before it answers the move, and refuses as `removed` a
+  /// push it reads after the move's write. The file is where the move put it
+  /// and the answer takes the tab there, so the tab is not marked missing and
+  /// keeps the file time and version it names. The word is held instead
+  /// (`removedHeld`): the session sends nothing more, and what it had on the
+  /// wire or queued goes back to the board, which offers it to the session at
+  /// the tab's next path, or to this one where the move ends with the tab
+  /// still here (`ownMoveEnded`). Until then that stroke is the tab's unsaved
+  /// scene by the tab's own text.
   private fileWent(): void {
     this.endNoFileWait();
     if (this.pushInFlight) this.clearPushInFlight("settled");
+    if (leavesByOwnMove(this.path)) {
+      this.removedHeld = true;
+      this.releaseUnaccepted();
+      this.queued = null;
+      return;
+    }
     this.tab.savedMtimeNs = null;
     this.tab.savedMtime = null;
     this.tab.authorityVersion = null;
     markTabFileMissing(this.tabId);
+  }
+
+  /// A move of this page's that was taking this session's path away has
+  /// ended and left the tab here: refused, failed, or answered where the page
+  /// could not hear it. A word that the file went, held meanwhile
+  /// (`removedHeld`), was of a moment that has passed, so the session asks
+  /// again, by a dial, which every scene socket answers with a snapshot: a
+  /// session whose file did go says so once more, and the tab is then missing
+  /// its file with its scene; one a failed rename left as it was answers as
+  /// before the move, and the board offers it the strokes it refused. A
+  /// session that has stopped for good dials nothing, and the files route is
+  /// asked about its tab.
+  ownMoveEnded(): void {
+    if (!this.removedHeld) return;
+    this.removedHeld = false;
+    if (this.closedByUs || this.retryStopped) return;
+    if (this.status === "attached") this.setStatus("reconnecting");
+    this.dial();
   }
 
   private send(frame: unknown): void {
@@ -1489,6 +1543,11 @@ export class SceneSession {
         // the refusal's close.
         if (f.reason === "removed") {
           this.fileWent();
+          // The server closes the socket after its refusal. Where the word
+          // is held for the page's own move, the session lets go of the
+          // socket itself and dials nothing until that move has ended: a dial
+          // now would find no file at the path the move is taking away.
+          if (this.removedHeld) this.closeSocket();
           return;
         }
         if (f.reason !== undefined && PERMANENT_ERROR_REASONS.has(f.reason)) {
@@ -1909,11 +1968,14 @@ registerLiveSessionKind({
     // whatever released it owns the tab's next save.
     if (registry.get(t.id) !== session) return "refused";
     if (session.refusesFallback()) return "refused";
-    // While a resolution's request for the path is out the session holds its
-    // pushes, and the buffer goes no other way: a classic write of it would
+    // While the session holds its pushes the buffer goes no other way. With
+    // a resolution's request for the path out, a classic write of it would
     // carry what was held to the server ahead of the resolution, as the push
-    // would have. The session stays as it is, and sends when the answer is in.
-    if (session.holdsForResolution()) return "refused";
+    // would have. With the server's word held that the file went as the
+    // page's own move took the path away, it would go to the path the file
+    // has left. The session stays as it is, and its board sends when the
+    // answer is in or the move has ended.
+    if (session.holdsPushes()) return "refused";
     session.degrade();
     // Degrade stops new pushes. Only an ack of every queued push permits
     // a classic PUT; the finite wait can end with that fallback withheld.
@@ -1925,6 +1987,9 @@ registerLiveSessionKind({
   },
   resolving(path: string, out: boolean) {
     resolutionOutAt(path, out);
+  },
+  ownMoveEnded(source: string) {
+    for (const session of [...registry.values()]) if (isAtOrUnder(session.path, source)) session.ownMoveEnded();
   },
   savePaused(tabId: string) {
     return registry.get(tabId)?.isOutagePaused() ?? false;
