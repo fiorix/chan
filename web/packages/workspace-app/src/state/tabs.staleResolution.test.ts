@@ -26,6 +26,7 @@ import {
   registerLiveSessionKind,
   reloadConflictedTab,
   reloadTabFromDisk,
+  saveTab,
   type FileTab,
 } from "./tabs.svelte";
 import { confirmState, resolveConfirm } from "./confirm.svelte";
@@ -249,6 +250,28 @@ describe("a resolution names what the page showed", () => {
     expect({ asked, sent: resolveSpy.mock.calls.map((call) => [call[1], call[2]]) }).toEqual({
       asked: "Choose the live document or the disk file",
       sent: [["overwrite", { version: 3, epoch: "object-1", diskMtimeNs: "500" }], ["overwrite", { version: 3, epoch: "object-1", diskMtimeNs: "500" }]],
+    });
+  });
+
+  // chan-server refuses a write a session takes while it holds a conflict
+  // with the disk, naming the disk's file time that conflict holds
+  // (`conflict_disk_mtime_ns`): the dialog the refusal opens decides over it,
+  // so its Overwrite names it and reads nothing first.
+  test("a save refused because the session holds a disk conflict opens the dialog over the disk time the refusal names, which its Overwrite names", async () => {
+    resetLayout([{ ...conflicted("document"), content: "base and mine", diskConflicted: false }]);
+    vi.spyOn(api, "write").mockRejectedValue(new ApiError(409, "file changed on disk since it was read", {
+      code: "write_conflict", current_mtime: 0.0000001, current_mtime_ns: "100", current_authority_version: 3,
+      current_authority_epoch: "object-1", disk_conflicted: true, conflict_disk_mtime_ns: "777",
+    }));
+    resolveSpy = vi.spyOn(api, "resolveSessionConflict").mockResolvedValue(answer("document", "base"));
+    readSpy = vi.spyOn(api, "read");
+    await saveTab(readTab(TAB)!).catch(() => {});
+    const asked = { open: conflictDialog.open, disk: conflictDialog.diskMtimeNs };
+    await overwriteConflictedTab();
+
+    expect({ asked, reads: readSpy.mock.calls.length, sent: resolveSpy.mock.calls }).toEqual({
+      asked: { open: true, disk: "777" }, reads: 0,
+      sent: [["notes/a.md", "overwrite", { version: 3, epoch: "object-1", diskMtimeNs: "777" }]],
     });
   });
 

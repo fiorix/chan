@@ -339,6 +339,40 @@ describe("a Reload the resolve route answers 404 over a file another program del
     expect({ missing: t.fileMissing !== null, content: t.content, conflicted: t.diskConflicted ?? false, dirty: isDirty(t) })
       .toEqual({ missing: true, content: k.mine, conflicted: false, dirty: true });
   });
+
+  // A drawing's session over a file that went answers its conflict's Reload
+  // 404, as the disk's read does, and says `removed` on its sockets: the
+  // board's scene stays the tab's, missing its file and unsaved, so Save here
+  // writes it again, as a document's does.
+  test.each(["the dialog's Reload", "Reload from disk"] as const)("a drawing a live session holds in conflict, %s answered 404 over a file that went: the board's scene stays in the tab, missing its file and unsaved, with Save here", async (reload) => {
+    const k = KINDS.drawing;
+    resetLayout([conflicted("drawing", k.mine)]);
+    sessionHeld.add(TAB);
+    vi.spyOn(api, "resolveSessionConflict").mockRejectedValue(new ApiError(404, `not found: ${k.path}`));
+    vi.spyOn(api, "readStream").mockRejectedValue(new ApiError(404, `io error: not found: ${k.path}`));
+    await RELOADS[reload]("drawing");
+
+    const t = readTab(TAB)!;
+    expect({ missing: t.fileMissing !== null, content: t.content, conflicted: t.diskConflicted ?? false, saveHere: t.unresolvedLiveSave === true })
+      .toEqual({ missing: true, content: k.mine, conflicted: false, saveHere: true });
+  });
+
+  // One over a file it cannot read, or that holds no drawing, answers 409 and
+  // holds its conflict still: the tab keeps the board's scene and the
+  // conflict, and the status line says the Reload failed and why.
+  test.each(["the dialog's Reload", "Reload from disk"] as const)("a drawing a live session holds in conflict, %s answered 409 over a file the server cannot read: the scene and the conflict stay, and the status line says why", async (reload) => {
+    const k = KINDS.drawing;
+    resetLayout([conflicted("drawing", k.mine)]);
+    sessionHeld.add(TAB);
+    vi.spyOn(api, "resolveSessionConflict").mockRejectedValue(new ApiError(409, "scene session conflict could not be resolved"));
+    const stream = vi.spyOn(api, "readStream");
+    await RELOADS[reload]("drawing");
+
+    const t = readTab(TAB)!;
+    expect({ missing: t.fileMissing !== null, content: t.content, conflicted: t.diskConflicted ?? false, reads: stream.mock.calls.length,
+      said: notes.some((n) => n.includes("failed") && n.includes("scene session conflict could not be resolved")) })
+      .toEqual({ missing: false, content: k.mine, conflicted: true, reads: 0, said: true });
+  });
 });
 
 describe("a Reload's answer over text typed while its request was out", () => {

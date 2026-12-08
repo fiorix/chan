@@ -8475,6 +8475,9 @@ async function performSaveOnce(t: FileTab): Promise<SaveHold> {
         currentAuthorityVersion: data?.current_authority_version ?? null,
         currentAuthorityEpoch: data?.current_authority_epoch ?? null,
         diskConflicted: data?.disk_conflicted ?? false,
+        // The disk side the session's conflict holds, as the refusal named it:
+        // the dialog's Overwrite decides over that.
+        diskMtimeNs: data?.disk_conflicted ? data.conflict_disk_mtime_ns : undefined,
       });
       return null;
     }
@@ -8571,6 +8574,9 @@ type WriteConflictBody = {
   current_authority_version?: number | null;
   current_authority_epoch?: string | null;
   disk_conflicted?: boolean;
+  /// The disk's file time the session's conflict holds, where a session
+  /// refused the write because it holds one: null for a gone side.
+  conflict_disk_mtime_ns?: string | null;
 };
 
 /// Whether a write refused as the write conflict met its file gone. The
