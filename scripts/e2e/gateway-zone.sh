@@ -7,8 +7,8 @@
 # devserver-proxy services and REAL `chan devserver run` processes.
 #
 # Topology: everything on host loopback, one process per service.
-# Identity, profile, the OAuth stub, and the controller bind
-# 127.0.0.1. The three proxies share one public port and one tunnel
+# Identity, profile, the OAuth and OIDC stubs, and the controller
+# bind 127.0.0.1. The three proxies share one public port and one tunnel
 # inner ports on their own loopback aliases (p1=127.0.0.2, p2=127.0.0.3,
 # p3=127.0.0.4) because the controller's origin template pins one
 # port for the whole fleet. Per-run CA-backed TLS edges front identity and
@@ -82,6 +82,7 @@ PROXY_PORT="${E2E_PROXY_PORT:-17902}"
 TUNNEL_INNER_PORT="${E2E_TUNNEL_INNER_PORT:-17810}"
 TUNNEL_PORT="${E2E_TUNNEL_PORT:-17910}"
 OAUTH_PORT="${E2E_OAUTH_PORT:-17830}"
+OIDC_PORT="${E2E_OIDC_PORT:-17835}"
 CTL_ADMIN_PORT="${E2E_CTL_ADMIN_PORT:-17840}"
 CTL_PROXY_PORT="${E2E_CTL_PROXY_PORT:-17841}"
 DS_PORTS=(17821 17822 17823 17824 17825 17826 17827 17828 17829 17831 17832)
@@ -114,6 +115,18 @@ ALICE_EMAIL="e2e-alice@example.com"
 CAROL_EMAIL="e2e-carol@example.com"
 DAVE_EMAIL="e2e-dave@example.com"
 ERIN_EMAIL="e2e-erin@example.com"
+OLIVIA_EMAIL="e2e-olivia@example.com"
+
+# The generic OIDC provider, against stub-oidc.mjs. identity reads the
+# issuer as written and compares it with discovery's `issuer` byte for byte,
+# so the stub derives the same string from its port. The secret holds the
+# characters form-encoding changes (`:`, `/`, `+`, `=`), so the stub refuses
+# Basic credentials that were not form-encoded before base64.
+OIDC_ISSUER="https://127.0.0.1:$OIDC_PORT"
+OIDC_CLIENT_ID="e2e-oidc-client"
+OIDC_CLIENT_SECRET="e2e-oidc:secret/+="
+OIDC_LABEL="E2E Issuer"
+OIDC_SUBJECT="oidc-e2e-olivia"
 
 DOMAIN=localtest.me
 ID_NAME="id.$DOMAIN"
@@ -148,7 +161,7 @@ MAX_DEVSERVERS=2
 # Scenario dispatch: "all" (default) = core suite + every registered
 # scenario; "core" = the inline suite only; a registered name = stack
 # bring-up + that scenario only. Lanes append their scenario name here.
-SCENARIOS="sweeper watchdog roster upload windowclose matrix sharedingress movenode ctlrestart proxydown ctloutage ctrlplane extension tunnelhint sharedroot"
+SCENARIOS="sweeper watchdog roster upload windowclose matrix sharedingress movenode ctlrestart proxydown ctloutage ctrlplane extension tunnelhint sharedroot oidc"
 SCENARIO="${1:-all}"
 RUN_CORE=1
 case "$SCENARIO" in all | core) ;; *) RUN_CORE=0 ;; esac
@@ -263,7 +276,7 @@ free_port() { # free_port <port>
     done
 }
 for p in "$ID_INNER_PORT" "$ID_PORT" "$ID_INTERNAL_PORT" "$PROFILE_PORT" \
-    "$PROXY_INNER_PORT" "$PROXY_PORT" "$TUNNEL_INNER_PORT" "$TUNNEL_PORT" "$OAUTH_PORT" \
+    "$PROXY_INNER_PORT" "$PROXY_PORT" "$TUNNEL_INNER_PORT" "$TUNNEL_PORT" "$OAUTH_PORT" "$OIDC_PORT" \
     "$CTL_ADMIN_PORT" "$CTL_PROXY_PORT" 17842 17843 17844 "${DS_PORTS[@]}"; do
     free_port "$p"
 done
@@ -468,6 +481,17 @@ wait_ready() { # wait_ready <name> <url> [host] [tries]
 # browser phase can sign in without real OAuth.
 spawn stub-oauth node "$REPO/scripts/e2e/stub-oauth.mjs" "$OAUTH_PORT" "$ALICE_EMAIL"
 
+# Stub OIDC issuer: serves https with the edge leaf (its SANs carry
+# 127.0.0.1), since identity's OIDC client has no plain-http switch. identity
+# trusts it only through SSL_CERT_FILE naming the harness CA, the way an
+# operator's private CA is trusted. identity fetches nothing from it until a
+# sign-in, so no other scenario depends on it. The redirect URI is the one
+# an operator registers: identity's BASE_URL plus the callback path.
+spawn stub-oidc node "$REPO/scripts/e2e/stub-oidc.mjs" "$OIDC_PORT" \
+    "$TLS_DIR/edge.crt" "$TLS_DIR/edge.key" \
+    "$OIDC_CLIENT_ID" "$OIDC_CLIENT_SECRET" "https://$ID_HOST/auth/oidc/callback" \
+    "$OLIVIA_EMAIL" "$OIDC_SUBJECT"
+
 spawn profile env \
     BIND_ADDR="127.0.0.1:$PROFILE_PORT" \
     DATABASE_URL="$DB_URL" \
@@ -504,6 +528,11 @@ spawn_identity() {
         GITHUB_CLIENT_ID=e2e-dummy \
         GITHUB_CLIENT_SECRET=e2e-dummy \
         IDENTITY_OAUTH_ENDPOINTS_BASE="http://127.0.0.1:$OAUTH_PORT" \
+        OIDC_ISSUER="$OIDC_ISSUER" \
+        OIDC_CLIENT_ID="$OIDC_CLIENT_ID" \
+        OIDC_CLIENT_SECRET="$OIDC_CLIENT_SECRET" \
+        OIDC_LABEL="$OIDC_LABEL" \
+        SSL_CERT_FILE="$TLS_DIR/ca.crt" \
         RUST_LOG=info \
         "$GW_BIN/identity-service"
 }
@@ -580,6 +609,7 @@ for id in "${PROXY_IDS[@]}"; do
 done
 
 wait_http profile "http://127.0.0.1:$PROFILE_PORT/healthz" || exit 2
+wait_http stub-oidc "$OIDC_ISSUER/.well-known/openid-configuration" || exit 2
 wait_http identity "http://127.0.0.1:$ID_INNER_PORT/healthz" || exit 2
 # Controller readiness intentionally waits the full convergence
 # window: the fleet reports ready only after every proxy's snapshot
@@ -601,7 +631,7 @@ require_alive() { # require_alive <name>
         exit 2
     fi
 }
-for svc in stub-oauth profile identity identity-edge controller relay-p1 relay-p2 relay-p3 \
+for svc in stub-oauth stub-oidc profile identity identity-edge controller relay-p1 relay-p2 relay-p3 \
     ingress-shim proxy-p1 proxy-p2 proxy-p3 public-edge-p1 public-edge-p2 public-edge-p3 \
     tunnel-edge-p1 tunnel-edge-p2 tunnel-edge-p3; do
     require_alive "$svc"
@@ -4056,6 +4086,129 @@ NODE
         1) assert_fail "connface: native connection face contract failed" ;;
         *) log "connface: native driver incomplete (status $status); not a pass"; exit "$status" ;;
     esac
+}
+
+# Desktop authorize through the generic OIDC provider, the way a person meets
+# it: a signed-out browser opens an account-mode desktop authorize, lands on
+# the sign-in page, clicks the button labelled with OIDC_LABEL and signs in at
+# the https stub issuer, which identity trusts only through the harness CA in
+# its SSL_CERT_FILE. olivia already holds a GitHub identity for the email the
+# issuer asserts as verified, so the callback attaches the oidc identity to
+# her row under the issuer-qualified subject instead of creating a user,
+# resumes the stashed authorize at the consent, and the account PAT redeemed
+# from the loopback callback reads her (empty) roster.
+scenario_oidc() {
+    [ -x "$CHROME_BIN" ] || assert_fail "oidc: headless Chrome not found (set E2E_CHROME_BIN)"
+    local olivia_id olivia_user pkce verifier challenge loopback_port redirect_uri auth_path
+    local browser_json buttons href consent_text callback_url code redeem1 redeem2 pat
+    local roster_status roster_rows users providers oidc_subject
+
+    # One percent-decoded query value of a URL.
+    oidc_query() { # oidc_query <url> <key>
+        node -e 'const [u,k]=process.argv.slice(1);process.stdout.write(new URL(u).searchParams.get(k)??"")' \
+            "$1" "$2"
+    }
+
+    read -r olivia_id olivia_user <<< "$(seed_user "$OLIVIA_EMAIL")"
+    [ -n "$olivia_id" ] && [ -n "$olivia_user" ] || assert_fail "oidc: cannot seed olivia"
+    sql "$E2E_DATABASE_URL" "SET search_path TO $E2E_SCHEMA;
+        INSERT INTO identities (user_id, provider, provider_subject, email)
+        VALUES ('$olivia_id', 'github', '424299', '$OLIVIA_EMAIL');" >/dev/null ||
+        assert_fail "oidc: cannot seed olivia's GitHub identity"
+
+    pkce="$(node -e 'const c=require("crypto");const v=c.randomBytes(32).toString("base64url");console.log(v+" "+c.createHash("sha256").update(v).digest("base64url"))')"
+    verifier="${pkce% *}"
+    challenge="${pkce#* }"
+    loopback_port="$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1]);s.close()')"
+    redirect_uri="http://127.0.0.1:$loopback_port/auth/callback"
+    auth_path="/desktop/authorize?redirect_uri=$(node -e 'process.stdout.write(encodeURIComponent(process.argv[1]))' "$redirect_uri")&state=e2e-oidc-state&label=chan-desktop+%40+oidc&scopes=desktop.account&expires_in=2592000&code_challenge=$challenge&code_challenge_method=S256"
+
+    # Run from a copy inside the work dir: ESM resolves node_modules
+    # (puppeteer-core) relative to the script's own location.
+    cp "$REPO/scripts/e2e/gateway-zone-browser.mjs" "$WORK/" ||
+        assert_fail "oidc: cannot copy the browser driver"
+    browser_json="$(CHROME_BIN="$CHROME_BIN" ID_ORIGIN="https://$ID_HOST" \
+        AUTH_PATH="$auth_path" REDIRECT_URI="$redirect_uri" LOOPBACK_PORT="$loopback_port" \
+        SIGN_IN_LABEL="$OIDC_LABEL" \
+        node "$WORK/gateway-zone-browser.mjs" 2> "$LOGS/oidc-browser.log")" || browser_json=""
+    [ -n "$browser_json" ] ||
+        assert_fail "oidc: browser run produced no output (see logs/oidc-browser.log, logs/stub-oidc.log, logs/identity.log)"
+
+    buttons="$(printf %s "$browser_json" | node -e 'let d="";process.stdin.on("data",c=>d+=c).on("end",()=>{try{process.stdout.write(JSON.parse(d).provider_buttons.join("\n"))}catch{}})')"
+    href="$(printf %s "$browser_json" | json_get sign_in_href)"
+    if grep -qxF "Continue with $OIDC_LABEL" <<< "$buttons" && [ "$href" = /auth/oidc ]; then
+        assert_pass "oidc: the sign-in page's '$OIDC_LABEL' button leads to /auth/oidc"
+    else
+        assert_fail "oidc: expected a '$OIDC_LABEL' button to /auth/oidc, got buttons [${buttons//$'\n'/, }] and href '$href'"
+    fi
+
+    consent_text="$(printf %s "$browser_json" | json_get consent_text)"
+    case "$consent_text" in
+    *"account-level access to this gateway"*)
+        assert_pass "oidc: the OIDC sign-in resumes the stashed desktop authorize at the account consent"
+        ;;
+    *)
+        assert_fail "oidc: account consent copy missing (got: ${consent_text:-<empty>}; see logs/oidc-browser.log)"
+        ;;
+    esac
+
+    callback_url="$(printf %s "$browser_json" | json_get callback_url)"
+    if [ "$(oidc_query "$callback_url" state)" = e2e-oidc-state ]; then
+        assert_pass "oidc: loopback callback echoes the desktop's state"
+    else
+        assert_fail "oidc: loopback callback state mismatch: $callback_url"
+    fi
+
+    code="$(oidc_query "$callback_url" code)"
+    redeem1="$(curl -sS -o "$WORK/oidc-redeem.json" -w '%{http_code}' \
+        -X POST "http://127.0.0.1:$ID_INNER_PORT/desktop/authorize/redeem" \
+        -H "content-type: application/json" \
+        -d "{\"code\":\"$code\",\"code_verifier\":\"$verifier\"}")"
+    redeem2="$(curl -sS -o /dev/null -w '%{http_code}' \
+        -X POST "http://127.0.0.1:$ID_INNER_PORT/desktop/authorize/redeem" \
+        -H "content-type: application/json" \
+        -d "{\"code\":\"$code\",\"code_verifier\":\"$verifier\"}")"
+    if [ "$redeem1" = 200 ] && [ "$redeem2" = 410 ]; then
+        assert_pass "oidc: one-time code answers 200 once, 410 on replay"
+    else
+        assert_fail "oidc: redeem expected 200 then 410, got $redeem1 then $redeem2"
+    fi
+    pat="$(json_get secret < "$WORK/oidc-redeem.json")"
+
+    roster_status="$(curl -sS -o "$WORK/oidc-roster.json" -w '%{http_code}' \
+        -H "Authorization: Bearer $pat" "http://127.0.0.1:$ID_INNER_PORT/desktop/v1/devservers")"
+    roster_rows="$(node -e 'try{process.stdout.write(String(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).devservers.length))}catch{process.stdout.write("-1")}' \
+        "$WORK/oidc-roster.json")"
+    if [ "$roster_status" = 200 ] && [ "$roster_rows" = 0 ]; then
+        assert_pass "oidc: the redeemed account PAT reads olivia's roster (no devservers)"
+    else
+        assert_fail "oidc: roster with the redeemed PAT answered $roster_status with $roster_rows rows"
+    fi
+
+    # The sign-in attached to olivia's row by her verified email: still one
+    # user with that email, now holding both identities, the oidc one under
+    # the raw issuer, one space, then the issuer's sub.
+    users="$(sql "$E2E_DATABASE_URL" "SET search_path TO $E2E_SCHEMA;
+        SELECT count(*) FROM users WHERE lower(email) = lower('$OLIVIA_EMAIL');")"
+    providers="$(sql "$E2E_DATABASE_URL" "SET search_path TO $E2E_SCHEMA;
+        SELECT string_agg(provider, ' ' ORDER BY provider) FROM identities WHERE user_id = '$olivia_id';")"
+    oidc_subject="$(sql "$E2E_DATABASE_URL" "SET search_path TO $E2E_SCHEMA;
+        SELECT provider_subject FROM identities WHERE user_id = '$olivia_id' AND provider = 'oidc';")"
+    if [ "$users" = 1 ] && [ "$providers" = "github oidc" ] &&
+        [ "$oidc_subject" = "$OIDC_ISSUER $OIDC_SUBJECT" ]; then
+        assert_pass "oidc: the sign-in attached an issuer-qualified oidc identity to olivia's GitHub user"
+    else
+        assert_fail "oidc: expected 1 user with github+oidc and subject '$OIDC_ISSUER $OIDC_SUBJECT', got $users user(s), providers '$providers', subject '$oidc_subject'"
+    fi
+
+    # The stub checks the authorize parameters, the Basic credentials, the
+    # redirect URI and the PKCE verifier, and logs a line for each refusal.
+    if grep -q "stub-oidc: token issued" "$LOGS/stub-oidc.log" &&
+        ! grep -q "refused" "$LOGS/stub-oidc.log"; then
+        assert_pass "oidc: the issuer accepted identity's authorize and token requests"
+    else
+        assert_fail "oidc: the issuer refused a request from identity (see logs/stub-oidc.log)"
+    fi
 }
 
 run_scenarios() { # run_scenarios <all|name>
