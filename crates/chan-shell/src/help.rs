@@ -544,8 +544,9 @@ CAUTIONS:
   after 5s with "no reply from the window (is it open in a browser?)" --
   which is what a window whose browser tab was closed looks like.
   A close blocked by an unsaved file, a tab that may hold the only
-  copy of a missing file's or a gone draft's text, or a live terminal
-  still prints its summary and the blocked tabs, then exits non-zero.
+  copy of a missing file's or a gone draft's text, or of a file that
+  may be gone (the check could not read it), or a live terminal still
+  prints its summary and the blocked tabs, then exits non-zero.
   `--force` closes past all three; no UI confirm dialog is raised on
   either path.
 
