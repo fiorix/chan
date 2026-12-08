@@ -5,7 +5,8 @@
 //   - a draft made in A appears in B's Drafts group;
 //   - B has that draft open in a tab; A discards it, and B's tab says the
 //     draft no longer exists, shows the text it still holds and offers to
-//     save it as a new draft or to close;
+//     save it as a new draft or to close; the close asks before it drops
+//     that text, the only copy left, and closes the tab once answered;
 //   - B has a second draft open; A saves it to the workspace, and B's tab
 //     follows it to the file it became.
 //
@@ -34,6 +35,51 @@ async function typeAtEnd(page, text) {
   await page.keyboard.press("End");
   await page.keyboard.up("Control");
   await page.keyboard.type(text);
+}
+
+/// The close of a tab whose draft is gone, over text that is not a new
+/// draft's seed, asks before it drops that text: the tab holds its only
+/// copy. Read the question `page` shows, answer Close without saving, and
+/// wait until the question and the tab titled `title` are gone.
+async function closeWithoutSaving(page, title) {
+  const question = await page
+    .waitForFunction(
+      () => {
+        const heading = document.querySelector("#confirm-title");
+        if (!heading) return null;
+        const modal = heading.closest(".modal") ?? heading.parentElement;
+        return {
+          title: heading.textContent?.trim() ?? "",
+          message: modal?.querySelector(".message")?.textContent?.trim() ?? "",
+          buttons: [...(modal?.querySelectorAll("button") ?? [])].map((b) => b.textContent?.trim() ?? ""),
+        };
+      },
+      { timeout: 15_000 },
+    )
+    .then((handle) => handle.jsonValue())
+    .catch(() => {
+      throw new Error("the close of a gone draft's tab that holds its text asked nothing");
+    });
+  if (
+    question.title !== "Close without saving?" ||
+    !question.message.includes("holds the only copy of its text") ||
+    JSON.stringify(question.buttons) !== JSON.stringify(["Keep editing", "Close without saving"])
+  ) {
+    throw new Error(`the close of a gone draft's tab asks: ${JSON.stringify(question)}`);
+  }
+  await page.click(".modal button.ok");
+  await page
+    .waitForFunction(
+      (wanted) =>
+        !document.querySelector("#confirm-title") &&
+        ![...document.querySelectorAll(".tabs .tab")].some((t) => t.getAttribute("title") === wanted),
+      { timeout: 15_000 },
+      title,
+    )
+    .catch(async () => {
+      const tabs = await page.evaluate(() => [...document.querySelectorAll(".tabs .tab")].map((t) => t.getAttribute("title")));
+      throw new Error(`Close without saving left the question or the tab ${title} open; tabs: ${tabs.join(" | ")}`);
+    });
 }
 
 /// Open the draft `name` in `page` from its row in the Drafts group.
@@ -150,7 +196,9 @@ export default {
         )
       ).asElement();
       if (!close) throw new Error("a gone draft's tab has no Close button");
+      await waitActiveTab(B, `Drafts/${gone.path}`, "B on the gone draft's tab");
       await close.click();
+      await closeWithoutSaving(B, `Drafts/${gone.path}`);
       await waitGroup(B, gone.name, false);
 
       // A makes a second draft; B opens it; A saves it to the workspace.
