@@ -8387,8 +8387,10 @@ pub async fn api_delete_file(
 /// of it in flight, so a tab emptied and closed at once is answered by the
 /// text its session writes; a write that fails leaves the file to be judged
 /// as it is. While a close of the editors is under way (a removal's or a
-/// turn-off's hold, a reset, an import, a stop) nothing is removed: 503 with
-/// `Retry-After`, as the classic writes answer.
+/// turn-off's hold, a reset, an import, a stop) nothing is written or
+/// removed: 503 with `Retry-After`, as the classic writes answer. That is
+/// looked at under the path's lock before the session writes, and again
+/// just before the removal.
 ///
 /// The path's lock is held from the look through the removal, as a classic
 /// write on the disk path holds it from its last look through its rename, so
@@ -8411,6 +8413,11 @@ async fn delete_if_empty(
         Err(error) => return err_from(&error),
     };
     let path_lock = state.doc_sessions.path_locks().lock(&path).await;
+    // The session's write below writes the file, and no write lands while
+    // a close of the editors is under way.
+    if editors_closing(state) {
+        return editors_frozen_response("delete");
+    }
     // A live document session whose text a page emptied writes that text on
     // its own clock, and a write of it may be in flight: the session writes
     // now, after one in flight, so the look below meets the text the session
@@ -14396,6 +14403,42 @@ mod text_safety_tests {
             (status, root.path().join("e.md").exists()),
             (StatusCode::NO_CONTENT, false),
             "{body}"
+        );
+    }
+
+    /// The close's discard of a file whose live session holds text a page
+    /// emptied writes nothing while the editors are frozen: the session's
+    /// empty text is not written over the file, the answer is the frozen
+    /// workspace's 503, and the file and the session keep what they held.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_empty_file_discard_writes_nothing_while_the_editors_are_frozen() {
+        let (_cfg, root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("n.md", "hello").unwrap();
+        let (page, mut frames, snapshot) = attach_page(&state, "n.md", "w-page").await;
+        let epoch = snapshot["epoch"].as_str().unwrap().to_string();
+        page.push(0, Some(&epoch), vec![update("page", json!([[5]]))])
+            .unwrap();
+        drain(&mut frames);
+        assert_eq!(
+            session_text(&state, "n.md"),
+            String::new(),
+            "fixture: the session holds the emptied text, not yet written"
+        );
+
+        let frozen = state.doc_sessions.freeze();
+        let (status, body) = http(&state, "DELETE", "/api/fs/n.md?if_empty=1", "").await;
+        let file = std::fs::read_to_string(root.path().join("n.md")).ok();
+        drop(frozen);
+        assert_eq!(
+            (status, file, session_text(&state, "n.md")),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Some("hello".to_string()),
+                String::new()
+            ),
+            "(the answer, the file, the session's text) of a discard while the editors are \
+             frozen: {body}"
         );
     }
 
