@@ -185,11 +185,18 @@ describe("a resolution names what the page showed", () => {
   ] as const)("a %s, %s: the request names version 3 of the object the page holds", async (kind, choice) => {
     resetLayout([conflicted(kind)]);
     resolveSpy = vi.spyOn(api, "resolveSessionConflict").mockResolvedValue(answer(kind, "base"));
+    readSpy = vi.spyOn(api, "read").mockResolvedValue({ ...moved(kind), authority_version: 3 });
     await CHOICES[choice](kind);
 
-    // The refusal's file time (100) is the session's, never the disk's: the
-    // Overwrite names no disk time the page was not told.
-    expect(resolveSpy.mock.calls).toEqual([[KINDS[kind].path, ACTION[choice], { version: 3, epoch: KINDS[kind].epoch }]]);
+    // The refusal's file time (100) is the session's, never the disk's. An
+    // Overwrite the page was told no disk time for reads the path first and
+    // names the disk time the conflict holds then (500), never none; a Reload
+    // reads nothing.
+    const disk = ACTION[choice] === "overwrite" ? { diskMtimeNs: "500" } : {};
+    expect({ reads: readSpy.mock.calls.length, sent: resolveSpy.mock.calls }).toEqual({
+      reads: ACTION[choice] === "overwrite" ? 1 : 0,
+      sent: [[KINDS[kind].path, ACTION[choice], { version: 3, epoch: KINDS[kind].epoch, ...disk }]],
+    });
   });
 
   // An Overwrite decides over the disk's file as its conflict showed it: the
@@ -219,6 +226,30 @@ describe("a resolution names what the page showed", () => {
       { version: 3, epoch: KINDS[kind].epoch, diskMtimeNs: "700" },
       { version: 3, epoch: KINDS[kind].epoch, diskMtimeNs: "800" },
     ]);
+  });
+
+  // A document's conflict takes in each change of the file, so a read that
+  // names the state an Overwrite was refused over is a word the server has
+  // not caught up with: the Overwrite is asked again, never Reload offered
+  // in its place, which would discard the live text.
+  test("the banner's Overwrite disk of a document refused, and a read naming what it was refused over: the Overwrite is asked again", async () => {
+    resetLayout([{ ...conflicted("document"), diskConflictMtimeNs: "500" }]);
+    resolveSpy = vi.spyOn(api, "resolveSessionConflict")
+      .mockRejectedValueOnce(stale("document"))
+      .mockResolvedValue(answer("document", "base"));
+    readSpy = vi.spyOn(api, "read").mockResolvedValue({ ...moved("document"), authority_version: 3 });
+    const done = CHOICES["the banner's Overwrite disk"]("document");
+    await vi.waitFor(() => expect(readSpy).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => expect(confirmState.open).toBe(true));
+    const asked = confirmState.title;
+    resolveConfirm(true);
+    await done;
+    await vi.waitFor(() => expect(resolveSpy).toHaveBeenCalledTimes(2));
+
+    expect({ asked, sent: resolveSpy.mock.calls.map((call) => [call[1], call[2]]) }).toEqual({
+      asked: "Choose the live document or the disk file",
+      sent: [["overwrite", { version: 3, epoch: "object-1", diskMtimeNs: "500" }], ["overwrite", { version: 3, epoch: "object-1", diskMtimeNs: "500" }]],
+    });
   });
 
   // A rewrite of the conflicted file with the same bytes moves the time the
@@ -268,7 +299,6 @@ describe("a resolution names what the page showed", () => {
   test.each([
     ["the banner's Overwrite disk", "drawing"],
     ["the dialog's Overwrite", "drawing"],
-    ["the banner's Overwrite disk", "document"],
   ] as const)("%s of a %s refused, and a read naming what it was refused over: Reload is offered, never the Overwrite again", async (choice, kind) => {
     resetLayout([{ ...conflicted(kind), diskConflictMtimeNs: "500" }]);
     const same = { ...moved(kind), authority_version: 3 };
@@ -306,6 +336,13 @@ describe("a resolution names what the page showed", () => {
 });
 
 describe("a resolution the server refuses as asked over a version it has moved past", () => {
+  // The session's conflict named the disk's file at time 400 before the
+  // question was asked, so the first Overwrite names that, and reads nothing
+  // first.
+  beforeEach(() => {
+    diskAt.set(TAB, "400");
+  });
+
   test.each([
     ["document", "the dialog's Reload"],
     ["document", "the dialog's Overwrite"],

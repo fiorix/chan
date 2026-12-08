@@ -49,7 +49,8 @@ function answer(kind: Kind, content: string) {
 }
 
 /// A tab the server's session holds in disk conflict, holding `content`
-/// over the base it loaded.
+/// over the base it loaded, with the disk side a read named for it (time
+/// 200), which an Overwrite names.
 function conflicted(kind: Kind, content: string): FileTab {
   const k = KINDS[kind];
   return fileTab({
@@ -64,6 +65,7 @@ function conflicted(kind: Kind, content: string): FileTab {
     authorityVersion: 3,
     authorityEpoch: "object-1",
     diskConflicted: true,
+    diskConflictMtimeNs: "200",
   });
 }
 
@@ -98,13 +100,17 @@ let notes: string[] = [];
 /// The tabs a live session holds, for a test that needs one: the session
 /// says it holds their saves and takes no answer itself.
 const sessionHeld = new Set<string>();
+/// The tabs whose session was told the tab took the disk's text.
+const tookDisk: string[] = [];
 registerLiveSessionKind({
   save: async () => "classic",
   release: () => {},
   savePaused: (tabId) => sessionHeld.has(tabId),
   unflushed: () => false,
   fallbackSaved: () => {},
-  tookDisk: () => {},
+  tookDisk: (tabId) => {
+    tookDisk.push(tabId);
+  },
   tookResolution: () => false,
 });
 
@@ -116,6 +122,7 @@ beforeEach(() => {
 
 afterEach(() => {
   sessionHeld.clear();
+  tookDisk.length = 0;
   setNotifyHandler(() => {});
   if (confirmState.open) resolveConfirm(false);
   cancelPaneMode();
@@ -372,7 +379,11 @@ describe("a Reload's answer over text typed while its request was out", () => {
     });
   });
 
-  test("Reload from disk of a tab a live session holds, whose text and disk conflict the session's frames changed while the resolve route answered: the answer is older than those frames, replaces nothing and leaves the conflict the session reported", async () => {
+  // Another writer's edit after the Reload is no edit of the person's: the
+  // answer is adopted, and the session is told the tab took the disk's text
+  // (`tookDisk`), so what it held for the text given up goes, and the
+  // snapshot it takes then brings that writer's newer text to the tab.
+  test("Reload from disk of a tab a live session holds, whose text and disk conflict the session's frames changed while the resolve route answered, with no edit of the person's: the answer is adopted and the session told", async () => {
     resetLayout([{ ...conflicted("document", k.base), diskConflicted: false }]);
     sessionHeld.add(TAB);
     vi.spyOn(api, "resolveSessionConflict").mockImplementation(async () => {
@@ -388,9 +399,10 @@ describe("a Reload's answer over text typed while its request was out", () => {
     });
     await forceReloadFromDisk(TAB);
 
-    expect(seen()).toEqual({
-      content: "another writer's", saved: "another writer's", token: "100", version: 5, epoch: "object-2", conflicted: true,
-      dirty: false, banner: false, notes: [NOT_APPLIED],
+    expect({ seen: seen(), told: tookDisk }).toEqual({
+      seen: { content: "the disk's", saved: "the disk's", token: "2000000000", version: 4, epoch: "object-2", conflicted: false,
+        dirty: false, banner: false, notes: [] },
+      told: [TAB],
     });
   });
 

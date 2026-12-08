@@ -442,7 +442,8 @@ function settleMovesAt(path: string): void {
 
 function snapshot(s: Sess): Frame {
   return { type: "snapshot", path: s.path, version: s.version, epoch: s.epoch, doc: s.text, dirty: s.dirty || s.conflicted,
-    conflicted: s.conflicted, mtime_ns: s.token, size: s.text.length, cursors: [] };
+    conflicted: s.conflicted, ...(s.conflicted ? { conflict_disk_mtime_ns: s.diskToken } : {}), mtime_ns: s.token,
+    size: s.text.length, cursors: [] };
 }
 
 /// The server takes a dial: the hello, then the attach's answer. A resume
@@ -669,7 +670,7 @@ function get(path: string) {
   if (s) {
     return { path, content: s.text, mtime: s.token === null ? null : Number(s.token) / 1e9,
       ...(s.token === null ? {} : { mtime_ns: s.token }), authority_version: s.version, authority_epoch: s.epoch,
-      disk_conflicted: s.conflicted, writable: true };
+      disk_conflicted: s.conflicted, ...(s.conflicted ? { conflict_disk_mtime_ns: s.diskToken } : {}), writable: true };
   }
   const file = w.files.get(path);
   if (!file) throw new ApiError(404, `not found: ${path}`);

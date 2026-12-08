@@ -405,7 +405,8 @@ describe("attach", () => {
     expect(sock.frames("push")).toHaveLength(0);
     expect(tab.doc?.firstAttachChoice).toBe(true);
     expect(tab.content).toBe("hello!");
-    expect(tab.saved).toBe("hello there");
+    // The overwrite never landed: the tab names the base it held before it.
+    expect(tab.saved).toBe("hello");
     expect(view.state.doc.toString()).toBe("hello!");
     cleanup();
   });
@@ -558,10 +559,38 @@ describe("attach", () => {
     expect(sock.frames("push")).toHaveLength(1);
     expect(authorityAfterPushes(sock, "hello there")).toBe("hello!");
     expect(view.state.doc.toString()).toBe("hello!");
-    expect(live.saved).toBe("hello there");
+    // Until the server confirms the overwrite, the tab names the base it held
+    // before it, and then the text the overwrite wrote.
+    expect(live.saved).toBe("hello");
     await ackLastPush(sock, 0);
     expect(live.saved).toBe("hello!");
     expect(conflictDialog.open).toBe(false);
+    cleanup();
+  });
+
+  // Updates are judged one by one against the overwrite's lines: two that
+  // cancel out compose to nothing, though the first changed a line the
+  // overwrite replaces, which the person did not choose over.
+  test("two peer updates in one frame that cancel out, the first at the line Overwrite replaces: the tab keeps its text and asks again, sending nothing", async () => {
+    const tab = fileTab({ content: "hello!", saved: "hello" });
+    resetLayout([tab]);
+    const live = readTab(tab.id)!;
+    const { sock, view, cleanup } = await attached(live, "hello there");
+    await overwriteConflictedTab();
+    expect(sock.frames("push")).toHaveLength(1);
+    sock.frame({ type: "push-stale", version: 2 });
+    sock.frame({
+      type: "updates",
+      version: 0,
+      updates: [
+        { clientID: "peer-1", changes: changesJSON(11, 0, 0, "P") },
+        { clientID: "peer-1", changes: changesJSON(12, 0, 1, "") },
+      ],
+    });
+    await flushMicro();
+
+    expect({ pushes: sock.frames("push").length, editor: view.state.doc.toString(), choice: live.doc?.firstAttachChoice,
+      reason: live.doc?.choiceReason }).toEqual({ pushes: 1, editor: "hello!", choice: true, reason: "combine" });
     cleanup();
   });
 
@@ -584,7 +613,7 @@ describe("attach", () => {
     // server holds now.
     expect({ pushes: sock.frames("push").length, editor: view.state.doc.toString(), choice: live.doc?.firstAttachChoice,
       reason: live.doc?.choiceReason, saved: live.saved }).toEqual({
-      pushes: 1, editor: "hello!", choice: true, reason: "combine", saved: "hello there",
+      pushes: 1, editor: "hello!", choice: true, reason: "combine", saved: "hello",
     });
     await overwriteConflictedTab();
     await flushMicro();

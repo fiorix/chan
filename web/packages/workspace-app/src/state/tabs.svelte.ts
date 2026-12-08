@@ -7444,24 +7444,21 @@ export function localEditsForTests(tabId: string): number {
   return localEditsOf(tabId);
 }
 
-/// Whether `t` holds text since a request was made over `over`, when it had
-/// `editsAt` edits, that the `answer` must not replace. A tab a live session
-/// holds is judged by the person's edits (`noteLocalEdit`) and by what its
-/// session heard: that session brings the request's own change, as a
-/// Reload's update reaches the socket before its answer, and lays what the
-/// person entered before choosing under or over it, and neither is an edit
-/// since; but a version of the answer's object past the answer's is another
-/// writer's change after it, which the answer is older than. A tab no
+/// Whether the person edited `t` since a request was made over `over`, when
+/// it had `editsAt` edits: text the `answer` must not replace. A tab a live
+/// session holds is judged by the person's edits alone (`noteLocalEdit`):
+/// that session brings the request's own change, as a Reload's update
+/// reaches the socket before its answer, and another writer's change after
+/// it, and lays what the person entered before choosing under or over them,
+/// and none of that is the person's edit since. Such a tab takes the answer
+/// with what the session held for the text given up going with it
+/// (`tookDisk`), and the snapshot the session then takes brings another
+/// writer's change after the answer, newer than it, to the tab. A tab no
 /// session holds changes only by the person's hand, so its text decides:
 /// changed from `over` to other text than the answer's.
 function editedSince(t: FileTab, over: string, answer: FileResponse, editsAt: number): boolean {
   flushTabEdits([t]);
-  if (isDocAttached(t) || docSavePausedQueries.some((q) => q(t.id))) {
-    if (localEditsOf(t.id) !== editsAt) return true;
-    const version = answer.authority_version ?? null;
-    if (t.authorityVersion == null || version === null) return false;
-    return (t.authorityEpoch ?? null) === (answer.authority_epoch ?? null) && t.authorityVersion > version;
-  }
+  if (isDocAttached(t) || docSavePausedQueries.some((q) => q(t.id))) return localEditsOf(t.id) !== editsAt;
   return t.content !== over && t.content !== answer.content;
 }
 
@@ -7576,14 +7573,17 @@ async function askConflictAgain(asked: ConflictEntry, path: string, refused: Cho
   });
 }
 
-/// Whether a read after a refused Overwrite names the state the refused
-/// request named: the same version and object, and the same disk file time
-/// of a conflict that still stands. Asked again, the Overwrite would be
-/// refused again: a drawing's conflict keeps the disk side it began with,
-/// and once another program has changed the file, it refuses every
-/// Overwrite while it stands.
+/// Whether a read after a refused Overwrite of a drawing names the state the
+/// refused request named: the same version and object, and the same disk
+/// file time of a conflict that still stands. Asked again, the Overwrite
+/// would be refused again: a drawing's conflict keeps the disk side it began
+/// with, and once another program has changed the file, it refuses every
+/// Overwrite while it stands. A document's conflict takes in each change of
+/// the file, so a read that names the refused state is a word the server has
+/// not caught up with yet, and the question is asked again.
 function refusedOverSame(read: FileResponse, refused: ChosenOver): boolean {
-  return read.disk_conflicted === true && refused.diskMtimeNs !== undefined && read.conflict_disk_mtime_ns !== undefined &&
+  return isExcalidraw(read.path) && read.disk_conflicted === true && refused.diskMtimeNs !== undefined &&
+    read.conflict_disk_mtime_ns !== undefined &&
     (read.authority_version ?? null) === refused.version && (read.authority_epoch ?? null) === refused.epoch &&
     read.conflict_disk_mtime_ns === refused.diskMtimeNs;
 }
@@ -7616,15 +7616,38 @@ function conflictDiskOf(t: FileTab): string | null | undefined {
 }
 
 /// Read `path` once to ask a resolution's question again, after the server
-/// refused the answer to it; null where the read fails, which the status line
-/// says, and nothing is asked.
+/// refused the answer to it, or to learn the disk side its conflict holds;
+/// null where the read fails, which the status line says, and nothing is
+/// asked. The disk's file time the read names is the freshest word of the
+/// conflict, and the sessions at the path take it (`readConflictDisk`).
 async function readToAskAgain(path: string): Promise<FileResponse | null> {
   try {
-    return await api.read(path);
+    const read = await api.read(path);
+    if (read.disk_conflicted === true && read.conflict_disk_mtime_ns !== undefined) {
+      for (const hook of readConflictDiskHooks) hook(path, read.conflict_disk_mtime_ns);
+    }
+    return read;
   } catch (e) {
     notify(`${path} could not be read to ask again: ${(e as Error).message}. The tab keeps its text.`);
     return null;
   }
+}
+
+/// The disk side an Overwrite of the tab `tabId`'s conflict decides over
+/// where none is known (no frame, read or refusal named one): a read of
+/// `path` now, so the Overwrite never names none, which the server would
+/// take over any write of the file since. Undefined where the read names
+/// none either (a server of the previous release), null for a conflict over
+/// a file that is gone. "stop" where the read fails, the conflict is over or
+/// a move took the tab, each said on the status line where it is the tab's.
+async function readConflictSide(tabId: string, path: string, verb: string): Promise<string | null | undefined | "stop"> {
+  const read = await readToAskAgain(path);
+  if (read === null || liveFileTabById(tabId)?.path !== path) return "stop";
+  if (read.disk_conflicted !== true) {
+    notify(`${verb} was not applied: the conflict of ${path} with the disk is over, and nothing was written.`);
+    return "stop";
+  }
+  return read.conflict_disk_mtime_ns;
 }
 
 /// What the conflict dialog showed of the session when the person answered:
@@ -7700,7 +7723,12 @@ export async function overwriteConflictedTab(): Promise<void> {
       // read named it when the question was asked again, or as the tab's
       // session or last read named it; never the refusal's file time, which
       // is the session's.
-      const disk = asked.diskMtimeNs !== undefined ? asked.diskMtimeNs : conflictDiskOf(found.tab);
+      let disk = asked.diskMtimeNs !== undefined ? asked.diskMtimeNs : conflictDiskOf(found.tab);
+      if (disk === undefined) {
+        const read = await readConflictSide(tabId, path, "Overwrite");
+        if (read === "stop") return;
+        disk = read;
+      }
       over = { ...chosenInDialog(asked), ...(disk !== undefined ? { diskMtimeNs: disk } : {}) };
       await sendResolution(path, "overwrite", over, (response) => {
         const live = liveFileTabById(tabId);
@@ -7906,6 +7934,9 @@ export type LiveSessionKind = {
   /// one: null over a file that is gone, undefined with no conflict or none
   /// named. What Overwrite disk decides over (`conflictDiskOf`).
   diskConflictAt?: (tabId: string) => string | null | undefined;
+  /// A read of `path` named the disk's file time the server's conflict holds
+  /// now: the sessions at the path take it as their freshest word of it.
+  readConflictDisk?: (path: string, mtimeNs: string | null) => void;
   /// Does `tabId`'s session hold the tab's classic save? A document
   /// session answers true in every state until it has stopped for good,
   /// whatever its socket's state: it is the tab's one writer, and a write
@@ -7958,6 +7989,7 @@ const docResolvingHooks: ((path: string, out: boolean) => void)[] = [];
 const ownMoveEndedHooks: ((source: string) => void)[] = [];
 const sessionHeardQueries: ((tabId: string) => ChosenOver | null)[] = [];
 const diskConflictQueries: ((tabId: string) => string | null | undefined)[] = [];
+const readConflictDiskHooks: ((path: string, mtimeNs: string | null) => void)[] = [];
 const docResolutionHooks: ((tabId: string, answer: ResolvedText, took: ResolutionTook) => boolean)[] = [];
 const docFirstAttachChoices: ((tabId: string, action: "reload" | "overwrite") => boolean)[] = [];
 
@@ -7975,6 +8007,7 @@ export function registerLiveSessionKind(kind: LiveSessionKind): void {
   if (kind.ownMoveEnded) ownMoveEndedHooks.push(kind.ownMoveEnded);
   if (kind.heard) sessionHeardQueries.push(kind.heard);
   if (kind.diskConflictAt) diskConflictQueries.push(kind.diskConflictAt);
+  if (kind.readConflictDisk) readConflictDiskHooks.push(kind.readConflictDisk);
   docResolutionHooks.push(kind.tookResolution);
   if (kind.firstAttachChoice) docFirstAttachChoices.push(kind.firstAttachChoice);
 }
@@ -11550,7 +11583,12 @@ async function askOverwriteDisk(tabId: string, message: string, readDisk?: strin
     // named (`readDisk`), as the dialog's does, never the session's older
     // conflict frame: a rewrite of the file with the same bytes moves the
     // conflict's time on the server and sends no frame.
-    const disk = readDisk !== undefined ? readDisk : conflictDiskOf(asked);
+    let disk = readDisk !== undefined ? readDisk : conflictDiskOf(asked);
+    if (disk === undefined) {
+      const read = await readConflictSide(tabId, path, "Overwrite disk");
+      if (read === "stop") return;
+      disk = read;
+    }
     over = { ...chosen, ...(disk !== undefined ? { diskMtimeNs: disk } : {}) };
     await sendResolution(path, "overwrite", over, (response) => {
       const live = liveFileTabById(tabId);

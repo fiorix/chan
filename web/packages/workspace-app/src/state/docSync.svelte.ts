@@ -484,6 +484,9 @@ type ServerFrame =
       doc: string;
       dirty: boolean;
       conflicted?: boolean;
+      /// The disk's file time a conflict the snapshot reports holds: null over
+      /// a file that is gone. A server of the previous release sends none.
+      conflict_disk_mtime_ns?: string | null;
       mtime_ns: string | null;
       size?: number;
       cursors: PeerCursorFrame[];
@@ -693,6 +696,15 @@ export class DocSession {
   /// (`askOverwriteOverOtherTabs`). Only an Overwrite over those same two
   /// texts goes on without asking again.
   private overwriteOverOthersAllowed: { authority: string; text: string } | null = null;
+  /// The base the tab named when the person chose Overwrite server text. The
+  /// overwrite's edit, built from two texts, is not yet the server's: until
+  /// its first echo confirms it, the tab goes on naming that base and not the
+  /// server's text the choice was made over (`writeTabBase`), so an overwrite
+  /// that never lands (another writer's change asks again, the session ends)
+  /// leaves the tab descending from what it held, and a later snapshot or a
+  /// classic save over a server text that came back to the one chosen over
+  /// meets it as moved and asks.
+  private overwriteHeldBase: TextBase | null = null;
   /// The base remains live until collab is installed. An update between a
   /// shadow-only snapshot and view bind must re-run the same judgment.
   private firstAttachBase: string | null = null;
@@ -1395,6 +1407,7 @@ export class DocSession {
   /// nothing: the `removed` frame took its version and time with the file.
   private writeTabBase(base: TextBase): void {
     if (this.tab.fileMissing) return;
+    if (this.overwriteHeldBase !== null) base = this.overwriteHeldBase;
     this.tab.saved = base.text;
     this.tab.authorityVersion = base.version;
     this.tab.authorityEpoch = base.version === null ? null : base.epoch;
@@ -1611,9 +1624,17 @@ export class DocSession {
     const base = this.firstAttachBase!;
     const buffer = lf(this.tab.content);
     const authority = this.shadowText.toString();
+    // The server's text moved from the base where it differs, and also where
+    // it came back to the base's text at a later version of the object the
+    // tab names: another writer changed it and put it back since, which the
+    // tab's own edits were not built over, so they are not sent over it
+    // unasked.
+    const named = this.tabBase();
+    const cameBack = authority === base && named.text === base && named.version !== null &&
+      versionLineage(named.epoch, this.shadowEpoch) !== "other" && this.shadowVersion > named.version;
     const hold = this.firstAttachMustHold ||
       (this.firstAttachUnknownPush && buffer !== authority) ||
-      (buffer !== authority && buffer !== base && authority !== base);
+      (buffer !== authority && buffer !== base && (authority !== base || cameBack));
     if (hold) {
       const enteringHold = !this.firstAttachChoice;
       this.firstAttachChoice = true;
@@ -1878,15 +1899,23 @@ export class DocSession {
     try {
       const [built] = sendableUpdates(this.view!.state);
       if (!built || updates.length === 0) return true;
-      let theirs = updates[0]!.changes;
-      for (const u of updates.slice(1)) theirs = theirs.compose(u.changes);
-      let touches = false;
+      // Each update is judged on its own, against the edit's runs as the
+      // updates before it moved them: two that cancel out (a line taken out
+      // and put back) compose to a change that may say nothing of the runs,
+      // though each touched them.
+      let runs: [number, number][] = [];
       built.changes.iterChangedRanges((fromA, toA) => {
-        theirs.iterChangedRanges((from, to) => {
-          if (from <= toA && fromA <= to) touches = true;
-        });
+        runs.push([fromA, toA]);
       });
-      return touches;
+      for (const u of updates) {
+        let touches = false;
+        u.changes.iterChangedRanges((from, to) => {
+          for (const [fromA, toA] of runs) if (from <= toA && fromA <= to) touches = true;
+        });
+        if (touches) return true;
+        runs = runs.map(([fromA, toA]) => [u.changes.mapPos(fromA, -1), u.changes.mapPos(toA, 1)]);
+      }
+      return false;
     } catch {
       return true;
     }
@@ -2882,9 +2911,12 @@ export class DocSession {
     this.shadowVersion = f.version;
     this.shadowEpoch = epoch;
     this.shadowMtimeNs = f.mtime_ns ?? null;
-    // A snapshot names no disk time: a conflict it reports keeps the time a
-    // conflict frame named for it, and one it ends drops it.
+    // A conflict the snapshot reports takes the disk time the snapshot names
+    // with it; one that names none (a server of the previous release) keeps
+    // the time a conflict frame named for it, and a snapshot with no conflict
+    // drops it.
     if (f.conflicted !== true) this.conflictDiskMtimeNs = undefined;
+    else if (f.conflict_disk_mtime_ns !== undefined) this.conflictDiskMtimeNs = f.conflict_disk_mtime_ns;
     this.shadowConflicted = f.conflicted ?? false;
     this.noteDiskStat(f.mtime_ns, f.size);
     this.haveSnapshot = true;
@@ -3005,6 +3037,14 @@ export class DocSession {
     return this.shadowConflicted ? this.conflictDiskMtimeNs : undefined;
   }
 
+  /// A read of the path named the disk's file time the server's conflict
+  /// holds now. The server moves that time without a frame where another
+  /// program rewrites the file with the same bytes, so the freshest word,
+  /// a frame's or a read's, is what an Overwrite decides over.
+  heardConflictDisk(mtimeNs: string | null): void {
+    this.conflictDiskMtimeNs = mtimeNs;
+  }
+
   heardAt(): { version: number; epoch: string | null } | null {
     if (!this.haveSnapshot) return null;
     return { version: this.shadowVersion, epoch: this.shadowEpoch };
@@ -3060,6 +3100,7 @@ export class DocSession {
       : batch !== null && !this.batchAnsweredByShadow() ? { version: batch.baseVersion, epoch: batch.baseEpoch } : null;
     this.firstAttachMustHold = false;
     this.firstAttachUnknownPush = false;
+    this.overwriteHeldBase = null;
     this.choiceReason = "first_attach";
     this.discardedVersion = landable?.version ?? null;
     this.batch = null;
@@ -3195,12 +3236,20 @@ export class DocSession {
     // Overwrite whose editor commit or history fails leaves the question open
     // over the base the tab named before it.
     if (action === "reload") {
+      this.overwriteHeldBase = null;
       this.tab.content = authority;
       // Reload discards pending editor input, including a commit hook that
       // throws. Replace the view from the authority without reading it first.
       this.tryAttach(null, true);
     } else {
+      this.overwriteHeldBase = this.tabBase();
       this.tryAttach();
+      // An overwrite that built no edit (the tab's text is the server's) has
+      // nothing to confirm, and the tab names the server's text at once.
+      if (this.textBuilt === null || !this.collabInstalled) {
+        this.overwriteHeldBase = null;
+        this.stampShadow();
+      }
     }
     // Overwrite over a text equal to the server's leaves no edit unsent: the
     // edits a stale or refused push left in the tab are the server's text.
@@ -3415,7 +3464,12 @@ export class DocSession {
         }
         // The server confirms a client's updates in the order it sent them,
         // so the first echo confirms the edit built from two texts.
-        if (this.textBuilt !== null && parsed.some((u) => u.clientID === this.textBuilt)) this.textBuilt = null;
+        if (this.textBuilt !== null && parsed.some((u) => u.clientID === this.textBuilt)) {
+          this.textBuilt = null;
+          // The overwrite's edit is the server's now: the tab names the text
+          // it took from here (`stampShadow` below).
+          this.overwriteHeldBase = null;
+        }
       }
     }
     // The tab names the shadow as its saved text once the editor that
@@ -3803,6 +3857,9 @@ registerLiveSessionKind({
   },
   diskConflictAt(tabId: string) {
     return registry.get(tabId)?.diskConflictAt();
+  },
+  readConflictDisk(path: string, mtimeNs: string | null) {
+    for (const session of registry.values()) if (session.path === path) session.heardConflictDisk(mtimeNs);
   },
   // True in every state of a session that has not stopped for good,
   // whatever its socket's state.

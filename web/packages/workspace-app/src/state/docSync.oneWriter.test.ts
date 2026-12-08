@@ -216,6 +216,7 @@ class Authority {
   snapshot(): Frame {
     return this.versioned({ type: "snapshot", path: "notes/a.md", version: this.version,
       doc: this.text.toString(), dirty: this.unflushed(), conflicted: this.conflicted,
+      ...(this.conflicted ? { conflict_disk_mtime_ns: this.conflictDisk } : {}),
       mtime_ns: this.gone ? null : this.mtimeNs, size: this.disk.length, cursors: [] });
   }
   /// The flush frame of an answer, which names no file time where the
@@ -387,8 +388,11 @@ class Authority {
   /// begins where another program wrote the file.
   conflict(active: boolean) {
     this.conflicted = active;
-    this.broadcast({ type: "conflict", active, ...(active ? { disk_mtime_ns: this.touch() } : {}) });
+    this.conflictDisk = active ? this.touch() : null;
+    this.broadcast({ type: "conflict", active, ...(active ? { disk_mtime_ns: this.conflictDisk } : {}) });
   }
+  /// The disk's file time the session's conflict holds, while it holds one.
+  conflictDisk: string | null = null;
   /// A write of the whole text over the files route, as the session takes
   /// it (chan-server's `http_replace_refusal` and
   /// `check_write_preconditions_based`). A write of the text it holds is
@@ -548,6 +552,7 @@ class Authority {
     this.flush();
     if (this.failing !== null) {
       this.conflicted = true;
+      this.conflictDisk = this.mtimeNs;
       this.broadcast({ type: "conflict", active: true, disk_mtime_ns: this.mtimeNs });
       for (const socket of this.attachments) await socket.drain();
       throw new ApiError(409, "document session conflict could not be resolved");
@@ -645,6 +650,15 @@ async function setup(initial = "hello", names = true) {
   return { authority, tab, session, socket, view, observer, observerSocket };
 }
 type Fixture = Awaited<ReturnType<typeof setup>>;
+/// What chan-server's files route answers a read of a path a live session
+/// holds: the session's text, version and object, and its conflict with the
+/// disk with the disk's file time that conflict holds.
+function sessionRead(authority: Authority) {
+  return { path: "notes/a.md", content: authority.text.toString(), mtime: Number(authority.mtimeNs) / 1e9,
+    mtime_ns: authority.mtimeNs, authority_version: authority.version, authority_epoch: authority.names ? authority.epoch : null,
+    disk_conflicted: authority.conflicted, ...(authority.conflicted ? { conflict_disk_mtime_ns: authority.conflictDisk } : {}),
+    writable: true };
+}
 /// Overwrite server text chosen in the writer, over a line the observer, a
 /// second tab of the file in this page, shows: the session asks first
 /// whether to take that text out of both, and the yes makes the choice.
@@ -8739,6 +8753,8 @@ describe("a disk conflict's resolution ends nothing that is not settled and eras
     await saveTab(writer());
     const asked = { open: conflictDialog.open, disk: conflictDialog.diskConflicted };
     vi.spyOn(api, "resolveSessionConflict").mockImplementation(() => f.authority.resolveOverwrite());
+    // Told no disk time for the conflict, the Overwrite reads the path first.
+    vi.spyOn(api, "read").mockImplementation(async () => sessionRead(f.authority));
     await overwriteConflictedTab();
     await micro();
     const after = { tab: writer().content, saved: writer().saved, version: writer().authorityVersion ?? null,
@@ -8987,6 +9003,8 @@ describe("Hybrid Nav over a tab whose session has ended, with text typed while t
     const typed = { draft: drafted().content, layout: writer().content, owns: docSessionFor("writer")?.ownsSaves() ?? false,
       conflicted: writer().diskConflicted };
     vi.spyOn(api, "resolveSessionConflict").mockImplementation(() => f.authority.resolveOverwrite());
+    // A session that ended names no disk time: the Overwrite reads the path first.
+    vi.spyOn(api, "read").mockImplementation(async () => sessionRead(f.authority));
     const overwriting = overwriteDiskConflict("writer");
     await micro();
     resolveConfirm(true);
@@ -10879,6 +10897,53 @@ describe("a Reload from disk whose own update reaches the editor before its answ
     });
   });
 
+  // Another writer's edit after the Reload, whose update reaches the editor
+  // before the answer, is no edit of the person's: the answer is adopted, Z,
+  // given up by the Reload, goes with what the session held for the text
+  // given up and is never sent, and the session's snapshot then brings that
+  // writer's newer text to the tab.
+  test("Z typed while the socket was down, given up by Reload from disk, then a peer's edit after the Reload heard before the answer: Z is never sent, nothing says the reload was not applied, and the tab ends on the peer's text", async () => {
+    const f = await setup();
+    f.authority.lose(f.socket);
+    f.socket.drop();
+    append(f.view, "Z"); await micro();
+    f.authority.disk = "DISK";
+    const notice = vi.spyOn(notifications, "notify");
+    vi.spyOn(api, "resolveSessionConflict").mockImplementation(async () => {
+      await vi.advanceTimersByTimeAsync(500);
+      await redial(f);
+      const answered = await f.authority.resolveReload();
+      // Another window's edit, which the server takes after the Reload.
+      f.authority.take("DISKP");
+      await f.observerSocket.drain(); await f.socket.drain();
+      return answered;
+    });
+    const reloading = forceReloadFromDisk("writer");
+    await micro();
+    if (confirmState.open) resolveConfirm(true);
+    await reloading;
+    await micro();
+    // The host's value sync brings the tab's text to the editor.
+    if (text(f.view) !== writer().content) {
+      f.view.dispatch({ changes: { from: 0, to: f.view.state.doc.length, insert: writer().content }, annotations: externalValue.of(true) });
+    }
+    await micro();
+    // The session, told the tab took the disk's text, dials for a snapshot.
+    await vi.advanceTimersByTimeAsync(500);
+    const fresh = last();
+    if (fresh !== f.socket && fresh.readyState === 0) {
+      f.authority.attach(fresh); await fresh.drain();
+      f.socket = fresh;
+    }
+    await f.authority.settle();
+
+    expect({ editor: text(f.view), tab: writer().content, server: f.authority.text.toString(),
+      sent: f.authority.accepted.filter((push) => JSON.stringify(push.updates).includes("Z")).length,
+      notApplied: notice.mock.calls.some(([m]) => String(m).includes("was not applied")) }).toEqual({
+      editor: "DISKP", tab: "DISKP", server: "DISKP", sent: 0, notApplied: false,
+    });
+  });
+
   // A guard: Z typed while the request is out is the person's edit since the
   // choice, and is kept, whatever the update brought first.
   test("Z typed while the request is out, after the update: the tab keeps it and it is sent once the answer is in", async () => {
@@ -11005,6 +11070,116 @@ describe("a Reload from disk whose redial attaches while its request is out", ()
 
     expect({ editor: text(f.view), tab: writer().content, server: fresh.text.toString(), taken: fresh.accepted.length, notApplied }).toEqual({
       editor: "DISK\nworld", tab: "DISK\nworld", server: "DISK\nworld", taken: 0, notApplied: false,
+    });
+  });
+});
+
+// An Overwrite of the disk decides over the disk side the session's
+// conflict holds, as the person was shown it. The freshest word of it is the
+// session's: a conflict frame, a snapshot that reports the conflict, or a
+// read of the path that names it (the server moves that time with no frame
+// where another program rewrites the file with the same bytes).
+describe("the disk side a document's conflict holds, as the session last heard it", () => {
+  test("a snapshot that reports a conflict names its disk time, which the session takes", async () => {
+    resetLayout([fileTab({ id: "writer", mode: "source", content: "hello", saved: "hello" })]);
+    const authority = new Authority("hello");
+    server = authority;
+    authority.conflict(true);
+    const session = acquireDocSession(writer())!;
+    const socket = last();
+    mount(writer(), session);
+    await micro();
+    authority.attach(socket); await socket.drain();
+
+    expect({ conflicted: writer().diskConflicted, disk: session.diskConflictAt() }).toEqual({
+      conflicted: true, disk: authority.conflictDisk,
+    });
+  });
+
+  test("a read that asks Overwrite disk again and names a later disk time gives the session that time", async () => {
+    const f = await setup();
+    f.authority.conflict(true);
+    await f.socket.drain(); await f.observerSocket.drain();
+    const framed = f.session.diskConflictAt();
+    const error = "the document changed since this choice was asked; nothing was resolved";
+    vi.spyOn(api, "resolveSessionConflict").mockRejectedValue(new ApiError(409, error, { error, code: "stale_resolution" }));
+    vi.spyOn(api, "read").mockResolvedValue({ path: "notes/a.md", content: "hello", mtime: 1, mtime_ns: f.authority.mtimeNs,
+      authority_version: f.authority.version, authority_epoch: f.authority.epoch, disk_conflicted: true,
+      conflict_disk_mtime_ns: "9000000000", writable: true });
+    const overwriting = overwriteDiskConflict("writer");
+    await micro();
+    if (confirmState.open) resolveConfirm(true);
+    for (let i = 0; i < 10 && !(confirmState.open && confirmState.message.includes("changed after")); i++) await micro();
+    const askedAgain = { open: confirmState.open, disk: f.session.diskConflictAt() };
+    if (confirmState.open) resolveConfirm(false);
+    await overwriting;
+
+    expect({ framed: framed !== undefined && framed !== "9000000000", askedAgain }).toEqual({
+      framed: true, askedAgain: { open: true, disk: "9000000000" },
+    });
+  });
+});
+
+// A server text another writer takes apart and puts back between the base a
+// tab's edit was built over and the snapshot that judges it is not that base
+// any more, whatever its text: the edit was not made over the text put back.
+describe("a server text taken apart and put back under an edit of the tab's", () => {
+  /// The writer alone at a server holding `initial`, its first snapshot taken.
+  async function alone(content: string, saved: string, initial: string) {
+    resetLayout([fileTab({ id: "writer", mode: "source", content, saved })]);
+    const authority = new Authority(initial);
+    server = authority;
+    const session = acquireDocSession(writer())!;
+    const socket = last();
+    const view = mount(writer(), session);
+    await micro();
+    authority.attach(socket); await socket.drain();
+    return { authority, session, socket, view };
+  }
+  /// The tab's session released and taken again by a fresh editor, whose
+  /// first snapshot the server answers.
+  async function retaken(authority: Authority, view: EditorView) {
+    releaseDocSession("writer", { immediate: true });
+    view.destroy(); editors.splice(editors.indexOf(view), 1);
+    const session = acquireDocSession(writer())!;
+    const socket = last();
+    mount(writer(), session);
+    await micro();
+    authority.attach(socket); await socket.drain();
+    await authority.settle();
+    return session;
+  }
+
+  test("Overwrite server text, then another writer takes the line it replaces out and puts it back, and the session is released before the question asked again is answered: the next session asks, and nothing is sent over the line put back", async () => {
+    const f = await alone("hello\n[T1]", "hello", "[P1]\nhello");
+    expect(f.session.firstAttachChoicePending(), "fixture: both texts moved from the base").toBe(true);
+    expect(f.session.chooseFirstAttach("overwrite")).toBe(true);
+    await micro();
+    const chosen = { saved: writer().saved, version: writer().authorityVersion ?? null };
+    f.authority.take("hello");
+    f.authority.take("[P1]\nhello");
+    f.authority.process(f.socket); await f.socket.drain();
+    const asked = { choice: f.session.firstAttachChoicePending(), reason: writer().doc?.choiceReason ?? null };
+    const next = await retaken(f.authority, f.view);
+
+    expect({ chosen, asked, again: next.firstAttachChoicePending(), server: f.authority.text.toString(),
+      taken: f.authority.accepted.length }).toEqual({
+      chosen: { saved: "hello", version: null }, asked: { choice: true, reason: "combine" }, again: true,
+      server: "[P1]\nhello", taken: 0,
+    });
+  });
+
+  test("a line the person took out with the socket down, which another writer takes out and puts back meanwhile: the next session asks, and the line put back stays", async () => {
+    const f = await alone("[P1]\nhello", "[P1]\nhello", "[P1]\nhello");
+    f.authority.lose(f.socket);
+    f.socket.drop();
+    f.view.dispatch({ changes: { from: 0, to: 5 } }); await micro();
+    f.authority.take("hello");
+    f.authority.take("[P1]\nhello");
+    const next = await retaken(f.authority, f.view);
+
+    expect({ asks: next.firstAttachChoicePending(), server: f.authority.text.toString(), tab: writer().content }).toEqual({
+      asks: true, server: "[P1]\nhello", tab: "hello",
     });
   });
 });
