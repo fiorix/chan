@@ -41,6 +41,7 @@ import {
   DOC_SAVE_SENTENCES,
   enterPaneMode,
   flagExternalChange,
+  forceReloadFromDisk,
   isDocAttached,
   isClassicSaveRunning,
   isDocSavePaused,
@@ -408,6 +409,46 @@ describe("attach", () => {
     // The overwrite never landed: the tab names the base it held before it.
     expect(tab.saved).toBe("hello");
     expect(view.state.doc.toString()).toBe("hello!");
+    cleanup();
+  });
+
+  // The Overwrite's push is sent and its socket lost before the echo; the
+  // redial's snapshot already holds the Overwrite, so the attach builds no
+  // edit and nothing is left for an echo to confirm. The tab names the
+  // server's text and version from there: it reads saved, a peer's edit and
+  // its flush keep it so, and Reload from disk names that version, where it
+  // would otherwise go on naming the base it held before the Overwrite.
+  test("an Overwrite confirmed by the redial's snapshot, not its echo: the tab names the server's text and version, and a Reload names it", async () => {
+    vi.useFakeTimers();
+    const tab = fileTab({ content: "hello!", saved: "hello" });
+    resetLayout([tab]);
+    const live = readTab(tab.id)!;
+    const { session, sock, cleanup } = await attached(live, "hello there");
+    expect(session.chooseFirstAttach("overwrite")).toBe(true);
+    await flushMicro();
+    const pushed = sock.frames("push").length;
+    sock.drop();
+    await vi.advanceTimersByTimeAsync(500);
+    const back = lastSocket();
+    back.open();
+    hello(back);
+    back.frame(snap("hello!", 1));
+    back.frame({ type: "flush", dirty: false, mtime_ns: MTIME });
+    back.frame({ type: "updates", version: 1, updates: [{ clientID: "peer-1", changes: changesJSON(6, 6, 6, "?") }] });
+    back.frame({ type: "flush", dirty: false, mtime_ns: MTIME });
+    await flushMicro();
+    const named = { content: live.content, saved: live.saved, version: live.authorityVersion ?? null, dirty: isDirty(live) };
+    const resolve = vi.spyOn(api, "resolveSessionConflict").mockRejectedValue(new Error("offline"));
+    const reloading = forceReloadFromDisk(live.id);
+    await vi.advanceTimersByTimeAsync(0);
+    if (confirmState.open) resolveConfirm(true);
+    await reloading;
+
+    expect({ pushed, named, sent: resolve.mock.calls.map((call) => call[2]) }).toEqual({
+      pushed: 1,
+      named: { content: "hello!?", saved: "hello!?", version: 2, dirty: false },
+      sent: [expect.objectContaining({ version: 2 })],
+    });
     cleanup();
   });
 

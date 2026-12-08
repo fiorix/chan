@@ -1828,6 +1828,12 @@ export class DocSession {
     this.firstAttachBase = null;
     this.firstAttachMustHold = false;
     this.textBuilt = pending !== null && built ? clientID : null;
+    // An attach that builds no edit leaves nothing for an echo to confirm:
+    // the server's text is the tab's, an Overwrite's included where the
+    // snapshot already holds it (its push landed and its socket was lost
+    // before the echo), so the tab names that text from here and not the
+    // base it held before the Overwrite.
+    if (this.textBuilt === null) this.overwriteHeldBase = null;
     // An editor carries the tab's text at the shadow from here.
     this.stampShadow();
     this.tab.diskConflicted = this.shadowConflicted;
