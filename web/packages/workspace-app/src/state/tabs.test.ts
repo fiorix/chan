@@ -93,6 +93,9 @@ import {
   resolveTerminalMetadataRename,
   reopenClosedTab,
   rekeyTabsForRename,
+  localEditsForTests,
+  noteLocalEdit,
+  renamesFollowedForTests,
   reorderTab,
   reloadConflictedTab,
   restoreLayout,
@@ -3102,6 +3105,25 @@ describe("Hybrid side flip", () => {
     expect(paneActiveTabId(live, "b")).toBe("a2");
     expect(activeTabInPane(live)?.id).toBe("a2");
     expect(moveActiveTabToSide("b")).toBe(false);
+  });
+
+  // A closed tab pushed out of the recently-closed stack (20 deep) is not
+  // coming back under its id: the counts the page kept for it by id go.
+  test("a closed tab pushed out of the recently-closed stack takes its edit and rename counts with it", async () => {
+    const tabs = [fileTab({ id: "first", path: "notes/first.md" }),
+      ...Array.from({ length: 20 }, (_, i) => fileTab({ id: `later-${i}`, path: `notes/later-${i}.md` }))];
+    const seed = resetLayout(tabs);
+    noteLocalEdit("first");
+    rekeyTabsForRename("notes/first.md", "notes/renamed.md");
+    const counts = () => ({ edits: localEditsForTests("first"), renames: renamesFollowedForTests("first") });
+    const counted = counts();
+    await closeTab(seed.id, "first", { force: true });
+    const closed = counts();
+    for (let i = 0; i < 20; i += 1) await closeTab(seed.id, `later-${i}`, { force: true });
+
+    expect({ counted, closed, pushedOut: counts() }).toEqual({
+      counted: { edits: 1, renames: 1 }, closed: { edits: 1, renames: 1 }, pushedOut: { edits: 0, renames: 0 },
+    });
   });
 
   test("reopenClosedTab restores the side the tab was closed from", async () => {

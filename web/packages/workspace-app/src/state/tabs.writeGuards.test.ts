@@ -1040,17 +1040,18 @@ describe("a classic write that holds no token creates only, missing or not", () 
   test.each([
     ["Save here", () => saveMissingTabHere(TAB)],
     ["a close's save", () => closeTab("pane-test", TAB)],
-  ] as const)("a missing sibling the tab's %s mirrors into: its next save meets the file another program wrote as the write conflict, not replaced", async (_how, save) => {
+  ] as const)("a missing sibling of the file the tab's %s writes keeps its own text, unsaved: its next save meets the file another program wrote as the write conflict, not replaced", async (_how, save) => {
     resetLayout([missingTab({ savedMtime: null, savedMtimeNs: null }), missingSibling()]);
     await save();
     const sibling = readTab(SIBLING)!;
-    const mirrored = { content: sibling.content, missing: sibling.fileMissing, token: sibling.savedMtimeNs ?? null };
+    const mirrored = { content: sibling.content, missing: sibling.fileMissing, token: sibling.savedMtimeNs ?? null,
+      unsaved: sibling.unresolvedLiveSave === true };
     file = { text: "theirs", token: "300" };
     sibling.content = `${TYPED}, and the sibling's`;
     await saveTab(sibling);
 
     expect({ mirrored, put: puts.at(-1), file: file?.text, prompt: prompt() }).toEqual({
-      mirrored: { content: TYPED, missing: null, token: null },
+      mirrored: { content: "old", missing: null, token: null, unsaved: true },
       put: { token: null, base: null, ifAbsent: "1", body: `${TYPED}, and the sibling's` },
       file: "theirs",
       prompt: { open: true, tab: SIBLING, current: "300" },

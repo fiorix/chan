@@ -18,11 +18,14 @@ import {
   attemptInPlaceReopen,
   beginMissingFileReopen,
   cancelMissingFileCheck,
+  closeFileTabAfterMove,
   forceReloadFromDisk,
   holdsUnsavedText,
   layout,
   openInPane,
   reconcileLayout,
+  reloadChangedOnDisk,
+  saveTab,
   scheduleMissingFileCheck,
   type FileTab,
 } from "./tabs.svelte";
@@ -203,5 +206,65 @@ describe("a layout from another window keeps a tab that holds text that may be i
     reconcileLayout({ k: "l", t: [] } as Parameters<typeof reconcileLayout>[0]);
 
     expect(readTab(TAB) ?? null).toBeNull();
+  });
+});
+
+describe("every other path keeps text that may be the tab's only copy", () => {
+  const DRAFT = draftClientPath({ path: "untitled/draft.md", draft_id: "v1:gone" });
+
+  // The target window of a move to another window reads the path, where no
+  // file is: the tab stays in this window with its text.
+  test.each([
+    ["a missing file's tab that reads saved", () => missingTab()],
+    ["a gone draft's tab that reads saved", () => missingTab({ path: DRAFT, fileMissing: { path: DRAFT, fragment: null } })],
+  ] as const)("%s, moved to another window, stays in this one", async (_what, tab) => {
+    resetLayout([tab()]);
+    await closeFileTabAfterMove(layout.activePaneId, TAB);
+
+    expect({ kept: readTab(TAB)?.content ?? null, said: notes.some((n) => n.includes("stays in this window")) }).toEqual({
+      kept: "mine", said: true,
+    });
+  });
+
+  // Another tab of the path writes the file with other text: the missing
+  // tab's text is not replaced by that save. The file is back under it, so
+  // the tab is no longer missing it, and reads unsaved.
+  test("a missing file's tab keeps its text, unsaved, when another tab of the path saves other text", async () => {
+    resetLayout([missingTab(), fileTab({ id: "saver", path: PATH, mode: "source", content: "recreated", saved: "" })]);
+    vi.spyOn(api, "write").mockResolvedValue({ mtime: 3, mtime_ns: "3000000000" });
+    await saveTab(readTab("saver")!);
+
+    expect({ ...reads(), unsaved: holdsUnsavedText(readTab(TAB)!), saver: readTab("saver")?.saved }).toEqual({
+      path: PATH, content: "mine", missing: false, unsaved: true, saver: "recreated",
+    });
+  });
+
+  // The changed-on-disk banner's Reload over unsaved text where the file is
+  // there asks before it replaces that text, and a no reads nothing.
+  test("the changed-on-disk banner's Reload over unsaved text asks first, and a no keeps the text", async () => {
+    resetLayout([fileTab({ id: TAB, path: PATH, mode: "source", content: "mine", saved: "base", savedMtime: 1,
+      savedMtimeNs: "1000000000", externalChange: true })]);
+    const stream = vi.spyOn(api, "readStream").mockResolvedValue(served(PATH, "disk-text"));
+    const reloading = reloadChangedOnDisk(TAB);
+    await vi.waitFor(() => expect(confirmState.open).toBe(true));
+    const asked = confirmState.title;
+    resolveConfirm(false);
+    await reloading;
+
+    expect({ asked, ...reads(), reads: stream.mock.calls.length }).toEqual({
+      asked: "Reload from disk?", path: PATH, content: "mine", missing: false, reads: 0,
+    });
+  });
+
+  // A tab closed while Re-open asked has nothing left to re-open: the answer
+  // says there is nothing more to do, so no pick follows for it.
+  test("Re-open of a tab closed while it was asked is over", async () => {
+    resetLayout([missingTab()]);
+    const reopening = attemptInPlaceReopen(TAB);
+    await vi.waitFor(() => expect(confirmState.open).toBe(true));
+    resetLayout([]);
+    resolveConfirm(true);
+
+    expect(await reopening).toBe(true);
   });
 });

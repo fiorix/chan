@@ -94,10 +94,12 @@
     isDirty,
     holdsGoneDraftText,
     holdsMissingFileText,
+    holdsOnlyCopyText,
     holdsUnsavedText,
     openFind,
     overwriteDiskConflict,
     panesHaveSides,
+    reloadChangedOnDisk,
     reloadTabFromDisk,
     setMode,
     clearTabCaretCommand,
@@ -1257,12 +1259,13 @@
     // resolved. If the file is genuinely gone, fall through to
     // the FB-navigation flow so the user can pick the moved file
     // manually.
-    // It asks first where the tab's text may be its only copy, and a false
-    // answer means the person agreed and the file is still gone: the pick
-    // that follows replaces the text with that answer.
+    // A tab whose text may be its only copy is asked first, and a false
+    // answer then means the person agreed; one that holds none is asked
+    // nothing, so its pick asks if the tab holds such text by then.
+    const asked = holdsOnlyCopyText(tab);
     if (await attemptInPlaceReopen(tab.id)) return;
     const parent = parentDir(tab.path);
-    beginMissingFileReopen(tab.id, "pick", true);
+    beginMissingFileReopen(tab.id, "pick", asked);
     revealPathInBrowser(parent || tab.path, { inspectorOpen: true });
     ui.status = MISSING_FILE_REOPEN_STATUS;
   }
@@ -1440,7 +1443,7 @@
       <button
         type="button"
         class="recovery-banner-btn recovery-banner-restore"
-        onclick={() => void reloadTabFromDisk(tab.id)}
+        onclick={() => void reloadChangedOnDisk(tab.id)}
       >
         Reload
       </button>

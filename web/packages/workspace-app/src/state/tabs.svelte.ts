@@ -1689,8 +1689,18 @@ function rememberClosedTab(
     readFailed: tab.kind === "file" && tabLoadFailures.has(tab.id),
   });
   if (recentlyClosedTabs.length > CLOSED_TAB_LIMIT) {
-    recentlyClosedTabs.splice(0, recentlyClosedTabs.length - CLOSED_TAB_LIMIT);
+    const evicted = recentlyClosedTabs.splice(0, recentlyClosedTabs.length - CLOSED_TAB_LIMIT);
+    for (const entry of evicted) forgetClosedTab(entry.tab.id);
   }
+}
+
+/// A closed tab that leaves the recently-closed stack is not coming back
+/// under its id, unless it is open again or still in the stack: what the
+/// page counted for it by id goes (`localEdits`, `renameCounts`).
+function forgetClosedTab(tabId: string): void {
+  if (tabIdExists(tabId) || recentlyClosedTabs.some((entry) => entry.tab.id === tabId)) return;
+  localEdits.delete(tabId);
+  renameCounts.delete(tabId);
 }
 
 /// Reopen the tab closed last, where it was. Refused while Hybrid Nav is up,
@@ -8613,6 +8623,16 @@ function mirrorToSiblings(path: string, content: string, originId: string): void
       if (sib.loading) continue;
       // Honor an unsaved buffer in the sibling; don't clobber.
       if (holdsUnsavedText(sib)) continue;
+      // A sibling whose file was gone holds text that may be its only copy.
+      // Where this save wrote other text, the file is back under that text:
+      // the sibling keeps it, no longer missing the file and marked unsaved
+      // (`fileBackUnderText`), so its save meets this file as the conflict.
+      if ((holdsMissingFileText(sib) || holdsGoneDraftText(sib)) && sib.content !== content) {
+        sib.fileMissing = null;
+        sib.error = null;
+        withholdLiveSave(sib, FILE_BACK_REASON);
+        continue;
+      }
       // Attached siblings get their sync as authority updates; a mirror
       // write here would fork them from their confirmed shadow.
       if (isDocAttached(sib)) continue;
@@ -9751,6 +9771,12 @@ export async function closeFileTabAfterMove(
     notify(`${namedSaveError(tab, "it is still loading from disk")} It stays in this window.`);
     return;
   }
+  // A missing file's text, or a gone draft's, may be the tab's only copy, and
+  // the target window reads the path, where no file is: the tab stays here.
+  if (tab.kind === "file" && (holdsMissingFileText(tab) || holdsGoneDraftText(tab))) {
+    notify(`${tabLabel(tab)} may hold the only copy of its text, whose file is gone. It stays in this window.`);
+    return;
+  }
   if (tab.kind === "file" && isDirty(tab)) {
     try {
       await performSave(tab);
@@ -10713,10 +10739,26 @@ export async function saveTab(t: Tab): Promise<void> {
 /// tab went with. A load's error stays: a tab whose read failed holds none of
 /// the file, and reads as failed until a load gives it the file's text.
 /// No-op if no tab matches.
+///
+/// The page's own move marks nothing missing while it is on its way
+/// (`leavesByOwnMove`), so a tab still missing its file at the answer was
+/// missing it before the move, and the file the move brought is another
+/// program's. Where the tab holds text that may be its only copy, that text
+/// is kept unsaved, as a load that finds a file back under it keeps it
+/// (`fileBackUnderText`): a save meets the file as the write conflict, a
+/// session that takes the tab asks, and a close asks.
 export function clearMovedTabMissing(tabId: string): void {
   const found = findFileTabById(tabId);
-  if (found?.tab.fileMissing) found.tab.fileMissing = null;
+  if (!found?.tab.fileMissing) return;
+  const t = found.tab;
+  const onlyCopy = holdsOnlyCopyText(t);
+  t.fileMissing = null;
+  if (onlyCopy) withholdLiveSave(t, MOVED_UNDER_TEXT_REASON);
 }
+
+/// What the save line says of a tab missing its file that a move took to the
+/// file it brought.
+const MOVED_UNDER_TEXT_REASON = "the file the move brought here may hold other text; a save meets it as a conflict";
 
 export function markTabFileMissing(tabId: string): void {
   const found = findFileTabById(tabId);
@@ -10976,6 +11018,11 @@ function renamesFollowed(tabId: string): number {
   return renameCounts.get(tabId) ?? 0;
 }
 
+/// Test seam: the renames counted for `tabId`.
+export function renamesFollowedForTests(tabId: string): number {
+  return renamesFollowed(tabId);
+}
+
 /// Whether a read of `path`, asked for the tab with `tabId` when it had
 /// followed `renames` renames, that found no file there says the tab's file
 /// is gone. It says so only of the file the tab was at when it was asked: a
@@ -11088,8 +11135,9 @@ export async function attemptInPlaceReopen(
   tabId: string,
 ): Promise<boolean> {
   if (!(await askReopenOverText(tabId))) return true;
+  // A tab closed while it was asked has nothing left to re-open.
   const found = findFileTabById(tabId);
-  if (!found) return false;
+  if (!found) return true;
   const path = found.tab.path;
   found.tab.loading = true;
   const ended = await loadTabContent(tabId, path, undefined, undefined, true);
@@ -11267,6 +11315,23 @@ export function applyFsWritable(tabId: string, writable: boolean): void {
 export async function reloadTabFromDisk(tabId: string): Promise<void> {
   const found = findFileTabById(tabId);
   if (!found) return;
+  await loadTabContent(found.tab.id, found.tab.path);
+}
+
+/// The changed-on-disk banner's Reload. Its load would install the file's
+/// text over unsaved text where the file is there, so the person is asked
+/// first, as Reload from disk asks (`forceReloadFromDisk`). A missing file's
+/// text is kept by the load itself (`fileBackUnderText`).
+export async function reloadChangedOnDisk(tabId: string): Promise<void> {
+  const before = findFileTabById(tabId);
+  if (!before) return;
+  flushTabEdits([before.tab]);
+  const found = findFileTabById(tabId);
+  if (!found) return;
+  if (found.tab.fileMissing === null && holdsUnsavedText(found.tab)) {
+    await forceReloadFromDisk(tabId);
+    return;
+  }
   await loadTabContent(found.tab.id, found.tab.path);
 }
 

@@ -17,6 +17,7 @@ import { installDemoWorkspace, uninstallDemoWorkspace } from "../demo/install";
 import { trackTimers, type TimerTrack } from "../demo/timers";
 import { dismissStatus, refreshWorkspace, ui, setTransientStatus } from "../state/store.svelte";
 import { layout, openInPane, MISSING_FILE_REOPEN_STATUS, type FileTab, type FileMissingState, type LeafNode } from "../state/tabs.svelte";
+import { confirmState, resolveConfirm } from "../state/confirm.svelte";
 
 class TestResizeObserver {
   observe() {}
@@ -122,6 +123,28 @@ function paneFileTabs(): Array<{ id: string; path: string; missing: boolean }> {
     .filter((t): t is FileTab => t.kind === "file")
     .map((t) => ({ id: t.id, path: t.path, missing: t.fileMissing !== null }));
 }
+
+// A Re-open of a tab that holds no text asks nothing, so the pick it arms
+// carries no answer: text the tab takes before the pick (a recovery copy's
+// Restore) is asked about before the picked file replaces it.
+test("a Re-open asked nothing arms no consent: text the tab takes before the pick is asked about", async () => {
+  const target = await hostMissingTab({ path: "notes/moved.md", fragment: null });
+  button(target, "Re-open").click();
+  await settle();
+  const t = (layout.nodes[PANE] as LeafNode).tabs[0] as FileTab;
+  t.content = "restored";
+  await settle();
+  const opening = openInPane(PANE, NEXT);
+  await settle();
+  const asked = { open: confirmState.open, title: confirmState.title };
+  if (confirmState.open) resolveConfirm(false);
+  await opening;
+  await settle();
+
+  expect({ asked, tabs: paneFileTabs(), text: ((layout.nodes[PANE] as LeafNode).tabs[0] as FileTab).content }).toEqual({
+    asked: { open: true, title: "Re-open?" }, tabs: [{ id: "moved-tab", path: "notes/moved.md", missing: true }], text: "restored",
+  });
+});
 
 describe("a re-open the user leaves", () => {
   test("a pick whose instruction was dismissed opens the next file beside the missing tab", async () => {

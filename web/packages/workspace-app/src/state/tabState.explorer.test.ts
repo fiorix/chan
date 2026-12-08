@@ -116,7 +116,7 @@ import {
   closeFileTabAfterMove, closeTab, commitPaneMode, conflictDialog, dismissConflict, enterPaneMode, flagExternalChange, forceReloadFromDisk, isDirty,
   isDocSavePaused, layout, moveTab, openInPane, overwriteConflictedTab, overwriteDiskConflict, ownMoveIsOut, paneMode, paneModeSplit,
   paneModeSwapWith, reconcileLayout,
-  rekeyTabsForRename, reloadConflictedTab, reloadTabFromDisk, saveMissingTabHere, saveTab, scheduleMissingFileCheck, setMode, splitPane,
+  rekeyTabsForRename, reloadChangedOnDisk, reloadConflictedTab, saveMissingTabHere, saveTab, scheduleMissingFileCheck, setMode, splitPane,
   tabsForPath, type FileTab, type LeafNode,
 } from "./tabs.svelte";
 
@@ -1092,7 +1092,7 @@ const EVENTS: Record<string, Event> = {
   bannerReload: { on: () => live()?.externalChange === true, act: () => {
     if (paneMode.active) w.hiddenUi = true;
     released();
-    quiet(reloadTabFromDisk(w.tabId));
+    quiet(reloadChangedOnDisk(w.tabId));
   } },
   enter: { weight: 2, on: () => !paneMode.active && live() !== undefined, act: () => enterPaneMode() },
   escape: { weight: 2, on: () => paneMode.active, act: () => cancelPaneMode() },

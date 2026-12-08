@@ -308,6 +308,26 @@ describe("a move's answer ends a word that the file went, and not a load's failu
 
     expect({ path: t.path, missing: t.fileMissing, error: t.error, text: t.content }).toEqual({ path: landed, missing: null, error: null, text: "hello" });
   });
+
+  // The page's own move marks nothing missing while it is on its way, so a
+  // tab still missing its file at the answer was missing it before: the file
+  // the move brought is another program's, and the tab's text, which may be
+  // its only copy, is kept unsaved, so a session or a save meets that file
+  // as the conflict. A tab that holds no text has nothing to keep.
+  test.each(MOVES)("%s: a tab missing its file before the move keeps its text unsaved at the new path, and one holding none is clean", async (_what, landed, move) => {
+    resetLayout([fileTab({ id: "doc", path: "notes/a.md", content: "mine", saved: "mine", fileMissing: { path: "notes/a.md", fragment: null } }),
+      fileTab({ id: "empty", path: "notes/a.md", content: "", saved: "", fileMissing: { path: "notes/a.md", fragment: null } })]);
+    await move();
+    const at = (id: string) => {
+      const t = readTab(id)!;
+      return { path: t.path, missing: t.fileMissing, text: t.content, unsaved: t.unresolvedLiveSave === true };
+    };
+
+    expect({ doc: at("doc"), empty: at("empty") }).toEqual({
+      doc: { path: landed, missing: null, text: "mine", unsaved: true },
+      empty: { path: landed, missing: null, text: "", unsaved: false },
+    });
+  });
 });
 
 test("transient expiry preserves bare replacement text", async () => {
