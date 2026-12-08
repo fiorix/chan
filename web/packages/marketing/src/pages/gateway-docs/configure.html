@@ -19,6 +19,7 @@ sudo chan/packaging/gateway/scripts/configure.sh</b></code>
         <tr><td>This proxy node origin</td><td>Enter, for <code>https://p1.proxy.example.com</code></td></tr>
         <tr><td>WireGuard ingresses</td><td>Enter, which leaves WireGuard enrollment off. <a href="/gateway/wireguard/">WireGuard</a> turns it on later.</td></tr>
         <tr><td>GitHub OAuth Client ID and Client Secret</td><td>From the OAuth app. Enter skips Google and GitLab.</td></tr>
+        <tr><td>OpenID Connect issuer URL</td><td>Enter skips it. With an issuer, the client ID, the client secret and the sign-in button label from <a href="/gateway/plan/#oauth">Plan</a>.</td></tr>
       </tbody>
     </table>
   </div>
@@ -30,11 +31,25 @@ sudo chan/packaging/gateway/scripts/configure.sh</b></code>
       <li>With the WireGuard agent's package installed, the script also asks <strong>Kernel WireGuard interface for the agent</strong>, <code>wg0</code> by default.</li>
       <li>It ends by printing each provider's callback URL and the names that need DNS records and certificates, to check against <a href="/gateway/plan/">Plan</a>.</li>
       <li>Every run asks every question again, generates new credentials and signing keys, and replaces each file whole, keeping the old one beside it as <code>&lt;file&gt;.bak.&lt;date&gt;-&lt;time&gt;</code>, readable by root only. On a running gateway, edit the files instead.</li>
-      <li>The one value a run takes from the files it replaces is the default answer to the WireGuard address pool question.</li>
+      <li>The values a run takes from the files it replaces are the default answer to the WireGuard address pool question, the default answers to the four OpenID Connect questions (Enter keeps the client secret without showing it, and <code>-</code> at the issuer question turns OpenID Connect off), and the <code>SSL_CERT_FILE</code> and <code>SSL_CERT_DIR</code> lines of <code>identity.env</code>.</li>
+      <li>An OpenID Connect answer missing one of the four values, or breaking a rule identity applies at start, stops the script; its message names the value and never prints one.</li>
       <li>On a rerun, stop <code>chan-gateway-identity</code> and <code>chan-gateway-profile</code> before restarting the schema unit, as the script's closing lines say.</li>
       <li>An existing env file the script cannot read stops it before the first question.</li>
     </ul>
   </details>
+</section>
+
+<section class="manual-block" id="private-ca">
+  <h2><a class="heading-anchor" href="#private-ca">An issuer under a private CA</a></h2>
+  <p>identity trusts an OpenID Connect issuer's certificate through the server's system store, or a PEM bundle it names, beside the public roots it carries. If your issuer's certificate comes from your organization's own CA, add that CA to the system store and restart identity:</p>
+  <div class="command-copy multiline" data-copy-block>
+    <code><span>$</span><b data-copy-value>sudo cp example-ca.crt /usr/local/share/ca-certificates/
+sudo update-ca-certificates
+sudo systemctl restart chan-gateway-identity</b></code>
+    {{copyButton}}
+  </div>
+  <p>Or add <code>SSL_CERT_FILE=/etc/chan-gateway/issuer-ca.pem</code>, a bundle that holds the CA, to <code>identity.env</code> and restart identity; a rerun of the setup script keeps that line. The bundle then replaces the system store, public CAs still verify through the roots identity carries, and the <code>chan-gateway-identity</code> user must be able to read it.</p>
+  <p>Until identity trusts the certificate, sign-in through the issuer on your self-hosted gateway is unavailable, and identity's log names a failed TLS handshake.</p>
 </section>
 
 <section class="manual-block" id="files">
@@ -74,6 +89,18 @@ sudo systemctl enable --now chan-gateway-profile chan-gateway-identity \
   <div class="command-copy" data-copy-block><code><span>$</span><b data-copy-value>curl -s -o /dev/null -w '%{http_code}\n' -H 'Host: proxy.example.com' http://127.0.0.1:7002/readyz</b></code>{{copyButton}}</div>
   <pre class="sample-output"><code>200</code></pre>
   <p>It answers <code>503</code> until it is ready, and <code>404</code> to any other host name.</p>
+  <p>With an OpenID Connect issuer, ask identity to start an OAuth2 sign-in. Once it has read the issuer's discovery document it answers <code>303</code>, to the issuer's authorization endpoint:</p>
+  <div class="command-copy" data-copy-block><code><span>$</span><b data-copy-value>curl -s -o /dev/null -w '%{http_code} %{redirect_url}\n' http://127.0.0.1:7000/auth/oidc</b></code>{{copyButton}}</div>
+  <pre class="sample-output"><code>303 https://sso.example.com/authorize?response_type=code&amp;...</code></pre>
+  <p>A <code>503</code> means it could not read discovery, and its log says why. <code>/healthz</code> does not show this, because identity contacts the issuer only when someone signs in through it.</p>
+  <details class="doc-details">
+    <summary>OpenID Connect limits</summary>
+    <ul>
+      <li>The issuer URL must match the <code>issuer</code> of its discovery document byte for byte, trailing slash included. Every linked account stores it, so changing its spelling, even to an equivalent URL, cuts every existing link.</li>
+      <li>A wrong client secret shows only at the first OAuth2 sign-in through the issuer, as <code>oidc token request refused</code> in identity's log with the status and error code the issuer answered, such as <code>status=401</code> and <code>error=invalid_client</code>.</li>
+      <li>identity reads the client secret once, at start. To rotate it, have the issuer accept the old and the new secret until identity restarts with the new one.</li>
+    </ul>
+  </details>
 </section>
 
 <section class="manual-block" id="next">

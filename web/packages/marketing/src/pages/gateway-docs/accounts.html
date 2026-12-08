@@ -47,6 +47,7 @@ chan-gateway-admin flag grant share_workspaces you@example.com</b></code>
     <summary>Details and limits</summary>
     <ul>
       <li>A refused sign-in still creates the account, so a grant by email also works once the person has tried to sign in.</li>
+      <li>Through an OpenID Connect issuer, a person reaches an account by email only when the issuer marks that email verified. Without a verified email, a first sign-in is refused and creates no account.</li>
       <li>identity enforces only <code>oauth_login</code>. <code>share_workspaces</code> shows or hides the Devservers tab and nothing more.</li>
       <li>A block revokes every token of the account and refuses its sign-ins. <code>user unblock</code> lets it sign in again; its tokens stay revoked.</li>
       <li>An account is found by its uuid, its email, or its username, tried in that order.</li>

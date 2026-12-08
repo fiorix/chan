@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "OAuth2 sign-in + session for the gateway identity origin gw.<domain>. Calls profile-service over HTTP."
+description = "OAuth2 and OpenID Connect sign-in + session for the gateway identity origin gw.<domain>. Calls profile-service over HTTP."
 
 [features]
 test-util = []
@@ -73,7 +73,8 @@ copyright = "2026, fiorix <fiorix@gmail.com>"
 license-file = ["../../LICENSE", "0"]
 extended-description = """\
 Public-facing OAuth2 sign-in service for the chan-gateway suite.
-Runs the GitHub / Google / GitLab auth-code + PKCE flows, maintains
+Runs the GitHub / Google / GitLab auth-code + PKCE flows, and OpenID
+Connect sign-in through one issuer the operator configures, maintains
 Postgres-backed sessions, and serves an embedded Svelte SPA at
 gw.<domain> where users manage their devserver URLs. Calls
 chan-gateway-profile over HTTP. Single static binary (frontend baked

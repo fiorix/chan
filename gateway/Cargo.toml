@@ -11,7 +11,8 @@
 #                  publicly.
 #
 #   - identity     public-facing service at gw.{domain}. OAuth2
-#                  sign-in (GitHub / Google / GitLab) with PKCE,
+#                  sign-in (GitHub / Google / GitLab, and one OpenID
+#                  Connect issuer the operator names) with PKCE,
 #                  Postgres-backed sessions, personal access tokens,
 #                  the embedded Svelte dashboard SPA, and the
 #                  devserver-gate entry-credential mint. Owns only its

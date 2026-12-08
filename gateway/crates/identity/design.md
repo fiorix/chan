@@ -1,10 +1,10 @@
 # identity-service design
 
-identity is the public sign-in surface of the gateway and its only user-facing UI. It runs OAuth2 sign-in with PKCE against GitHub, Google and GitLab, holds the one browser session cookie in the suite, mints and validates personal access tokens, serves the account SPA, and mints the short-lived entry credential that hands a signed-in user off to a devserver's exact proxy origin. This document covers its boundaries, flows, invariants and the reasons behind them. How to run it and its exact route and configuration catalogs live in [README.md](README.md).
+identity is the public sign-in surface of the gateway and its only user-facing UI. It runs OAuth2 sign-in with PKCE against GitHub, Google and GitLab, and OpenID Connect sign-in against one issuer the operator chooses, holds the one browser session cookie in the suite, mints and validates personal access tokens, serves the account SPA, and mints the short-lived entry credential that hands a signed-in user off to a devserver's exact proxy origin. This document covers its boundaries, flows, invariants and the reasons behind them. How to run it and its exact route and configuration catalogs live in [README.md](README.md).
 
 ## Where it sits
 
-Callers: browsers (the SPA, OAuth callbacks, share landings), chan-desktop and the Chan mobile app (discovery, authorize, roster, entry, token self-revoke), devserver-proxy (PAT validation and admission leases on the internal listener), and the admin CLI (the operator admin tree). Callees: the OAuth providers, profile-service for every user, grant, flag and policy question, and devserver-control for live-tunnel reads and for tunnel kills and session revocations.
+Callers: browsers (the SPA, OAuth callbacks, share landings), chan-desktop and the Chan mobile app (discovery, authorize, roster, entry, token self-revoke), devserver-proxy (PAT validation and admission leases on the internal listener), and the admin CLI (the operator admin tree). Callees: the OAuth providers and the configured OpenID Connect issuer, profile-service for every user, grant, flag and policy question, and devserver-control for live-tunnel reads and for tunnel kills and session revocations.
 
 identity owns only its own auth artifacts: the `tower_sessions` rows, the `identity_session_index` and the `api_tokens` tables. It does not own user data. The canonical user record, identities and audit live in profile-service and are reached over HTTP; because identity and profile share one Postgres, the PAT queries join the shared `users` table directly. identity never applies schema changes at serve time; migrations are the dedicated `CHAN_GATEWAY_MIGRATIONS=only` step, run by the same binary under the database-owner credential.
 
@@ -63,6 +63,44 @@ sequenceDiagram
 The callback consumes `pending_oauth` on first read, so a reloaded callback is a bad request, not a fresh flow. The constant-time state comparison runs before the plain provider comparison so timing on the provider field cannot oracle the session's expected provider. A blocked user is refused with an audit row. A user whose `oauth_login` flag resolves false is refused before the session id rotates, so a denied callback never carries an authenticated session; the SPA reads the `denied` marker and explains that sign-in is closed. The optional `return_to` is accepted only as one same-origin, origin-relative path and is consumed exactly once.
 
 After the upsert, identity asks profile to claim pending grants for the user's primary email and the provider's email. The claim is best-effort: a failure logs and continues so an unhealthy profile call does not block sign-in.
+
+The request span the public router opens records an OAuth callback's path alone: its query carries the authorization code and the state.
+
+### OpenID Connect sign-in
+
+The `oidc` provider signs people in through one issuer the operator names with `OIDC_ISSUER`, such as Keycloak, Authentik, Dex or an organization's own sign-in service. It runs the same route pair and the same callback as the fixed providers; what differs is how it learns the issuer's endpoints and how it trusts the answer.
+
+```mermaid
+sequenceDiagram
+    participant B as Browser
+    participant I as identity
+    participant O as OpenID Connect issuer
+
+    B->>I: GET /auth/oidc
+    Note over I: discovery from cache, or fetched once<br/>(503 while none is usable)
+    Note over I: PKCE S256 + state + fresh nonce<br/>stash pending_oauth
+    I-->>B: 303 to authorization_endpoint
+    B->>O: sign in
+    O-->>B: redirect /auth/oidc/callback?code&state
+    B->>I: GET /auth/oidc/callback
+    I->>O: POST token_endpoint (code, verifier, client credentials)
+    O-->>I: id_token (+ access_token)
+    Note over I: verify the JWS against the issuer's key set<br/>then iss, aud, azp, exp, iat, nbf, nonce, sub
+    opt the ID token carries no email
+        I->>O: GET userinfo_endpoint (Bearer access_token)
+    end
+    Note over I: then the common callback:<br/>upsert, gates, session
+```
+
+*OpenID Connect sign-in: discovery decides the endpoints, the ID token is verified locally, and userinfo is asked only for a missing email.*
+
+- **Discovery.** The issuer, with one trailing `/` removed, plus `/.well-known/openid-configuration`, fetched on the first sign-in and never at startup, so an unreachable issuer never stops identity. The document's `issuer` must equal `OIDC_ISSUER` byte for byte, and every endpoint must be https. Client authentication is Basic unless the document lists only `client_secret_post`; a document listing neither is unusable. A copy serves for an hour, then keeps serving while one background task fetches the next; fetches are single-flight behind their own lock, off the read path. After a failed fetch with no copy to serve, `/auth/oidc` answers 503 at once for 10 s.
+- **Keys.** The key set is fetched when a token first needs it and dropped with the discovery copy that named it. It is parsed leniently, skipping entries it cannot use, and a key is chosen by `kid`, type and curve for the token's algorithm, `use`, `key_ops` and `alg`; exactly one must match. A token whose key is missing triggers one more fetch, unless the set was fetched for this same token or a fetch was attempted in the last 60 s.
+- **The ID token.** RS256, ES256 or EdDSA only, verified on ring; a `crit` header refuses, and keys named in the header (`jku`, `jwk`, `x5u`, `x5c`) are never read. `iss` equals the configured issuer, `aud` holds the client id, `azp` equals it when there are several audiences or when present, `exp` is in the future with no leeway, `iat` and `nbf` are at most 60 s ahead, the nonce matches the session's at constant time, and `sub` is 1 to 255 bytes. Header and claims are typed, so a repeated key refuses.
+- **Userinfo.** Asked only when the ID token has no email and discovery advertises the endpoint; its `sub` must match, and its email and `email_verified` are read together. A signed userinfo answer is refused.
+- **Mapping.** The provider subject is the raw issuer, one space, then `sub`, so a gateway that changes issuer never matches another issuer's people by subject. The email goes to profile only when `email_verified` is JSON `true`. The display name is `name`, else `preferred_username`; the picture is kept only when https.
+- **The client.** One HTTP client for the four calls, built on chan-tls's client configuration: it trusts the system store (or `SSL_CERT_FILE`) beside the bundled Mozilla roots, so an issuer under a private CA works, and it offers the X25519MLKEM768 hybrid first. It never follows a redirect, bounds each call (2 s to connect, 3 s for discovery, keys and userinfo, 8 s for the token), caps each answer while reading it (64 KiB, 256 KiB for the key set), and bounds the callback's whole exchange at 12 s inside the callback's 15 s. A TLS failure logs apart from a timeout.
+- **Answers and logs.** A token that fails any check answers one fixed 400 and logs a reason code; an issuer error or an overrun answers 502; no usable discovery answers 503. Codes, tokens, the nonce, the client secret and the four variables' values are never logged, and neither is a parse error of the token answer or the claims.
 
 ### Personal access tokens
 
@@ -178,7 +216,9 @@ Every authenticated OAuth session also has a public admin session id mapped to i
 
 ### Pluggable providers, two deliberately absent
 
-A small `Provider` trait (authorize URL, code exchange, user info) backs each provider; adding one is a new file under `providers/` plus wiring in `providers_from_vars`, which `Config::from_env` calls. Microsoft is not wired because tenant admins can mint accounts whose verified email is unverifiable from the outside, and email-based linking would let those accounts attach to existing users. Apple is not wired because its setup friction (signing key, team id, key id, JWT rotation) outweighs the projected share.
+A small `Provider` trait (an authorize request with its PKCE verifier and an optional nonce, a code exchange that returns the user info, an optional button label) backs each provider; adding one is a new file or module under `providers/` plus wiring in `providers_from_vars`, which `Config::from_env` calls. Microsoft is not wired because tenant admins can mint accounts whose verified email is unverifiable from the outside, and email-based linking would let those accounts attach to existing users. Apple is not wired because its setup friction (signing key, team id, key id, JWT rotation) outweighs the projected share.
+
+The generic OpenID Connect provider is a different case from Microsoft: the operator chooses the one issuer, so the operator vouches for every email it marks verified, and those emails attach to existing users the way GitHub's do. An operator who cannot vouch for an issuer's emails should not configure it. One issuer per gateway keeps that trust decision single and visible.
 
 ### Email-based identity linking lives in profile
 
@@ -218,6 +258,7 @@ The proxy's validate bearer, the account caller's session-lookup bearer, the pee
 - The session cookie has no `Domain` attribute and never spans subdomains.
 - Every entry credential states its client, its exact audience and its devserver.
 - Bearer comparisons run at constant time.
+- An OpenID Connect sign-in starts a session only with an ID token verified against the configured issuer's own key set and the nonce its session stored.
 
 ## Error model
 

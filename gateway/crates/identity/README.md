@@ -1,6 +1,6 @@
 # identity-service
 
-Public-facing OAuth2 sign-in service for `gw.{domain}`. Runs the GitHub, Google and GitLab auth-code flow with PKCE, holds the host-only `__Host-id_session` cookie, serves the account SPA (profile, personal access tokens, devserver sharing), answers the desktop and mobile APIs, and mints the short-lived entry credential that hands a user off to a devserver's proxy origin.
+Public-facing OAuth2 sign-in service for `gw.{domain}`. Runs the GitHub, Google and GitLab auth-code flow with PKCE, and OpenID Connect sign-in through one issuer the operator configures, holds the host-only `__Host-id_session` cookie, serves the account SPA (profile, personal access tokens, devserver sharing), answers the desktop and mobile APIs, and mints the short-lived entry credential that hands a user off to a devserver's proxy origin.
 
 This file is the operator and consumer reference: how to build and run it, its configuration and its HTTP surface. Boundaries, flows, invariants and rationale live in [design.md](design.md).
 
@@ -62,7 +62,7 @@ cargo run -p identity
 
 Public origins are set explicitly (`BASE_URL`, `DEVSERVER_PROXY_ORIGIN`, `DEVSERVER_TUNNEL_ORIGIN`); nothing is derived from a base domain. For the full local stack, prefer `packaging/gateway/scripts/dev/setup.sh` plus `packaging/gateway/scripts/dev/run.sh`.
 
-Register a GitHub OAuth app at `https://github.com/settings/developers` with callback `http://127.0.0.1:7000/auth/github/callback`. The other providers follow the same pattern.
+Register a GitHub OAuth app at `https://github.com/settings/developers` with callback `http://127.0.0.1:7000/auth/github/callback`. The other providers follow the same pattern; an OpenID Connect client's redirect URI is `http://127.0.0.1:7000/auth/oidc/callback`.
 
 ## Listeners
 
@@ -95,7 +95,22 @@ Required:
 | `DEVSERVER_ADMISSION_VERIFYING_KEYS` | admission public-key ring              |
 | `DEVSERVER_ENTRY_SIGNING_KEY`        | Ed25519 entry-credential signing key   |
 
-At least one provider's `*_CLIENT_ID` and `*_CLIENT_SECRET` pair is required: `GITHUB_*`, `GOOGLE_*`, `GITLAB_*`. A pair counts only when both values are non-empty after trimming; leaving both unset or empty disables that provider, and setting only one of the two refuses to start with a message that names the empty variable and prints neither value.
+At least one provider is required: a `*_CLIENT_ID` and `*_CLIENT_SECRET` pair (`GITHUB_*`, `GOOGLE_*`, `GITLAB_*`), or the OpenID Connect set below. A pair counts only when both values are non-empty after trimming; leaving both unset or empty disables that provider, and setting only one of the two refuses to start with a message that names the empty variable and prints neither value.
+
+The OpenID Connect provider (`oidc`) signs in through one issuer you choose, alone or beside the others. Its four variables are all set or all unset (empty counts as unset); a partial set refuses to start, naming every missing variable and printing no value.
+
+| Name                 | Purpose                                    |
+|----------------------|--------------------------------------------|
+| `OIDC_ISSUER`        | the issuer, exactly as discovery states it |
+| `OIDC_CLIENT_ID`     | the client registered at the issuer        |
+| `OIDC_CLIENT_SECRET` | that client's secret                       |
+| `OIDC_LABEL`         | the sign-in button's text                  |
+
+`OIDC_ISSUER` is an https URL of at most 512 ASCII bytes with a host, and no whitespace, `@`, backslash, query or fragment. It must match discovery's `issuer` byte for byte, trailing slash included, and it is part of every stored OIDC subject (`<OIDC_ISSUER> <sub>`), so changing its spelling, even to an equivalent URL, cuts every existing link. Register `{BASE_URL}/auth/oidc/callback` as the client's redirect URI. identity sends the secret with Basic, or in the form when discovery lists only `client_secret_post`. `OIDC_LABEL` is 1 to 64 characters with no control or invisible characters.
+
+identity asks for the scopes `openid email profile` and fetches nothing from the issuer until the first sign-in, so an unreachable issuer never stops it. It trusts the issuer's certificate through the system store, or the PEM bundle `SSL_CERT_FILE` names, beside the Mozilla roots it carries: an issuer under a private CA needs that CA in one of them. The operator chooses the issuer and so vouches for every email it marks verified, which attaches to an existing account with that email; [design.md](design.md#openid-connect-sign-in) has the flow and the checks.
+
+`/healthz` does not show that OIDC works, since identity fetches nothing from the issuer before a sign-in. `GET /auth/oidc` answering a redirect to the issuer's authorization endpoint shows that discovery works; a 503 there means it does not, and the log names why. A wrong client secret shows only at the first sign-in, as `oidc token request refused` in the log with the status and error code the issuer answered, such as `status=401` and `error=invalid_client`. To rotate the secret, have the issuer accept the old and the new one until identity restarts with the new value, since identity reads it once at startup.
 
 Optional:
 
@@ -156,14 +171,16 @@ Public (no session required):
 | GET    | `/`                         | SPA root                         |
 | GET    | `/healthz`                  | health check                     |
 | GET    | `/.well-known/chan-gateway` | gateway discovery JSON           |
+| GET    | `/api/providers`            | enabled providers and labels     |
 | GET    | `/auth/{provider}`          | OAuth start (PKCE, `return_to`)  |
 | GET    | `/auth/{provider}/callback` | OAuth callback                   |
+
+`{provider}` is `github`, `google`, `gitlab` or `oidc`. `/api/providers` answers the sign-in page, so it needs no session: `providers` lists the enabled ones and `labels` maps a provider to its button text, which is `{}` without OIDC.
 
 Session-gated SPA API:
 
 | Method | Path                         | Purpose                             |
 |--------|------------------------------|-------------------------------------|
-| GET    | `/api/providers`             | enabled OAuth providers             |
 | GET    | `/api/me`                    | current user, flags, live list      |
 | PATCH  | `/api/me/username`           | rename handle (kills tunnels first) |
 | POST   | `/api/logout`                | invalidate session                  |
