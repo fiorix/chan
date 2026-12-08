@@ -29,7 +29,7 @@ import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   check, consoleRecord, endMode, enterMode, openWindow, press, readFileTab, readPanes, shellFor, sleep,
-  svelteDevBundle, swapInto, tabMenuRow, twoPanes, typeAtLineEnd, until, waitFile, waitTabText,
+  svelteDevBundle, swapInto, swapWithNeighbour, tabMenuRow, twoPanes, typeAtLineEnd, until, waitFile, waitTabText,
 } from "../lib/hybrid-nav-files.mjs";
 
 const RUN = Date.now().toString(36);

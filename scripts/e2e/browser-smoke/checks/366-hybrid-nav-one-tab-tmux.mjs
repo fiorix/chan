@@ -26,15 +26,14 @@
 // Skips when tmux is not installed.
 
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { fetchWindows, killChild, spawnDevserver } from "../lib/launcher-devserver.mjs";
 import {
   check, consoleRecord, count, endMode, enterMode, openInPane, openWindow, press, readFileTab, readPanes, shellFor,
-  svelteDevBundle, typeAtLineEnd, until, waitFile, waitTabText,
+  svelteDevBundle, typeAtLineEnd, until, waitFile, waitLayoutSaved, waitTabText,
 } from "../lib/hybrid-nav-files.mjs";
-import { findControlSocket } from "../lib/server.mjs";
 import { openAttachedTerminal, TERMINAL_SURFACE } from "../lib/terminal-attach.mjs";
 import { maskTokens } from "../lib/token-mask.mjs";
 
@@ -56,6 +55,48 @@ function tmuxInstalled() {
 }
 
 const tmuxPaneCount = () => tmux("list-panes", "-t", `${SESSION}:0`, "-F", "#{pane_id}").split("\n").filter(Boolean).length;
+
+/// The control socket of the devserver's workspace tenant. A devserver
+/// tenant binds a socket of a stable name (`chan-control-s<hash>.sock`) in
+/// the runtime directory, not the pid-scoped one `chan serve` binds, so the
+/// check asks each control socket made since the devserver started whether
+/// it addresses `windowId`.
+async function tenantSocket(ctx, windowId, cwd, since) {
+  const uid = process.getuid?.();
+  const dirs = [process.env.XDG_RUNTIME_DIR, uid === undefined ? null : `/tmp/chan-control-${uid}`].filter(Boolean);
+  const candidates = () => dirs.flatMap((dir) => {
+    try {
+      return readdirSync(dir)
+        .filter((name) => name.startsWith("chan-control-") && name.endsWith(".sock"))
+        .map((name) => join(dir, name))
+        .filter((path) => {
+          try {
+            const meta = lstatSync(path);
+            return meta.isSocket() && meta.mtimeMs >= since - 2_000;
+          } catch {
+            return false;
+          }
+        });
+    } catch {
+      return [];
+    }
+  });
+  return until("the workspace tenant's control socket", 30_000, async () => {
+    for (const path of candidates()) {
+      try {
+        await ctx.exec(ctx.chanBin, ["shell", "pane", "list", "--window", windowId, "--json"], {
+          cwd,
+          env: { ...process.env, CHAN_CONTROL_SOCKET: path, CHAN_WINDOW_ID: windowId, CHAN_WORKSPACE_PATH: cwd },
+          timeout: 10_000,
+        });
+        return path;
+      } catch {
+        // Not this tenant's, or the window is not addressable yet.
+      }
+    }
+    return null;
+  }, () => ({ dirs, candidates: candidates().map((path) => basename(path)) }));
+}
 
 /// Wait until the devserver can address `windowId`.
 async function waitLive(shell, windowId) {
@@ -96,6 +137,7 @@ export default {
     const tail = "\n\nleft body line\n";
     writeFileSync(leftFile, `${head}${tail}`);
     execFileSync(ctx.chanBin, ["config", "set", "terminal.tmux.enabled", "true"], { env: { ...process.env, CHAN_HOME: chanHome }, stdio: "ignore" });
+    const startedAt = Date.now();
     const devserver = spawnDevserver(ctx.chanBin, chanHome);
     const record = consoleRecord();
     const pages = [];
@@ -120,16 +162,16 @@ export default {
         const row = rowOf(await devserverApi(origin, token, "GET", "/api/devserver/workspaces"));
         return row?.status === "running" && row.prefix && row.token ? row : null;
       }, async () => maskTokens(JSON.stringify(await devserverApi(origin, token, "GET", "/api/devserver/workspaces").catch((e) => e.message))));
-      const controlSocket = await until("the devserver's control socket", 30_000, () => findControlSocket(devserver.child.pid));
-      const own = { ...ctx, workspaceDir: workspace, controlSocket, waitWindowLive: async () => {} };
       try { tmux("kill-server"); } catch {}
 
       step("tmux -CC in window T");
       const tWin = `hn1tab-366-t-${RUN}`;
-      t = await openWindow(own, record, { serverUrl: windowUrl(origin, tenant.prefix, tenant.token, tWin), windowId: tWin, label: "T", live: false });
+      t = await openWindow({ ...ctx, waitWindowLive: async () => {} }, record, { serverUrl: windowUrl(origin, tenant.prefix, tenant.token, tWin), windowId: tWin, label: "T", live: false });
       pages.push(["T", t.page]);
+      const controlSocket = await tenantSocket(ctx, tWin, workspace, startedAt);
+      result.readings.controlSocket = basename(controlSocket);
+      const own = { ...ctx, workspaceDir: workspace, controlSocket, waitWindowLive: async () => {} };
       const tShell = shellFor(own, tWin);
-      await waitLive(tShell, tWin);
       const name = `hn366-${RUN}`;
       await openAttachedTerminal(own, t.page, (args) => tShell(["terminal", ...args]), tWin, name);
       await tShell(["terminal", "write", "--tab-name", name, `tmux -L ${SOCKET} -f /dev/null -CC new-session -s ${SESSION}\n`]);
@@ -151,6 +193,9 @@ export default {
       await waitLive(wShell, wWin);
       check(tmuxPaneCount() === 1, `tmux starts with ${tmuxPaneCount()} panes`);
       await openInPane(w.page, w.traffic, wShell, wWin, null, left, `${head}${tail}`);
+      // A tmux window's layout is tmux's; where the server keeps none for it,
+      // the reading says so and the mode begins anyway.
+      result.readings.layoutSaved = await waitLayoutSaved(w.page, wWin, [left], 1).then(() => true, (e) => e.message);
       result.svelteDevBundle = await svelteDevBundle(w.page);
       result.readings.opened = await readPanes(w.page);
       const peerWin = `hn1tab-366-peer-${RUN}`;

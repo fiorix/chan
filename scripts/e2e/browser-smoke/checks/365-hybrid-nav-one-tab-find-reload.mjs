@@ -17,11 +17,14 @@
 // match. Enter and Escape pressed in the mode must reach no find input (it
 // steps on Enter and closes on Escape).
 //
-// Reload: in the mode, another program rewrites the document with "needle"
-// twice. The live session must bring that text to the tab's editor in the
-// draft with no unsaved dot; Reload from disk in the strip tab's menu must go
-// through the resolve route, ask nothing, and leave the tab with the file's
-// text, the find bar counting two matches. After Escape the tab shows the
+// Reload: another program rewrites the document, its live session brings
+// that text to the tab, and Reload from disk in the strip tab's menu reads
+// the disk through the resolve route; a question it asks is answered with
+// the disk's text. That runs once outside the mode as the control, then in
+// the mode with a text holding "needle" twice: the text must reach the tab's
+// editor in the draft with no unsaved dot, the Reload must ask exactly what
+// it asked outside the mode and go through the resolve route, and the tab
+// must hold the file's text with the find bar counting two matches. After Escape the tab shows the
 // file's text, and the file is unchanged two seconds later with no
 // file-route write. No page may log a console error or warning or a page
 // error, or show a failure card.
@@ -29,11 +32,12 @@
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
-  check, consoleRecord, dispatchCommand, endMode, enterMode, openWindow, press, readFileTab, readPanes, shellFor, sleep,
-  svelteDevBundle, swapWithNeighbour, tabMenuRow, twoPanes, until, waitTabText,
+  answerDialog, check, consoleRecord, dialogText, dispatchCommand, endMode, enterMode, openWindow, press, readFileTab, readPanes,
+  shellFor, sleep, svelteDevBundle, swapWithNeighbour, tabMenuRow, twoPanes, until, waitTabText,
 } from "../lib/hybrid-nav-files.mjs";
 
 const RUN = Date.now().toString(36);
+const USE_DISK = "Use disk text (replace everyone's live edits)";
 
 /// The find bar of the file tab at `path` reading `query` at `counter`.
 async function waitFind(page, path, query, counter, label) {
@@ -65,6 +69,7 @@ export default {
     const rightFile = join(ctx.workspaceDir, right);
     const leftText = `left ${RUN} needle\n\nneedle body line needle\n`;
     const rightText = `right ${RUN}\n\nright body line\n`;
+    const control = `left rewritten outside the mode ${RUN} needle\n\ncontrol body line\n`;
     const reloaded = `left rewritten by another program ${RUN} needle\n\nother body needle\n`;
     const record = consoleRecord();
     const pages = [];
@@ -127,18 +132,33 @@ export default {
       result.readings.escaped = escaped;
       await record.assertClean(pages, "after Escape");
 
+      // The same Reload outside the mode first: what it asks there is what it
+      // must ask in the mode.
+      const reloadOver = async (text, label) => {
+        writeFileSync(leftFile, text);
+        const merged = await waitTabText(l.page, left, text, `${label}: the other program's text through the session`, { timeoutMs: 20_000 });
+        await sleep(2_000);
+        const reloadAt = Date.now();
+        const rows = await tabMenuRow(l.page, left, "Reload from disk");
+        await sleep(500);
+        const asked = await dialogText(l.page);
+        if (asked !== null) await answerDialog(l.page, USE_DISK);
+        await until(`${label}: the Reload's resolve request`, 10_000, () => l.traffic.traffic.resolves.some((r) => r.path === left && r.action === "reload" && r.at >= reloadAt), () => l.traffic.traffic.resolves);
+        await sleep(1_000);
+        return { merged, rows, asked };
+      };
+
+      step("a Reload outside the mode");
+      const outside = await reloadOver(control, "outside the mode");
+      result.readings.reloadOutside = outside;
+      await waitTabText(l.page, left, control, "the file's text after the Reload outside the mode");
+
       step("a Reload in the mode");
       await enterMode(l.page);
-      writeFileSync(leftFile, reloaded);
-      const merged = await waitTabText(l.page, left, reloaded, "the other program's text in the draft through the session", { timeoutMs: 20_000 });
-      check(merged.mode && !merged.stale, `the session's text arrived outside a fresh mode: ${JSON.stringify(merged)}`);
-      const reloadAt = Date.now();
-      result.readings.menuRows = await tabMenuRow(l.page, left, "Reload from disk");
-      await sleep(300);
-      const asked = await l.page.evaluate(() => document.querySelector('[role="dialog"][aria-modal="true"], [role="alertdialog"]')?.textContent?.replace(/\s+/g, " ").trim() ?? null);
-      check(asked === null, `Reload from disk asked over a saved tab: ${asked}`);
-      await until("the Reload's resolve request", 10_000, () => l.traffic.traffic.resolves.some((r) => r.path === left && r.action === "reload" && r.at >= reloadAt), () => l.traffic.traffic.resolves);
-      await sleep(1_000);
+      const inside = await reloadOver(reloaded, "in the mode");
+      result.readings.reloadInside = inside;
+      check(inside.merged.mode && !inside.merged.stale, `the session's text arrived outside a fresh mode: ${JSON.stringify(inside.merged)}`);
+      check(inside.asked === outside.asked, `the Reload asked ${JSON.stringify(inside.asked)} in the mode and ${JSON.stringify(outside.asked)} outside it`);
       await waitTabText(l.page, left, reloaded, "the file's text in the draft after the Reload");
       const reloadedInDraft = await until("the find bar counting the file's two matches", 10_000, async () => {
         const read = await readFileTab(l.page, left);

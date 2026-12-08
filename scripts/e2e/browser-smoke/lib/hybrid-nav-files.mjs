@@ -367,9 +367,64 @@ export async function openInPane(page, traffic, shell, windowId, paneId, path, t
   return opened;
 }
 
+/// The layout the server holds for the page's window (`GET api/session`),
+/// as its pane count and its text.
+export function savedLayout(page, windowId) {
+  return page.evaluate(async (w) => {
+    const token = sessionStorage.getItem("chan.token") ?? new URLSearchParams(location.search).get("t") ?? "";
+    const url = new URL("api/session", `${location.origin}${location.pathname}`);
+    url.searchParams.set("w", w);
+    const response = await fetch(url, { headers: token ? { authorization: `Bearer ${token}` } : {} });
+    if (response.status === 204) return { status: 204, panes: 0, text: "" };
+    if (!response.ok) return { status: response.status, panes: null, text: "" };
+    const blob = await response.json();
+    const leaves = (node) => (!node ? 0 : node.k === "l" ? 1 : node.k === "s" ? leaves(node.a) + leaves(node.b) : 0);
+    return { status: response.status, panes: leaves(blob.layout), text: JSON.stringify(blob.layout ?? null) };
+  }, windowId);
+}
+
+/// Wait until the server holds the window's layout with `panes` panes and
+/// every one of `paths`, the same two readings a second apart. Hybrid Nav
+/// screens a layout the server sends during the mode against the one it
+/// began from, and a save of the window's own still on its way when the
+/// mode begins arrives as such a layout; the checks begin the mode once the
+/// server holds what the window shows.
+export async function waitLayoutSaved(page, windowId, paths, panes) {
+  const matches = async () => {
+    const saved = await savedLayout(page, windowId);
+    return saved.panes === panes && paths.every((path) => saved.text.includes(JSON.stringify(path).slice(1, -1))) ? saved.text : null;
+  };
+  return until(`the server holding ${windowId}'s layout`, 20_000, async () => {
+    const first = await matches();
+    if (!first) return null;
+    await sleep(1_000);
+    return (await matches()) === first;
+  }, () => savedLayout(page, windowId));
+}
+
+/// The text of the modal dialog the page shows, or null.
+export function dialogText(page) {
+  return page.evaluate(() => document.querySelector('[role="dialog"][aria-modal="true"], [role="alertdialog"]')?.textContent?.replace(/\s+/g, " ").trim() ?? null);
+}
+
+/// Click the button labelled `label` in the page's modal dialog.
+export async function answerDialog(page, label) {
+  const dialog = await page.$('[role="dialog"][aria-modal="true"], [role="alertdialog"]');
+  check(dialog, `no dialog to answer ${JSON.stringify(label)}`);
+  for (const button of await dialog.$$("button")) {
+    const text = await button.evaluate((el) => el.textContent.replace(/\s+/g, " ").trim());
+    if (text === label) {
+      await button.click();
+      return;
+    }
+  }
+  throw new Error(`the dialog has no ${JSON.stringify(label)} button: ${await dialogText(page)}`);
+}
+
 /// Open a window on `left` and `right`, one in each of two panes side by
-/// side, and answer the panes' ids, `first` holding `left`.
-export async function twoPanes(window, shell, left, leftText, right, rightText, { live = true } = {}) {
+/// side, and answer the panes' ids, `first` holding `left`. Unless `settle`
+/// is false, wait until the server holds that layout.
+export async function twoPanes(window, shell, left, leftText, right, rightText, { live = true, settle = true } = {}) {
   const first = (await paneList(shell, window.windowId)).panes[0]?.id;
   check(first, `${window.label} lists no pane`);
   await openInPane(window.page, window.traffic, shell, window.windowId, first, left, leftText, { live });
@@ -377,6 +432,7 @@ export async function twoPanes(window, shell, left, leftText, right, rightText, 
   const second = String(stdout).trim();
   check(second && second !== first, `the split answered no new pane: ${JSON.stringify(String(stdout))}`);
   await openInPane(window.page, window.traffic, shell, window.windowId, second, right, rightText, { live });
+  if (settle) await waitLayoutSaved(window.page, window.windowId, [left, right], 2);
   return { first, second };
 }
 
