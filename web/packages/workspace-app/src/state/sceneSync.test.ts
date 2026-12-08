@@ -5033,3 +5033,36 @@ describe("a drawing released at once with its push on the wire", () => {
     expect(state(tab!, sock)).toEqual({ closed: true, held: true, line: UNRESOLVED_LIVE_PUSH_REASON, version: 0, mtimeNs: MTIME });
   });
 });
+
+// A push the page lost with its socket is in doubt until the next socket's
+// first snapshot, which says what the authority holds: from there the push
+// has a known outcome, and the board offers again what the snapshot lacks.
+// The save line then says what is still unconfirmed while the tab's unsaved
+// mark stands, the server's write of the scene, and no longer that a push
+// has not been confirmed. The write ends both.
+describe("the save line once a push left in doubt is settled", () => {
+  test("a new socket's first snapshot ends the line that the previous push has not been confirmed, and the flush after the push it offers again ends the mark", async () => {
+    vi.useFakeTimers();
+    const [tab] = installTabs([sceneTab()]);
+    const { sock, binding } = attached(tab!);
+    binding.pending.push(elem("stroke", 2));
+    binding.flushPendingLocal();
+    tab!.content = sceneBufferWith("stroke");
+    sock.drop();
+    const lost = { line: tab!.saveError ?? null, inDoubt: tab!.unresolvedLivePush === true };
+    await vi.advanceTimersByTimeAsync(600);
+    const back = lastSocket();
+    back.open();
+    back.frame(snap([]));
+    const settled = { line: tab!.saveError ?? null, inDoubt: tab!.unresolvedLivePush === true,
+      offered: back.frames("push").length, dirty: isDirty(tab!) };
+    back.frame({ type: "push-ok", version: 1, changed: true });
+    back.frame({ type: "flush", dirty: false, mtime_ns: "9000000000" });
+
+    expect({ lost, settled, written: { line: tab!.saveError ?? null, dirty: isDirty(tab!) } }).toEqual({
+      lost: { line: UNRESOLVED_LIVE_PUSH_REASON, inDoubt: true },
+      settled: { line: DOC_SAVE_SENTENCES.waitingForDisk, inDoubt: false, offered: 1, dirty: true },
+      written: { line: null, dirty: false },
+    });
+  });
+});

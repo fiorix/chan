@@ -1975,6 +1975,13 @@ export class SceneSession {
       this.clearPushInFlight("unresolved");
       this.pushOutcomeUnresolved = this.unboundClaims !== null;
       this.tab.unresolvedLivePush = this.pushOutcomeUnresolved;
+      // A push left in doubt has a known outcome from here, and the board
+      // offers again what this snapshot lacks. The save line says what is
+      // still unconfirmed while the tab's unsaved mark stands, the server's
+      // write, and no longer that a push has not been confirmed.
+      if (!this.pushOutcomeUnresolved && this.tab.saveError === UNRESOLVED_LIVE_PUSH_REASON) {
+        this.tab.saveError = this.tab.unresolvedLiveSave === true ? DOC_SAVE_SENTENCES.waitingForDisk : null;
+      }
       this.queued = null;
     }
     this.serverDirty = f.dirty;
