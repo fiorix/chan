@@ -2171,7 +2171,9 @@ pub struct WriteFileQuery {
     /// Equal to the current text's (the normalized file on the disk path,
     /// the authority on a document session's), it satisfies the precondition
     /// whatever object, version or token the write names; otherwise the write
-    /// is the write conflict. Drawings do not send it.
+    /// is the write conflict. Under a document session that holds no file
+    /// time, a write that names no disk token is refused over a file at the
+    /// path whatever its base hash says. Drawings do not send it.
     #[serde(default)]
     base_sha256: Option<String>,
     /// Create only (`1` or `true`): a file at the path refuses the write as
@@ -3896,17 +3898,19 @@ fn session_write_flush_response(
 /// applied: nothing was applied, and the caller judges the write again by
 /// what holds the path now.
 ///
-/// A write that names only a version and an object, which a session that
-/// holds no file time judges by that version alone, could replace a file
-/// another program put at the path before the watcher told the session.
-/// Under the path's lock, which a classic write on the disk path holds
-/// from its last look through its rename, the route looks at the path and
-/// the session judges the write against what it found: over a regular file
-/// the write is the 409 a changed disk answers (`disk_conflicted`, naming
-/// that file's time and the session's version and object), the session
-/// takes nothing and the file stays. The lock is let go before the flush.
-/// A file that appears after the look is met by the flush, which writes
-/// only where it expects one: the 503 below, or the conflict.
+/// A write that names no file token (its version alone, a base hash, the
+/// session's own text) says nothing of the file at the path, and a session
+/// that holds no file time has not read whatever file another program put
+/// there before the watcher told the session. Under the path's lock, which
+/// a classic write on the disk path holds from its last look through its
+/// rename, the route looks at the path for every such write, and a session
+/// that holds no file time judges the write against what it found: over a
+/// regular file the write is the 409 a changed disk answers
+/// (`disk_conflicted`, naming that file's time and the session's version
+/// and object), the session takes nothing and the file stays. The lock is
+/// let go before the flush. A file that appears after the look is met by
+/// the flush, which writes only where it expects one: the 503 below, or the
+/// conflict.
 async fn write_via_session(
     state: &Arc<AppState>,
     workspace: &Arc<chan_workspace::Workspace>,
@@ -3914,7 +3918,7 @@ async fn write_via_session(
     mut preconditions: WritePreconditions,
     content: &str,
 ) -> Option<Response> {
-    let path_lock = if preconditions.names_only_a_version() {
+    let path_lock = if !preconditions.names_a_file_token() {
         let held = state.doc_sessions.path_locks().lock(&session.path).await;
         let look = run_blocking("write look", {
             let (workspace, path) = (Arc::clone(workspace), session.path.clone());
@@ -14275,6 +14279,89 @@ mod text_safety_tests {
         assert_took_nothing(&state, root.path(), &page, &mut frames);
     }
 
+    /// Not only a write the version alone decides: every write that names no
+    /// file token, taken by a session that holds no file time, is held
+    /// against the look at the path. One that names the base hash of the
+    /// session's text, with or without the session's object, and one that
+    /// sends the session's own text, over a file another program put at the
+    /// path before the watcher told the session, are each refused as a
+    /// changed disk is, naming that file's time, and nothing is taken.
+    #[tokio::test]
+    async fn a_tokenless_write_over_a_file_the_session_has_not_read_takes_nothing() {
+        let base = hex(&chan_workspace::loaded_text_sha256("helloY"));
+        let mut answers = Vec::new();
+        let mut expected = Vec::new();
+        for (arm, names_object, names_base, body) in [
+            (
+                "the base hash, the version and the object",
+                true,
+                true,
+                "helloYZ",
+            ),
+            ("the base hash and the version", false, true, "helloYZ"),
+            (
+                "the session's own text, the version and the object",
+                true,
+                false,
+                "helloY",
+            ),
+        ] {
+            let (_cfg, root, state) = divert_app();
+            let (page, mut frames, epoch) = session_with_no_file_time(&state, root.path()).await;
+            std::fs::write(root.path().join("n.md"), "theirs\n").unwrap();
+            let theirs = std::fs::metadata(root.path().join("n.md"))
+                .unwrap()
+                .modified()
+                .unwrap()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+                .to_string();
+            let mut uri = "/api/fs/n.md?authority_version=1".to_string();
+            if names_object {
+                uri.push_str(&format!("&authority_epoch={epoch}"));
+            }
+            if names_base {
+                uri.push_str(&format!("&base_sha256={base}"));
+            }
+
+            let (refused, refusal) = http(&state, "PUT", &uri, body).await;
+            let heard = drain(&mut frames)
+                .iter()
+                .filter(|frame| frame["type"] == "updates")
+                .count();
+            answers.push((
+                arm,
+                refused,
+                refusal["code"].as_str().map(str::to_string),
+                refusal["disk_conflicted"].as_bool(),
+                refusal["current_mtime_ns"].as_str() == Some(theirs.as_str()),
+                session_text(&state, "n.md"),
+                page.session().http_read_view().authority_version,
+                page.session().token(),
+                heard,
+                std::fs::read_to_string(root.path().join("n.md")).unwrap(),
+            ));
+            expected.push((
+                arm,
+                StatusCode::CONFLICT,
+                Some("write_conflict".to_string()),
+                Some(true),
+                true,
+                "helloY".to_string(),
+                1,
+                None,
+                0,
+                "theirs\n".to_string(),
+            ));
+        }
+        assert_eq!(
+            answers, expected,
+            "(the write, its status, code and disk_conflicted, it names the file's time; the \
+             session's text, version and file time, updates heard, the file)"
+        );
+    }
+
     /// The close's discard judges the file it takes, not its look at the
     /// path: a file another program writes after the look, into it or by
     /// putting a new file at the path, is found holding text once it is
@@ -16794,10 +16881,12 @@ mod text_safety_tests {
         }
     }
 
-    /// Whether `session_removed` turns false, or `judged` hears, within ten
-    /// seconds: what a classic write did once it had its body.
+    /// Whether `session_removed` turns false (true), or the write waits for
+    /// the path's lock or `judged` hears (false), within ten seconds: what a
+    /// classic write did once it had its body.
     async fn took_or_judged(
         session_removed: impl Fn() -> bool,
+        waits_for_the_path: impl Fn() -> bool,
         judged: tokio::sync::oneshot::Receiver<()>,
     ) -> Option<bool> {
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
@@ -16805,6 +16894,9 @@ mod text_safety_tests {
             loop {
                 if !session_removed() {
                     return true;
+                }
+                if waits_for_the_path() {
+                    return false;
                 }
                 tokio::select! {
                     _ = &mut judged => return false,
@@ -16908,6 +17000,10 @@ mod text_safety_tests {
                     let took = Arc::clone(&took);
                     let root = workspace.root().to_path_buf();
                     let runtime = tokio::runtime::Handle::current();
+                    // The first write names no file token, so it waits for
+                    // the path's lock, which this write holds, before a
+                    // session judges it.
+                    let locks = Arc::clone(state.doc_sessions.path_locks());
                     super::after_preflight_hold::set(
                         workspace.root(),
                         path,
@@ -16917,8 +17013,11 @@ mod text_safety_tests {
                             let judged = super::early_judgment_hold::watch(&root, path);
                             tx.send(Ok(Bytes::from("one\nlocal\n"))).unwrap();
                             drop(tx);
-                            *took.lock().unwrap() =
-                                runtime.block_on(took_or_judged(is_removed, judged));
+                            *took.lock().unwrap() = runtime.block_on(took_or_judged(
+                                is_removed,
+                                || locks.users(path) > 1,
+                                judged,
+                            ));
                         }),
                     );
                 }

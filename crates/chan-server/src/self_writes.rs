@@ -90,8 +90,8 @@ pub(crate) struct WritePreconditions {
     /// When the request reached the server, stamped before its body is read.
     pub arrived: Option<std::time::Instant>,
     /// What the server found at the path before a session judged the write,
-    /// looked for where the version alone may decide it
-    /// ([`WritePreconditions::names_only_a_version`]).
+    /// looked for when the write names no file token
+    /// ([`WritePreconditions::names_a_file_token`]).
     pub at_path: PathLook,
 }
 
@@ -110,16 +110,15 @@ impl WritePreconditions {
                 && self.base_sha256.is_none())
     }
 
-    /// Whether the write names a version and an object and nothing else that
-    /// judges it (no file token, no base hash, no create-only): the write a
-    /// session that holds no file time judges by its version alone.
-    pub(crate) fn names_only_a_version(&self) -> bool {
-        self.authority_version.is_some()
-            && self.authority_epoch.is_some()
-            && self.expected_mtime.is_none()
-            && self.expected_mtime_ns.is_none()
-            && self.base_sha256.is_none()
-            && !self.if_absent
+    /// Whether the write names a modification time of the file it read (a
+    /// file token). A session that holds no file time has not read whatever
+    /// file is at its path now, and nothing else a write names (a version,
+    /// an object, the base hash of the session's text) says which file it
+    /// would replace there, so such a session takes a write that names no
+    /// token only where its route found no file
+    /// ([`WritePreconditions::at_path`]).
+    pub(crate) fn names_a_file_token(&self) -> bool {
+        self.expected_mtime.is_some() || self.expected_mtime_ns.is_some()
     }
 }
 
@@ -127,8 +126,8 @@ impl WritePreconditions {
 /// session judged the write.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum PathLook {
-    /// Nobody looked. A write the version alone would decide is refused as
-    /// missing its precondition.
+    /// Nobody looked. A session that holds no file time refuses a write
+    /// that names no file token as missing its precondition.
     #[default]
     NotLooked,
     /// No regular file: nothing at the path, or an entry a write cannot
@@ -142,19 +141,6 @@ pub(crate) enum PathLook {
 pub(crate) enum WritePreconditionError {
     Required,
     Conflict,
-}
-
-/// How a write passed [`judge_write_preconditions`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Judged {
-    /// By equal content, a base hash, a file token, or with no live
-    /// authority to take it.
-    Passed,
-    /// By the version of a named object alone, at an authority that holds no
-    /// file time: nothing the write names says whether a file is at the path
-    /// now, so the authority holds the write against what its route found
-    /// there ([`WritePreconditions::at_path`]).
-    ByVersionAlone,
 }
 
 /// The live authority a write lands on: its version, and for a document
@@ -244,8 +230,9 @@ impl NormalizedSha256 {
 /// version needs none there: the version of a named object says which text
 /// the write replaces. Without an object on both sides the version could be
 /// another object's, so the token is still required. Such a write passes
-/// here; the authority that takes it still refuses it over a file its route
-/// found at the path ([`Judged::ByVersionAlone`]).
+/// here; a document session that takes it, as any write that names no file
+/// token, still holds it against what its route found at the path
+/// ([`WritePreconditions::at_path`]).
 pub(crate) fn check_write_preconditions(
     current_mtime_ns: Option<i64>,
     authority: Option<LiveAuthority<'_>>,
@@ -275,28 +262,8 @@ pub(crate) fn check_write_preconditions_based(
     base_matches: Option<bool>,
     requested: &WritePreconditions,
 ) -> Result<(), WritePreconditionError> {
-    judge_write_preconditions(
-        current_mtime_ns,
-        authority,
-        content_equal,
-        base_matches,
-        requested,
-    )
-    .map(|_| ())
-}
-
-/// [`check_write_preconditions_based`], saying how a write passed: an
-/// authority that takes a write the version alone decided holds it against
-/// what is at the path.
-pub(crate) fn judge_write_preconditions(
-    current_mtime_ns: Option<i64>,
-    authority: Option<LiveAuthority<'_>>,
-    content_equal: bool,
-    base_matches: Option<bool>,
-    requested: &WritePreconditions,
-) -> Result<Judged, WritePreconditionError> {
     if content_equal {
-        return Ok(Judged::Passed);
+        return Ok(());
     }
     if authority.is_some() && requested.if_absent {
         return Err(WritePreconditionError::Conflict);
@@ -306,7 +273,7 @@ pub(crate) fn judge_write_preconditions(
             return Err(WritePreconditionError::Required);
         }
         return if base_matches {
-            Ok(Judged::Passed)
+            Ok(())
         } else {
             Err(WritePreconditionError::Conflict)
         };
@@ -333,9 +300,6 @@ pub(crate) fn judge_write_preconditions(
         if !(names_token || version_decides) {
             return Err(WritePreconditionError::Required);
         }
-        if !names_token {
-            return Ok(Judged::ByVersionAlone);
-        }
     }
     let conflict = if let Some(expected) = requested.expected_mtime_ns {
         current_mtime_ns != Some(expected)
@@ -347,7 +311,7 @@ pub(crate) fn judge_write_preconditions(
     if conflict {
         Err(WritePreconditionError::Conflict)
     } else {
-        Ok(Judged::Passed)
+        Ok(())
     }
 }
 

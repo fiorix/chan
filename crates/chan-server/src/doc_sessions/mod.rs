@@ -100,7 +100,7 @@ use crate::doc_sessions::recovery::{
 use crate::path_locks::PathLocks;
 use crate::routes::doc::{PeerCursor, ServerFrame};
 use crate::self_writes::{
-    judge_write_preconditions, Judged, LiveAuthority, PathLook, SelfWrites, WritePreconditionError,
+    check_write_preconditions_based, LiveAuthority, PathLook, SelfWrites, WritePreconditionError,
     WritePreconditions,
 };
 use crate::state::WorkspaceCellLock;
@@ -1704,12 +1704,13 @@ impl DocSession {
     /// it read is stale once an update lands while it diffs; one that names
     /// its base hash is judged by the text alone, as at its first look.
     ///
-    /// A write the version alone decides, the session holding no file time,
+    /// A write that names no file token, the session holding no file time,
     /// is held against what its route found at the path
-    /// ([`WritePreconditions::at_path`]): over a regular file the session has
-    /// not met it is refused ([`HttpReplaceOutcome::FileAtPath`]), and with
-    /// nothing looked for it misses its precondition. Only no file lets it
-    /// apply, and its flush then creates the file.
+    /// ([`WritePreconditions::at_path`]), whatever else it names (its version
+    /// alone, a base hash, the session's own text): over a regular file the
+    /// session has not met it is refused ([`HttpReplaceOutcome::FileAtPath`]),
+    /// and with nothing looked for it misses its precondition. Only no file
+    /// lets it apply, and its flush then creates the file.
     ///
     /// The attach fence: a changed write that reached the server before the
     /// last attach answered with a snapshot is refused as stale, whatever
@@ -1848,7 +1849,7 @@ impl DocSession {
         let base_matches = preconditions
             .base_sha256
             .map(|base| chan_workspace::loaded_text_sha256(&st.text) == base);
-        match judge_write_preconditions(
+        match check_write_preconditions_based(
             st.flushed_mtime_ns,
             Some(LiveAuthority {
                 version: st.version,
@@ -1858,22 +1859,7 @@ impl DocSession {
             base_matches,
             preconditions,
         ) {
-            Ok(Judged::Passed) => {}
-            Ok(Judged::ByVersionAlone) => match preconditions.at_path {
-                PathLook::NoFile => {}
-                PathLook::File { mtime_ns } => {
-                    return Ok(Some(HttpReplaceOutcome::FileAtPath {
-                        current_version: st.version,
-                        disk_mtime_ns: mtime_ns,
-                    }));
-                }
-                PathLook::NotLooked => {
-                    return Ok(Some(HttpReplaceOutcome::PreconditionRequired {
-                        current_version: st.version,
-                        disk_mtime_ns: st.flushed_mtime_ns,
-                    }));
-                }
-            },
+            Ok(()) => {}
             Err(WritePreconditionError::Required) => {
                 return Ok(Some(HttpReplaceOutcome::PreconditionRequired {
                     current_version: st.version,
@@ -1885,6 +1871,28 @@ impl DocSession {
                     current_version: st.version,
                     disk_mtime_ns: st.flushed_mtime_ns,
                 }));
+            }
+        }
+        // A session that holds no file time has not read whatever file is at
+        // its path now, and a write that names no file token says nothing of
+        // one, whatever else it names (a version, the base hash of this text,
+        // this very text): such a write is held against what its route found
+        // at the path under the path's lock.
+        if st.flushed_mtime_ns.is_none() && !preconditions.names_a_file_token() {
+            match preconditions.at_path {
+                PathLook::NoFile => {}
+                PathLook::File { mtime_ns } => {
+                    return Ok(Some(HttpReplaceOutcome::FileAtPath {
+                        current_version: st.version,
+                        disk_mtime_ns: mtime_ns,
+                    }));
+                }
+                PathLook::NotLooked => {
+                    return Ok(Some(HttpReplaceOutcome::PreconditionRequired {
+                        current_version: st.version,
+                        disk_mtime_ns: None,
+                    }));
+                }
             }
         }
         if new_text.len() as u64 > st.write_budget {
