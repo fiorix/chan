@@ -2302,6 +2302,14 @@ struct WriteConflictBody {
     #[serde(skip_serializing_if = "Option::is_none")]
     current_authority_epoch: Option<String>,
     disk_conflicted: bool,
+    /// Where the write met the conflict a session holds with the disk, that
+    /// conflict's disk side: the file's time as a decimal string, or null
+    /// where that side is a gone file. Absent otherwise. As a read's field
+    /// of the same name; `current_mtime_ns` falls back to the session's
+    /// token where that side is a gone file, so a page names this one back
+    /// to an overwrite.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    conflict_disk_mtime_ns: Option<Option<String>>,
 }
 
 /// The write conflict's answer. `authority` is the live authority that
@@ -2311,6 +2319,18 @@ pub(crate) fn write_precondition_response(
     current_mtime_ns: Option<i64>,
     authority: Option<LiveAuthority<'_>>,
     disk_conflicted: bool,
+) -> Response {
+    write_refusal(status, current_mtime_ns, authority, disk_conflicted, None)
+}
+
+/// [`write_precondition_response`], naming the disk side of the conflict a
+/// session holds (`conflict_disk_mtime_ns`) where the write met one.
+fn write_refusal(
+    status: StatusCode,
+    current_mtime_ns: Option<i64>,
+    authority: Option<LiveAuthority<'_>>,
+    disk_conflicted: bool,
+    conflict_side: Option<Option<i64>>,
 ) -> Response {
     let message = if status == StatusCode::PRECONDITION_REQUIRED {
         "a changed write must echo the authority version it last read"
@@ -2329,6 +2349,7 @@ pub(crate) fn write_precondition_response(
                 .and_then(|authority| authority.epoch)
                 .map(str::to_string),
             disk_conflicted,
+            conflict_disk_mtime_ns: conflict_side.map(|side| side.map(|ns| ns.to_string())),
         },
     )
 }
@@ -2343,6 +2364,24 @@ fn session_write_conflict_response(
         current_mtime_ns,
         Some(authority),
         disk_conflicted,
+    )
+}
+
+/// The answer to a classic write a session refused because it holds a
+/// conflict with the disk whose disk side is `side` (the file's time, `None`
+/// for a gone file): 409 `write_conflict`, `disk_conflicted` true, naming
+/// `current_mtime_ns` as before and the side as `conflict_disk_mtime_ns`.
+fn session_disk_conflict_response(
+    current_mtime_ns: Option<i64>,
+    side: Option<i64>,
+    authority: LiveAuthority<'_>,
+) -> Response {
+    write_refusal(
+        StatusCode::CONFLICT,
+        current_mtime_ns,
+        Some(authority),
+        true,
+        Some(side),
     )
 }
 
@@ -3547,12 +3586,8 @@ pub async fn api_write_file(
         if let Some(session) = state.doc_sessions.get(&path) {
             if session.diverts_http_write() {
                 let view = session.http_write_view();
-                if view.conflict_mtime_ns.is_some() {
-                    return session_write_conflict_response(
-                        view.conflict_mtime_ns.flatten(),
-                        view.authority(),
-                        true,
-                    );
+                if let Some(side) = view.conflict_mtime_ns {
+                    return session_disk_conflict_response(side, side, view.authority());
                 }
                 let content = match session_write_text(
                     &state,
@@ -3615,12 +3650,8 @@ pub async fn api_write_file(
         if let Some(session) = state.scene_sessions.get(&path) {
             if session.diverts_http_write() {
                 let view = session.http_write_view();
-                if view.conflict_mtime_ns.is_some() {
-                    return session_write_conflict_response(
-                        view.conflict_mtime_ns.flatten(),
-                        view.authority(),
-                        true,
-                    );
+                if let Some(side) = view.conflict_mtime_ns {
+                    return session_disk_conflict_response(side, side, view.authority());
                 }
                 let content = match session_write_text(
                     &state,
@@ -3699,11 +3730,16 @@ pub async fn api_write_file(
                         .map(|session| session.http_write_view())
                 });
             return match view {
-                Some(view) => session_write_conflict_response(
-                    view.conflict_mtime_ns.flatten().or(view.disk_mtime_ns),
-                    view.authority(),
-                    view.conflict_mtime_ns.is_some(),
-                ),
+                Some(view) => match view.conflict_mtime_ns {
+                    Some(side) => session_disk_conflict_response(
+                        side.or(view.disk_mtime_ns),
+                        side,
+                        view.authority(),
+                    ),
+                    None => {
+                        session_write_conflict_response(view.disk_mtime_ns, view.authority(), false)
+                    }
+                },
                 None => write_precondition_response(StatusCode::CONFLICT, None, None, false),
             };
         }
@@ -3949,10 +3985,10 @@ fn session_replace_response(
             },
             false,
         )),
-        HttpReplaceOutcome::Conflicted { disk_mtime_ns } => Some(session_write_conflict_response(
+        HttpReplaceOutcome::Conflicted { disk_mtime_ns } => Some(session_disk_conflict_response(
+            disk_mtime_ns,
             disk_mtime_ns,
             view().authority(),
-            true,
         )),
         HttpReplaceOutcome::FileAtPath {
             current_version,
@@ -4022,8 +4058,8 @@ fn session_write_flush_response(
 ) -> Response {
     let view = view();
     if !flushed {
-        if let Some(disk_mtime_ns) = view.conflict_mtime_ns {
-            return session_write_conflict_response(disk_mtime_ns, view.authority(), true);
+        if let Some(side) = view.conflict_mtime_ns {
+            return session_disk_conflict_response(side, side, view.authority());
         }
         return err_code(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -13869,6 +13905,115 @@ mod scene_divert_tests {
             ],
             "(the change, the Reload's answer, what the page heard, the flush it heard, the \
              session removed, in conflict, its elements)"
+        );
+    }
+
+    /// A page learns the disk side of a session's conflict from every answer
+    /// that tells it of the conflict. A page that attaches to a conflicted
+    /// document or drawing gets a snapshot naming that side as
+    /// `conflict_disk_mtime_ns` (the file's time as a decimal string, or null
+    /// for a gone file), and a classic write the session refuses for its
+    /// conflict is answered 409 naming it the same way. A snapshot of a
+    /// session in no conflict names nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn every_answer_that_tells_a_page_of_a_conflict_names_its_disk_side() {
+        let mut outcomes = Vec::new();
+        let mut expected = Vec::new();
+        for gone in [false, true] {
+            let (_cfg, root, state) = divert_app();
+            let workspace = state.try_workspace().unwrap();
+            let (doc, canvas) = if gone {
+                conflicted_over_removal(&state, root.path()).await
+            } else {
+                conflicted_note_and_board(&state).await
+            };
+            let (Some(doc_side), Some(board_side)) = (
+                doc.session().http_write_view().conflict_mtime_ns,
+                canvas.session().http_write_view().conflict_mtime_ns,
+            ) else {
+                panic!("fixture: both sessions are in conflict");
+            };
+            let mut doc_page = state
+                .doc_sessions
+                .attach(&workspace, "n.md", "win-2", None)
+                .await
+                .unwrap();
+            let mut board_page = state
+                .scene_sessions
+                .attach(&workspace, "b.excalidraw", "win-2")
+                .await
+                .unwrap();
+            let snapshot_names = |frames: Vec<Value>| {
+                frames
+                    .into_iter()
+                    .find(|frame| frame["type"] == "snapshot")
+                    .map(|frame| frame.get("conflict_disk_mtime_ns").cloned())
+            };
+            let snapshots = (
+                snapshot_names(heard(&mut doc_page.take_frames())),
+                snapshot_names(heard(&mut board_page.take_frames())),
+            );
+            let refusal = |response: axum::response::Response| async move {
+                let status = response.status();
+                let body = body_json(response).await;
+                (
+                    status,
+                    body["disk_conflicted"].clone(),
+                    body.get("conflict_disk_mtime_ns").cloned(),
+                )
+            };
+            let doc_put = raw_put(
+                State(state.clone()),
+                AxumPath("n.md".into()),
+                "page\n".into(),
+                None,
+                None,
+                Some(doc.session().http_write_view().authority_version),
+            )
+            .await;
+            let board_put = raw_put(
+                State(state.clone()),
+                AxumPath("b.excalidraw".into()),
+                scene_body(json!([])),
+                None,
+                None,
+                Some(canvas.session().http_write_view().authority_version),
+            )
+            .await;
+            outcomes.push((
+                gone,
+                snapshots,
+                refusal(doc_put).await,
+                refusal(board_put).await,
+            ));
+            expected.push((
+                gone,
+                (
+                    Some(Some(as_wire(doc_side))),
+                    Some(Some(as_wire(board_side))),
+                ),
+                (StatusCode::CONFLICT, json!(true), Some(as_wire(doc_side))),
+                (StatusCode::CONFLICT, json!(true), Some(as_wire(board_side))),
+            ));
+        }
+        let (_cfg, _root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("c.md", "clean\n").unwrap();
+        let mut clean = state
+            .doc_sessions
+            .attach(&workspace, "c.md", "win-1", None)
+            .await
+            .unwrap();
+        let clean_snapshot = heard(&mut clean.take_frames())
+            .into_iter()
+            .find(|frame| frame["type"] == "snapshot")
+            .map(|frame| frame.get("conflict_disk_mtime_ns").cloned());
+        assert_eq!(
+            (outcomes, clean_snapshot),
+            (expected, Some(None)),
+            "((the disk side was a gone file, what a page's snapshot of the document and of \
+             the drawing names, the document's classic write's (answer, disk_conflicted, \
+             conflict_disk_mtime_ns), the drawing's), what a snapshot of a clean session names)"
         );
     }
 

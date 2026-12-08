@@ -873,6 +873,10 @@ fn snapshot_frame(session: &DocSession, st: &DocState) -> String {
         doc: st.text.clone(),
         dirty: st.session_state.is_dirty(),
         conflicted: matches!(st.session_state, SessionState::Conflicted(_)),
+        conflict_disk_mtime_ns: st
+            .session_state
+            .conflict_disk_mtime_ns()
+            .map(|side| side.map(|ns| ns.to_string())),
         mtime_ns: st.flushed_mtime_ns.map(|n| n.to_string()),
         size: st.flushed_size,
         cursors,

@@ -132,6 +132,12 @@ pub(crate) enum ServerFrame {
         files: Value,
         dirty: bool,
         conflicted: bool,
+        /// While `conflicted`, the disk side of the conflict the session
+        /// holds: the file's time as a decimal string, or null where that
+        /// side is a gone file. Absent otherwise. As a read's field of the
+        /// same name; an overwrite names it back as `disk_mtime_ns`.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        conflict_disk_mtime_ns: Option<Option<String>>,
         mtime_ns: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         size: Option<u64>,
@@ -617,6 +623,7 @@ mod tests {
             files: json!({"f1": {"dataURL": "data:x"}}),
             dirty: false,
             conflicted: false,
+            conflict_disk_mtime_ns: None,
             mtime_ns: Some("1751234567890123456".into()),
             size: None,
             cursors: vec![PeerSceneCursor {
@@ -642,6 +649,7 @@ mod tests {
             files: json!({}),
             dirty: true,
             conflicted: false,
+            conflict_disk_mtime_ns: None,
             mtime_ns: None,
             size: None,
             cursors: vec![],
@@ -650,6 +658,35 @@ mod tests {
             enc(&unknown),
             r#"{"type":"snapshot","path":"b","version":0,"elements":[],"appState":{},"files":{},"dirty":true,"conflicted":false,"mtime_ns":null,"cursors":[]}"#
         );
+        // A conflicted session names its conflict's disk side: a file time,
+        // or null for a gone file.
+        for (side, named) in [
+            (
+                Some("1751234567890123999".to_string()),
+                r#""1751234567890123999""#,
+            ),
+            (None, "null"),
+        ] {
+            let conflicted = ServerFrame::Snapshot {
+                path: "b".into(),
+                version: 1,
+                elements: vec![],
+                app_state: json!({}),
+                files: json!({}),
+                dirty: true,
+                conflicted: true,
+                conflict_disk_mtime_ns: Some(side),
+                mtime_ns: Some("1751234567890123456".into()),
+                size: None,
+                cursors: vec![],
+            };
+            assert_eq!(
+                enc(&conflicted),
+                format!(
+                    r#"{{"type":"snapshot","path":"b","version":1,"elements":[],"appState":{{}},"files":{{}},"dirty":true,"conflicted":true,"conflict_disk_mtime_ns":{named},"mtime_ns":"1751234567890123456","cursors":[]}}"#
+                )
+            );
+        }
     }
 
     #[test]
