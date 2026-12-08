@@ -8472,6 +8472,9 @@ async fn delete_if_empty(
     if holds_text {
         return file_not_empty_response(None);
     }
+    // Noted before the file is moved aside, whose leaving the watcher reports
+    // as the path's removal, and withdrawn before a file found filled goes
+    // back, so its return reads as any other program's create.
     let reservation = state.self_writes.reserve_from(&path, window);
     let removed = run_blocking("delete empty file", {
         let state = Arc::clone(state);
@@ -8483,7 +8486,9 @@ async fn delete_if_empty(
             if editors_closing(&state) {
                 return Ok(None);
             }
-            workspace.remove_if_empty(&path).map(Some)
+            workspace
+                .remove_if_empty(&path, || state.self_writes.cancel(reservation))
+                .map(Some)
         }
     })
     .await;
@@ -14488,6 +14493,101 @@ mod text_safety_tests {
             .filter(|name| name.starts_with(".chan-write-"))
             .collect();
         assert!(left_aside.is_empty(), "left aside: {left_aside:?}");
+    }
+
+    /// The close's discard notes its removal for the watcher, so the file
+    /// leaving its path reads as the closing window's. A file it puts back,
+    /// at its name or beside it, is not that window's write: the note is
+    /// withdrawn before the file is back, so its return reads as any other
+    /// program's create, as does the file another program put at the name.
+    /// A file it removes stays noted for the closing window.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_empty_file_discard_notes_only_the_removal_it_makes() {
+        use crate::self_writes::SelfWriteOrigin;
+        use chan_workspace::workspace::empty_removal_hooks::{at, Step};
+        use std::io::Write as _;
+        let (_cfg, root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        for name in ["kept.md", "beside.md", "empty.md"] {
+            workspace.write_text(name, "").unwrap();
+        }
+        let write_into = |name: &str| {
+            let file = root.path().join(name);
+            move || {
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&file)
+                    .unwrap()
+                    .write_all(b"agent text\n")
+                    .unwrap();
+            }
+        };
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut hooks = vec![
+            at(
+                &workspace.root().join("kept.md"),
+                Step::Looked,
+                write_into("kept.md"),
+            ),
+            at(
+                &workspace.root().join("beside.md"),
+                Step::Looked,
+                write_into("beside.md"),
+            ),
+            at(&workspace.root().join("beside.md"), Step::MovedAside, {
+                let file = root.path().join("beside.md");
+                move || std::fs::write(&file, "another program's file\n").unwrap()
+            }),
+        ];
+        for (name, watched) in [
+            ("kept.md", vec!["kept.md"]),
+            ("beside.md", vec!["beside.md", "beside copy.md"]),
+        ] {
+            let (state, seen) = (Arc::clone(&state), Arc::clone(&seen));
+            hooks.push(at(&workspace.root().join(name), Step::PutBack, move || {
+                for path in watched {
+                    let origin = state.self_writes.origin(path);
+                    seen.lock().unwrap().push((path, origin));
+                }
+            }));
+        }
+
+        let mut answers = Vec::new();
+        for name in ["kept.md", "beside.md", "empty.md"] {
+            let (status, _) = http(
+                &state,
+                "DELETE",
+                &format!("/api/fs/{name}?if_empty=1&w=w-closing"),
+                "",
+            )
+            .await;
+            answers.push((name, status));
+        }
+        drop(hooks);
+        assert_eq!(
+            answers,
+            [
+                ("kept.md", StatusCode::CONFLICT),
+                ("beside.md", StatusCode::CONFLICT),
+                ("empty.md", StatusCode::NO_CONTENT),
+            ],
+            "fixture: two files kept, the empty one removed"
+        );
+        assert_eq!(
+            (
+                seen.lock().unwrap().clone(),
+                state.self_writes.origin("empty.md"),
+            ),
+            (
+                vec![
+                    ("kept.md", SelfWriteOrigin::Unnoted),
+                    ("beside.md", SelfWriteOrigin::Unnoted),
+                    ("beside copy.md", SelfWriteOrigin::Unnoted),
+                ],
+                SelfWriteOrigin::Window("w-closing".into()),
+            ),
+            "(each path's note as a file came back, the removed file's note)"
+        );
     }
 
     /// The close's discard is a write like any other: while the workspace's

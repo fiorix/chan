@@ -778,6 +778,9 @@ pub mod empty_removal_hooks {
         Looked,
         /// After the move aside, before the moved file is judged.
         MovedAside,
+        /// After a file found filled went back to its name, or beside it,
+        /// before the removal answers.
+        PutBack,
     }
 
     type Key = (PathBuf, Step);
@@ -2789,11 +2792,17 @@ impl Workspace {
     /// aside, it is kept beside that name instead, under the first free
     /// `<stem> copy<ext>` name, and nothing at the name is touched.
     ///
+    /// `before_return` runs once, before a file moved aside goes back to its
+    /// name or beside it (found filled, or refused by the trash): a caller
+    /// that noted the removal for the watcher withdraws that note there, so
+    /// the file's return reads as a create by whoever filled it, not as the
+    /// caller's write.
+    ///
     /// What this cannot see is a program that holds the file open from
     /// before the move and writes to it after the moved file's look: that
     /// text goes to the trash with the file, where `trash_restore` gets it
     /// back.
-    pub fn remove_if_empty(&self, rel: &str) -> Result<EmptyRemoval> {
+    pub fn remove_if_empty(&self, rel: &str, before_return: impl FnOnce()) -> Result<EmptyRemoval> {
         let rel_path = self.rel(rel)?;
         let rel_key = fs_ops::rel_path_text(&rel_path);
         let rel = rel_key.as_str();
@@ -2836,6 +2845,7 @@ impl Workspace {
                 .and_then(|file| file.metadata())
                 .is_ok_and(|meta| meta.is_file() && meta.len() == 0);
         if !moved_is_empty {
+            before_return();
             return self.put_back(&aside, &rel_path, rel);
         }
         let abs = self.entry.root_path.join(&rel_path);
@@ -2848,6 +2858,7 @@ impl Workspace {
             false,
         ) {
             // Nothing in it, but a file left aside is out of sight.
+            before_return();
             let _ = self.put_back(&aside, &rel_path, rel);
             return Err(error);
         }
@@ -2867,8 +2878,20 @@ impl Workspace {
                 ),
             )
         };
+        #[cfg(any(test, feature = "test-hooks"))]
+        let returned = || {
+            empty_removal_hooks::run(
+                &self.root().join(rel_path),
+                empty_removal_hooks::Step::PutBack,
+            )
+        };
+        #[cfg(not(any(test, feature = "test-hooks")))]
+        let returned = || {};
         match self.fs.rename_no_replace(aside, rel_path) {
-            Ok(()) => return Ok(EmptyRemoval::Kept),
+            Ok(()) => {
+                returned();
+                return Ok(EmptyRemoval::Kept);
+            }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(error) => return Err(stranded(error)),
         }
@@ -2883,8 +2906,14 @@ impl Workspace {
         for _ in 0..PUT_BACK_ATTEMPTS {
             let beside = self.fs.resolve_free_name(&folder, leaf)?;
             match self.fs.rename_no_replace(aside, Path::new(&beside)) {
-                Ok(()) if beside == rel => return Ok(EmptyRemoval::Kept),
-                Ok(()) => return Ok(EmptyRemoval::KeptBeside(beside)),
+                Ok(()) if beside == rel => {
+                    returned();
+                    return Ok(EmptyRemoval::Kept);
+                }
+                Ok(()) => {
+                    returned();
+                    return Ok(EmptyRemoval::KeptBeside(beside));
+                }
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(error) => return Err(stranded(error)),
             }
