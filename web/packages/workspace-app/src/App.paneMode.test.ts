@@ -12,7 +12,8 @@
 // Enter then finds the draft stale. A tab closed during the mode leaves the
 // draft too, and its text is not sent again. No strip tab is dragged while
 // the mode is up. An Enter or a dock toggle the commit refuses does nothing
-// more.
+// more. A right-click on a strip tab moves the draft's focus and leaves the
+// layout's where it was.
 // A draft gone stale answers only Escape and h. Outside it, the spawn commands
 // and the new-terminal chord open at the focused tab's folder, and the pane
 // commands close tabs, panes and empty sides. Cmd+W closes a tab the same way
@@ -59,6 +60,7 @@ import {
   browserSidePanes, discardWindowSession, onWatchEvent, scheduleSessionSave, ui, uiPathPrompt, uiPrompt,
 } from "./state/store.svelte";
 import {
+  activePane,
   allTerminalTabs,
   applyTerminalRoster,
   cancelPaneMode,
@@ -561,6 +563,64 @@ describe("the strip's close button on a file tab the draft moved", () => {
     closeButton(fresh)!.click();
 
     await closedForGood();
+  });
+});
+
+describe("a right-click on a strip tab while the mode is up", () => {
+  /// The README's pane and the doc's pane beside it, the doc's focused.
+  /// Answers the doc's pane.
+  async function readmeThenDoc(): Promise<string> {
+    resetLayout([fileTab({ id: "readme", path: "README.md", content: "hello", saved: "hello" })]);
+    const other = splitPane("pane-test", "row")!;
+    leaf(layout, other).tabs.push(DOC());
+    leaf(layout, other).activeTabId = "doc";
+    await settle();
+    return other;
+  }
+
+  /// Right-click `part` of the doc's strip tab in the pane the window draws
+  /// under `paneId`, then leave the mode and the tab's menu with Escape.
+  /// Answers the focus of each tree while the menu was up, and the layout's
+  /// after the mode.
+  async function rightClicked(paneId: string, part: string) {
+    const target = document.querySelector(`.pane[data-pane-id="${paneId}"] .tab[title="notes/a.md"] ${part}`);
+    target!.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 10, clientY: 10 }));
+    await settle();
+    const during = { layout: layout.activePaneId, draft: draft().activePaneId };
+    await keys("Escape");
+    await keys("Escape");
+    return { during, mode: paneMode.active, after: layout.activePaneId, names: activePane().id };
+  }
+
+  test.each([".tab-label", ".path"])("on %s, in a pane only the draft has: the layout's focus stays on a pane of the layout", async (part) => {
+    const other = await readmeThenDoc();
+    await enterHybridNav();
+    await keys("/");
+    const fresh = draft().activePaneId;
+    await keys("a", "ArrowLeft");
+    expect({ inLayout: fresh in layout.nodes, focus: draft().activePaneId === fresh }).toEqual({ inLayout: false, focus: false });
+
+    expect(await rightClicked(fresh, part)).toEqual({
+      during: { layout: other, draft: fresh },
+      mode: false,
+      after: other,
+      names: other,
+    });
+  });
+
+  test.each([".tab-label", ".path"])("on %s, in a pane the layout has too: the layout's focus is not moved", async (part) => {
+    const other = await readmeThenDoc();
+    await enterHybridNav();
+    await keys("a", "ArrowRight");
+    expect({ drawn: leaf(draft(), "pane-test").tabs.map((tab) => tab.id), focus: draft().activePaneId })
+      .toEqual({ drawn: ["doc"], focus: other });
+
+    expect(await rightClicked("pane-test", part)).toEqual({
+      during: { layout: other, draft: "pane-test" },
+      mode: false,
+      after: other,
+      names: other,
+    });
   });
 });
 

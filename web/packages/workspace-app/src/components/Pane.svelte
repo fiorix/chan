@@ -231,6 +231,14 @@
     return visibleTabs.some((candidate) => candidate.id === tab.id);
   }
 
+  /// Put the layout's focus on this pane, for a right-click on one of its
+  /// tabs. Not while Hybrid Nav is up: this pane is then the draft's, whose
+  /// own focus the selection has moved, and it can be a pane the layout
+  /// lacks, which the layout's focus must never name.
+  function focusLayoutOnThisPane(): void {
+    if (!paneMode.active) layout.activePaneId = pane.id;
+  }
+
   function isLiveActive(tab: Tab): boolean {
     return !paneMode.active && tab.id === visibleActiveTabId && isVisibleTab(tab);
   }
@@ -1455,6 +1463,7 @@
         <button
           role="menuitem"
           class="menu-row-indent"
+          disabled={paneMode.active}
           onclick={() => runChoiceOption(option)}
           title={shellProfiles().find((profile) => profile.id === option.id)?.program}
         >
@@ -1660,7 +1669,7 @@
           e.stopPropagation();
           selectTabInPane(pane.id, t.id);
           if (t.kind === "terminal") setTerminalActivity(t, false);
-          layout.activePaneId = pane.id;
+          focusLayoutOnThisPane();
           openTabMenu(t.id, {
             left: e.clientX,
             top: e.clientY,
@@ -1770,7 +1779,7 @@
               e.stopPropagation();
               selectTabInPane(pane.id, t.id);
               if (t.kind === "terminal") setTerminalActivity(t, false);
-              layout.activePaneId = pane.id;
+              focusLayoutOnThisPane();
               openTabMenu(t.id, {
                 left: e.clientX,
                 top: e.clientY,
@@ -1947,12 +1956,16 @@
             </button>
           </li>
         {/if}
-        <!-- Spawn rows follow the same mode and capability gates as commands. -->
+        <!-- Spawn rows follow the same mode and capability gates as commands.
+             They, the shell rows under New terminal and Close pane act on
+             the layout, so none is offered while Hybrid Nav is up: the
+             window shows the draft then, and the mode's own keys stage
+             tabs and splits into it. -->
         <li class="sep" role="separator"></li>
         {#each availableAppRows as row (row.id)}
           {@const Icon = row.icon}
           <li>
-            <button role="menuitem" onclick={() => runAppRow(row.id)}>
+            <button role="menuitem" disabled={paneMode.active} onclick={() => runAppRow(row.id)}>
               <Icon size={16} strokeWidth={1.75} aria-hidden="true" />
               <span class="menu-row-label">{row.title}</span>
               <span class="menu-row-chord">{chordLabel(row.id)}</span>
@@ -1983,7 +1996,7 @@
         {/each}
         <li class="sep" role="separator"></li>
         <li>
-          <button role="menuitem" onclick={() => { dispatchCommand("app.pane.kill"); closePaneHamburgerMenu(); }}>
+          <button role="menuitem" disabled={paneMode.active} onclick={() => { dispatchCommand("app.pane.kill"); closePaneHamburgerMenu(); }}>
             <X size={16} strokeWidth={1.75} aria-hidden="true" />
             <span class="menu-row-label">{commandTitle("app.pane.kill")}</span>
             <span class="menu-row-chord">{chordLabel("app.pane.kill")}</span>

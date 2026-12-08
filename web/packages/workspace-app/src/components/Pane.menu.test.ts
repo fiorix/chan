@@ -9,9 +9,10 @@
 // that shell. Every row takes its words from the catalog: a spawner, Hybrid
 // Nav, Search workspace and Close pane from their commands, a focus colour
 // and a shell from the options of the choices that list them in the
-// launcher, and the launcher's own row from the shortcut table. The phone
-// apps' Reload window row is tested with the host stubs it needs in
-// Pane.contextMenu.test.ts.
+// launcher, and the launcher's own row from the shortcut table. While Hybrid
+// Nav is up the rows that act on the layout are disabled: the Apps rows, the
+// shell rows and Close pane. The phone apps' Reload window row is tested with
+// the host stubs it needs in Pane.contextMenu.test.ts.
 
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
@@ -27,7 +28,7 @@ import type { TerminalShellsResponse } from "../api/types";
 import { draftServerPath } from "../__tests__/drafts";
 import { reloadShellProfiles } from "../state/shellProfiles.svelte";
 import { searchPanel, ui } from "../state/store.svelte";
-import { layout, type LeafNode } from "../state/tabs.svelte";
+import { cancelPaneMode, layout, paneMode, type LeafNode } from "../state/tabs.svelte";
 
 stubAppEnvironment();
 
@@ -241,5 +242,31 @@ describe("New terminal's shell rows", () => {
       expect((layout.nodes["pane-test"] as LeafNode).tabs).toMatchObject([{ kind: "terminal", profile: "bash" }]),
     );
     await seatedGhostty();
+  });
+
+  /// The words of the menu's disabled lines, in the menu's order.
+  function disabledLabels(menu: HTMLElement): string[] {
+    return [...menu.querySelectorAll<HTMLButtonElement>("button:disabled")].map(
+      (button) => (button.querySelector(".menu-row-label") ?? button).textContent?.trim() ?? "",
+    );
+  }
+
+  test("while Hybrid Nav is up the rows that act on the layout are disabled: every Apps row, each shell and Close pane, and no other", async () => {
+    const menu = await openMenu();
+    expect(disabledLabels(menu)).toEqual([]);
+    row(menu, "Hybrid Nav").click();
+    await settle();
+    try {
+      expect(paneMode.active).toBe(true);
+
+      expectWords(disabledLabels(await openMenu()), [
+        ...SPAWNERS,
+        { choice: "app.terminal.profile", option: "bash" },
+        { choice: "app.terminal.profile", option: "zsh" },
+        { command: "app.pane.kill" },
+      ]);
+    } finally {
+      cancelPaneMode();
+    }
   });
 });
