@@ -2865,13 +2865,15 @@ export class DocSession {
   takeResolvedText(answer: ResolvedText, took: ResolutionTook): void {
     if (took === "server") {
       // The answer says what the server held when it resolved, and it can
-      // reach the page after frames the server sent later. Where the shadow
-      // is past the version the answer names, this session has heard the
-      // server since, another conflict with the disk included, and the tab's
-      // conflict is as the socket last said, not as the older answer says.
-      if (this.haveSnapshot && answer.version !== null && versionLineage(answer.epoch, this.shadowEpoch) !== "other" &&
-          this.shadowVersion > answer.version) {
-        this.tab.diskConflicted = this.shadowConflicted;
+      // reach the page after frames the server sent later: another conflict
+      // with the disk at the version the answer names, or one a later server
+      // object holds. A session that has heard the server knows its conflict
+      // from the socket, which says the resolution's end too, so the tab's
+      // conflict is the session's word and never the answer's. That word is
+      // on the tab only once the first attach is judged, as a `conflict`
+      // frame's is.
+      if (this.haveSnapshot) {
+        this.tab.diskConflicted = !this.firstAttachChoice && this.firstAttachBase === null && this.shadowConflicted;
       }
       if (this.textKnownWritten()) endUnsavedMark(this.tab, "chosen");
       return;

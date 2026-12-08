@@ -1327,16 +1327,51 @@ describe("Overwrite disk whose answer is older than what the session has heard s
       text: text(f.view) }).toEqual({ resolved: false, said: true, after: true, server: true, text: "helloYZ" });
   });
 
-  // A guard: an answer the session has heard nothing past ends the conflict
-  // on the tab, whether or not the socket's own word of it has come.
-  test("with nothing heard since, the answer ends the conflict on the tab", async () => {
+  // The session's shadow is at the version the answer names, so nothing the
+  // version counts tells the two apart: the conflict is still the session's
+  // word, not the older answer's.
+  test("another conflict the session said at the same version stands: the answer does not end it on the tab", async () => {
+    const f = await setup();
+    await confirmed(f, "Y");
+    f.authority.disk = "from disk";
+    f.authority.conflict(true);
+    await f.socket.drain(); await f.observerSocket.drain();
+    let answer: (() => void) | undefined;
+    vi.spyOn(api, "resolveSessionConflict").mockImplementation(async () => {
+      const resolved = await f.authority.resolveOverwrite();
+      await new Promise<void>((resolve) => { answer = resolve; });
+      return resolved as Awaited<ReturnType<typeof api.resolveSessionConflict>>;
+    });
+    const overwriting = overwriteDiskConflict("writer");
+    await micro();
+    if (confirmState.open) resolveConfirm(true);
+    for (let i = 0; i < 10 && answer === undefined; i++) await micro();
+    await f.socket.drain(); await f.observerSocket.drain();
+    const resolved = writer().diskConflicted === true;
+    // Another program writes the file again, with nothing typed since.
+    f.authority.disk = "again";
+    f.authority.conflict(true);
+    await f.socket.drain(); await f.observerSocket.drain();
+    const said = writer().diskConflicted === true;
+    answer!();
+    await overwriting;
+    await micro();
+
+    expect({ resolved, said, after: writer().diskConflicted === true, server: f.authority.conflicted }).toEqual({
+      resolved: false, said: true, after: true, server: true,
+    });
+  });
+
+  // The answer alone ends nothing on a tab its session holds: the session's
+  // own word does, when the socket brings it.
+  test("with the socket's word of the resolution not heard yet, the tab stays in conflict until the socket says it ended", async () => {
     const f = await setup();
     await confirmed(f, "Y");
     f.authority.disk = "from disk";
     f.authority.conflict(true);
     await f.socket.drain(); await f.observerSocket.drain();
     vi.spyOn(api, "resolveSessionConflict").mockImplementation(async () => {
-      // The server resolves, and its frames do not reach the page.
+      // The server resolves, and its frames have not reached the page.
       f.authority.conflicted = false;
       f.authority.dirty = false;
       f.authority.disk = f.authority.text.toString();
@@ -1350,8 +1385,66 @@ describe("Overwrite disk whose answer is older than what the session has heard s
     if (confirmState.open) resolveConfirm(true);
     await overwriting;
     await micro();
+    const answered = writer().diskConflicted === true;
+    f.authority.conflict(false);
+    await f.socket.drain(); await f.observerSocket.drain();
 
-    expect({ before, after: writer().diskConflicted === true }).toEqual({ before: true, after: false });
+    expect({ before, answered, heard: writer().diskConflicted === true, server: f.authority.conflicted }).toEqual({
+      before: true, answered: true, heard: false, server: false,
+    });
+  });
+
+  // The session's word is on the tab only once its first attach is judged: a
+  // choice that opened while the request was out holds the tab's text, and
+  // the conflict's question waits behind it.
+  test("a choice that opened while the request was out keeps the conflict off the tab: the answer puts none back", async () => {
+    const f = await setup();
+    await confirmed(f, "Y");
+    f.authority.disk = "from disk";
+    f.authority.conflict(true);
+    await f.socket.drain(); await f.observerSocket.drain();
+    let answer: (() => void) | undefined;
+    vi.spyOn(api, "resolveSessionConflict").mockImplementation(async () => {
+      await new Promise<void>((resolve) => { answer = resolve; });
+      return { path: "notes/a.md", content: "helloY", mtime: 3, mtime_ns: "3000000000", authority_version: f.authority.version,
+        authority_epoch: f.authority.epoch, disk_conflicted: false, writable: true } as Awaited<ReturnType<typeof api.resolveSessionConflict>>;
+    });
+    const overwriting = overwriteDiskConflict("writer");
+    await micro();
+    if (confirmState.open) resolveConfirm(true);
+    for (let i = 0; i < 10 && answer === undefined; i++) await micro();
+    // The editor holds an edit the server has not taken when a snapshot of
+    // another text, still in conflict, replaces the shadow: the session asks.
+    append(f.view, "Z"); await micro();
+    f.socket.inbound.push({ ...f.authority.snapshot(), doc: "another text", version: f.authority.version + 5, dirty: true, conflicted: true });
+    await f.socket.drain();
+    const asked = { choice: f.session.firstAttachChoicePending(), conflict: writer().diskConflicted === true };
+    answer!();
+    await overwriting;
+    await micro();
+
+    expect({ asked, after: writer().diskConflicted === true, choice: f.session.firstAttachChoicePending() }).toEqual({
+      asked: { choice: true, conflict: false }, after: false, choice: true,
+    });
+  });
+
+  // A guard: a session that has heard the server say nothing yet has no word
+  // of its own, and the tab takes the answer's, whichever it is.
+  test.each([[false, "ended"], [true, "still held"]] as const)("before the session's first snapshot, the tab takes the answer's word of the conflict: %s, %s", async (held, _what) => {
+    resetLayout([fileTab({ id: "writer", mode: "source", content: "hello", saved: "hello", diskConflicted: true })]);
+    const authority = new Authority("hello");
+    server = authority;
+    acquireDocSession(readTab("writer")!);
+    vi.spyOn(api, "resolveSessionConflict").mockResolvedValue({ path: "notes/a.md", content: "hello", mtime: 3, mtime_ns: "3000000000",
+      authority_version: 0, authority_epoch: authority.epoch, disk_conflicted: held, writable: true } as Awaited<ReturnType<typeof api.resolveSessionConflict>>);
+    const before = writer().diskConflicted === true;
+    const overwriting = overwriteDiskConflict("writer");
+    await micro();
+    if (confirmState.open) resolveConfirm(true);
+    await overwriting;
+    await micro();
+
+    expect({ before, after: writer().diskConflicted === true }).toEqual({ before: true, after: held });
   });
 });
 
@@ -8627,7 +8720,11 @@ describe("a disk conflict's resolution ends nothing that is not settled and eras
     commitPaneMode();
     resolveConfirm(true);
     await overwriting;
-    expect(writer().diskConflicted).toBe(false);
+    // The tab's conflict is its session's word, which the socket brings.
+    const answered = { conflict: writer().diskConflicted, banner: writer().externalChange };
+    f.authority.conflict(false);
+    await f.socket.drain(); await f.observerSocket.drain();
+    expect({ answered, heard: writer().diskConflicted }).toEqual({ answered: { conflict: true, banner: false }, heard: false });
   });
 
   test("the conflict ends while Overwrite disk asks to confirm: the answer to the question resolves nothing", async () => {
