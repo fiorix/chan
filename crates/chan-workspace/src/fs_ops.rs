@@ -3587,6 +3587,39 @@ mod tests {
         );
     }
 
+    /// A compare-and-swap write that expects no file creates one only where
+    /// none is: a file another program puts at the path after the write's
+    /// last look and before its rename keeps its name and its bytes, the
+    /// write is the conflict naming that file's time, and no temporary is
+    /// left.
+    #[test]
+    fn a_write_expecting_no_file_never_replaces_one_put_there_before_its_rename() {
+        let (_cfg, root, workspace) = workspace_fixture();
+        let file = root.path().join("a.md");
+        let _hook =
+            crate::workspace::cas_write_hooks::before_publish(&workspace.root().join("a.md"), {
+                let file = file.clone();
+                move || std::fs::write(&file, "theirs").unwrap()
+            });
+        let written = match workspace.write_text_if_unchanged("a.md", None, None, "mine") {
+            Err(ChanError::WriteConflict { current_mtime_ns }) => Ok(current_mtime_ns),
+            other => Err(format!("{other:?}")),
+        };
+        assert_eq!(
+            (
+                written,
+                std::fs::read_to_string(&file).unwrap(),
+                std::fs::read_dir(root.path()).unwrap().count(),
+            ),
+            (
+                Ok(workspace.stat("a.md").unwrap().mtime_ns),
+                "theirs".to_string(),
+                1
+            ),
+            "(the write, the file, the entries)"
+        );
+    }
+
     #[test]
     fn atomic_stream_feed_error_leaves_no_target_or_temp() {
         let (_cfg, root, workspace) = workspace_fixture();

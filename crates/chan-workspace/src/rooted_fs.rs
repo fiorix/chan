@@ -962,6 +962,10 @@ impl RootedFs {
     }
 
     /// CAS write against the mtime token and optional last-observed bytes.
+    /// A write that expects no file publishes only where none is, by the
+    /// rename that refuses an existing name, so a file put at the path after
+    /// the look below keeps its name and the write is the conflict naming
+    /// its time.
     pub(crate) fn write_text_if_unchanged(
         &self,
         rel: &str,
@@ -987,7 +991,13 @@ impl RootedFs {
                 current_mtime_ns: current,
             });
         }
-        self.write_atomic_stream(rel, AtomicWriteKind::Text, |sink| {
+        let publication = match expected_mtime_ns {
+            None => fs_ops::Publication::CreateOnly,
+            Some(_) => fs_ops::Publication::Replace,
+        };
+        self.write_atomic_stream_as(rel, AtomicWriteKind::Text, publication, |sink| {
+            #[cfg(any(test, feature = "test-hooks"))]
+            crate::workspace::cas_write_hooks::run(&self.root_path.join(rel));
             sink.write_chunk(content.as_bytes())
         })
         .map(|_| ())

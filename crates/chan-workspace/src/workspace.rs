@@ -820,6 +820,59 @@ pub mod empty_removal_hooks {
     }
 }
 
+/// A test's step inside a compare-and-swap text write
+/// ([`Workspace::write_text_if_unchanged`]), after the write's every look at
+/// the file and before the rename that publishes it, so the test can put a
+/// file at the path in between.
+///
+/// Compiled for this crate's tests and for downstream test builds that
+/// enable `test-hooks`. A hook is keyed by the file's path under the
+/// workspace's root ([`Workspace::root`]), runs once, in the next such write
+/// of that file, and the guard [`before_publish`] returns removes a hook no
+/// write ran.
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub mod cas_write_hooks {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{LazyLock, Mutex, PoisonError};
+
+    type Hook = Box<dyn FnOnce() + Send>;
+    static HOOKS: LazyLock<Mutex<HashMap<PathBuf, Hook>>> = LazyLock::new(Default::default);
+
+    /// Removes its hook if no write ran it.
+    pub struct HookGuard(PathBuf);
+
+    impl Drop for HookGuard {
+        fn drop(&mut self) {
+            HOOKS
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&self.0);
+        }
+    }
+
+    /// Run `hook` once in the next compare-and-swap write of the file at
+    /// `path`, just before its rename.
+    pub fn before_publish(path: &Path, hook: impl FnOnce() + Send + 'static) -> HookGuard {
+        HOOKS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(path.to_path_buf(), Box::new(hook));
+        HookGuard(path.to_path_buf())
+    }
+
+    pub(crate) fn run(path: &Path) {
+        let hook = HOOKS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(path);
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+}
+
 /// One-shot faults at the pending-write journal's persistence boundary.
 ///
 /// Compiled for this crate's tests and for downstream test builds that
@@ -2477,7 +2530,10 @@ impl Workspace {
     /// and the check degrades gracefully.
     ///
     /// Conventions for `expected_mtime_ns`:
-    ///   - `None` + missing file: create.
+    ///   - `None` + missing file: create, only where no file is by the
+    ///     rename: a file another writer put at the path after the check
+    ///     keeps its name, and the write is `WriteConflict` naming its
+    ///     time.
     ///   - `None` + existing file: `WriteConflict`. The caller did
     ///     not know a file was there; treating that as a silent
     ///     overwrite would be the bug we're trying to prevent.
@@ -2497,11 +2553,11 @@ impl Workspace {
     /// Callers holding no such belief pass `None` and get the mtime
     /// test alone.
     ///
-    /// Residual race: between the check and the atomic rename, another
-    /// writer can land. The window is small (one read at most between
-    /// the two) and the next watcher event will surface the foreign
-    /// change so the editor can re-prompt. Callers that need stronger
-    /// semantics must serialize at a higher level.
+    /// Residual race: with a token, between the check and the atomic
+    /// rename, another writer can land. The window is small (one read at
+    /// most between the two) and the next watcher event will surface the
+    /// foreign change so the editor can re-prompt. Callers that need
+    /// stronger semantics must serialize at a higher level.
     pub fn write_text_if_unchanged(
         &self,
         rel: &str,

@@ -15312,6 +15312,90 @@ mod text_safety_tests {
         );
     }
 
+    /// Put "theirs\n" at `rel` in the next compare-and-swap write of it,
+    /// after that write's last look and before its rename.
+    fn theirs_before_publish(
+        workspace: &chan_workspace::Workspace,
+        rel: &str,
+    ) -> chan_workspace::workspace::cas_write_hooks::HookGuard {
+        let file = workspace.root().join(rel);
+        chan_workspace::workspace::cas_write_hooks::before_publish(&file.clone(), move || {
+            std::fs::write(&file, "theirs\n").unwrap()
+        })
+    }
+
+    /// A session's write that names no file time creates its file only where
+    /// none is: a file another program puts at the path after the write's
+    /// last look and before its rename keeps its name and its bytes, and the
+    /// session keeps its text, unwritten, to meet that file as a change on
+    /// disk. The flusher's write of a session that holds no file time, and
+    /// Overwrite of a conflict over the file's removal, whose write names no
+    /// file time either.
+    #[tokio::test]
+    async fn a_session_write_naming_no_file_time_never_replaces_a_file_put_there_before_its_rename()
+    {
+        let (_cfg, root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        let (page, _frames, _) = session_with_no_file_time(&state, root.path()).await;
+        let hook = theirs_before_publish(&workspace, "n.md");
+        let flushed = flush_session(page.session(), &workspace, &state.self_writes).await;
+        drop(hook);
+        let flusher = (
+            flushed,
+            std::fs::read_to_string(root.path().join("n.md")).unwrap(),
+            session_text(&state, "n.md"),
+        );
+
+        let (_cfg, root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("o.md", "hello").unwrap();
+        let (page, mut frames, snapshot) = attach_page(&state, "o.md", "w-page").await;
+        let epoch = snapshot["epoch"].as_str().unwrap().to_string();
+        page.push(0, Some(&epoch), vec![update("page", json!([5, [0, "Y"]]))])
+            .unwrap();
+        std::fs::remove_file(root.path().join("o.md")).unwrap();
+        let removed = WatchEvent::file(WatchKind::Removed, "o.md", WorkspaceGeneration::default());
+        state
+            .doc_sessions
+            .reconcile_event(&workspace, removed)
+            .await;
+        page.session().test_backdate_pending_removal();
+        state.doc_sessions.reconcile_pending(&workspace).await;
+        drain(&mut frames);
+        assert_eq!(
+            page.session().http_write_view().conflict_mtime_ns,
+            Some(None),
+            "fixture: the session holds a conflict over the file's removal"
+        );
+        let hook = theirs_before_publish(&workspace, "o.md");
+        let (overwrote, _) = http(
+            &state,
+            "POST",
+            "/api/session-conflicts/resolve",
+            r#"{"path":"o.md","action":"overwrite"}"#,
+        )
+        .await;
+        drop(hook);
+        let overwrite = (
+            overwrote,
+            std::fs::read_to_string(root.path().join("o.md")).unwrap(),
+            session_text(&state, "o.md"),
+        );
+
+        assert_eq!(
+            (flusher, overwrite),
+            (
+                (false, "theirs\n".to_string(), "helloY".to_string()),
+                (
+                    StatusCode::CONFLICT,
+                    "theirs\n".to_string(),
+                    "helloY".to_string()
+                ),
+            ),
+            "(the write's answer, the file, the session's text): the flusher's, then Overwrite's"
+        );
+    }
+
     /// The close of a tab whose live session the page emptied: the session
     /// writes the empty text on its own clock, and the discard that follows
     /// at once answers by that text, not by the file the session has not
