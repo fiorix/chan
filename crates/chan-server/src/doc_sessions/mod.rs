@@ -2868,9 +2868,10 @@ impl DocAttachHandle {
 
     /// Explicit catch-up: inside the log answers the missing updates,
     /// outside it answers a fresh snapshot; at the current version
-    /// answers nothing. `epoch` is read as on a resume: a version named
-    /// with another object's id is outside this object's log whatever the
-    /// number.
+    /// answers nothing. A version named with another object's id is
+    /// outside this object's log whatever the number, as on a resume; one
+    /// named with no id is read as this object's, the one the pulling
+    /// socket is attached to, where a resume would answer a snapshot.
     pub fn pull(&self, version: u64, epoch: Option<&str>) {
         let st = self.session.lock_state();
         let same_object = epoch.is_none_or(|named| named == self.session.epoch);
