@@ -7201,7 +7201,10 @@ export type ResolvedText = {
 /// replacement, which it would send as the tab's own edit and so remove
 /// edits the server has not confirmed yet; the base the tab names is
 /// written only by the session's one gate; and the unsaved mark and a push
-/// in doubt end only where the session knows them settled.
+/// in doubt end only where the session knows them settled. A drawing's
+/// session takes an Overwrite's answer where a board holds its scene: the
+/// tab's scene, its version and its conflict with the disk are that
+/// session's word, and the answer replaces none of them.
 ///
 /// Any other tab takes the answer's text, saved text and tokens here, and
 /// its marks end with the buffer the answer replaces (create only too, where
@@ -7209,8 +7212,10 @@ export type ResolvedText = {
 /// other than the answer's, and the person kept the server's text: the tab
 /// then keeps its text, the base it descends from and its marks, the status
 /// line says its text was not written, and its next save meets the server,
-/// settled now, as a write or a conflict. A drawing's tab, whose session
-/// takes no answer, does the same.
+/// settled now, as a write or a conflict. So does a drawing's tab wherever
+/// its session does not take the answer: on a Reload, whose text reaches a
+/// board only as the tab's buffer, and on an Overwrite while no board has
+/// adopted the session's scene or the session has stopped owning the saves.
 function adoptConflictResolution(tab: FileTab, response: FileResponse, took: ResolutionTook): void {
   const live = liveFileTabById(tab.id) ?? tab;
   if (resolutionMetNoFile(response)) {
@@ -7278,7 +7283,11 @@ function adoptConflictResolution(tab: FileTab, response: FileResponse, took: Res
 /// written over what the session mirrors, its word of the disk conflict
 /// included. A tab with no session has only the answer: it takes the
 /// conflict's end from it and is told by the changed-on-disk banner, and
-/// its next save meets the file as a write or the conflict.
+/// its next save meets the file as a write or the conflict. A drawing's
+/// session holds its tab's saves only through a connection outage, so
+/// outside one the drawing's tab takes the conflict's end from the answer
+/// too, as it must: a Reload that changes the scene reaches the session as
+/// an update, which says nothing of the conflict.
 function adoptDiskResolution(tab: FileTab, response: FileResponse, over: string): void {
   const asked = liveFileTabById(tab.id) ?? tab;
   if (!resolutionMetNoFile(response) && editedSince(asked, over, response.content)) {
@@ -7706,8 +7715,10 @@ export type LiveSessionKind = {
   /// text `took` names. A session that holds the tab's saves takes what the
   /// tab takes of it, its text and the base it names, through its own gate,
   /// settles the unsaved mark and a push in doubt by what it knows, and
-  /// answers true; the classic adoption then does none of it. A kind with no
-  /// such gate answers false and leaves the classic adoption standing.
+  /// answers true; the classic adoption then does none of it. A drawing's
+  /// session answers true for an Overwrite's answer where a board holds its
+  /// scene, and keeps the scene and the conflict with the disk as its frames
+  /// said them. An answer of false leaves the classic adoption standing.
   tookResolution: (tabId: string, answer: ResolvedText, took: ResolutionTook) => boolean;
   /// Optional first-document-attach choice handler. Only the owning
   /// session kind answers; classic and scene conflicts use their paths.

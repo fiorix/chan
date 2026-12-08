@@ -63,6 +63,8 @@ import {
   type DocSyncStatus,
   type FileTab,
   type PushSettlement,
+  type ResolutionTook,
+  type ResolvedText,
 } from "./tabs.svelte";
 
 /// Feature flag. Default ON; localStorage `chan.scenesync = "0"` opts a
@@ -406,6 +408,12 @@ export class SceneSession {
   /// snapshot lands: it holds nothing a peer made, so it has no authority to
   /// reach, while a key its user picks there is a claim like any other.
   private canvasAdopted = false;
+  /// Whether a board bound to this session has adopted its scene, at any
+  /// time. From then on the tab's buffer is a board's mirror of what the
+  /// authority said, and what the session confirmed of this window's is in
+  /// it. A session no board has adopted the scene of speaks for no buffer:
+  /// its tab holds the text of its load.
+  private boardAdopted = false;
 
   /// The scene replayed into a canvas that binds after the frames landed:
   /// snapshot and update frames, plus this window's own pushes, each with
@@ -441,6 +449,11 @@ export class SceneSession {
   /// scene, so `flush()` can resolve immediately when there is nothing
   /// unflushed.
   private serverDirty = false;
+  /// Whether the authority held a disk conflict at the last snapshot this
+  /// session took. Only a snapshot says so, and it is this session's word of
+  /// the conflict where a resolution's answer says another
+  /// (`takesResolution`).
+  private shadowConflicted = false;
   /// The save error this session wrote: for a flush the server could not
   /// make, or for a save it refused for want of a board. A flush that lands
   /// clears it, and only it: an error the classic save wrote stays until a
@@ -593,6 +606,37 @@ export class SceneSession {
       this.queued.appState = null;
       this.queued.claim = null;
     }
+  }
+
+  /// The answer of a disk conflict's resolution reached the tab, having kept
+  /// the text `took` names. True where this session takes it for the tab, and
+  /// the classic adoption then replaces nothing.
+  ///
+  /// The answer says what the server held when it resolved, and it can reach
+  /// the page after frames the server sent later: a stroke it took since, of
+  /// this window's or another's, or another conflict with the disk, at the
+  /// very version the answer names. Where a board has adopted this session's
+  /// scene and the session holds the tab's saves, the tab's buffer is that
+  /// board's mirror of the session's frames, so an Overwrite's answer, which
+  /// kept the server's own scene, replaces nothing of it: the scene, the
+  /// version and the file's time stay the ones the frames named, and the
+  /// tab's conflict with the disk is the last snapshot's word, which the
+  /// snapshot the authority sends every attachment after an Overwrite ends.
+  /// The unsaved mark is left to the flush that follows the Overwrite's
+  /// write, as after any write.
+  ///
+  /// A session no board has adopted the scene of, one that has heard nothing
+  /// among them, has no word of its own for the buffer, and one that has
+  /// stopped owning the saves has left the tab to the classic path: the
+  /// classic adoption stands for both. It stands for a Reload's answer too.
+  /// The board holds strokes no authority took, which no frame removes, so
+  /// the disk's scene reaches it only as the tab's buffer; and a Reload that
+  /// changes the scene sends an update and no snapshot, so only the answer
+  /// says its conflict is over.
+  takesResolution(took: ResolutionTook): boolean {
+    if (took !== "server" || !this.boardAdopted || !this.ownsSaves()) return false;
+    this.tab.diskConflicted = this.shadowConflicted;
+    return true;
   }
 
   /// True when the session is degraded specifically by a CONNECTION-class
@@ -971,7 +1015,7 @@ export class SceneSession {
     // The canvas counts as having adopted once the apply has run.
     if (claims === null) {
       binding.applySnapshot(elements, appState, files);
-      this.canvasAdopted = true;
+      this.canvasAdopted = this.boardAdopted = true;
       binding.collaboratorsChanged();
       return;
     }
@@ -994,7 +1038,7 @@ export class SceneSession {
       pendingFiles[id] = file;
     }
     binding.applySnapshot([...replayElements.values()], appState, replayFiles);
-    this.canvasAdopted = true;
+    this.canvasAdopted = this.boardAdopted = true;
     binding.collaboratorsChanged();
     binding.forgetBroadcast(
       pendingElements,
@@ -1413,7 +1457,8 @@ export class SceneSession {
     // an Overwrite of the disk resolved it alike. The tab's conflict mark,
     // which the conflict's question and the resolve route key on, follows it
     // either way, over what a read or an earlier snapshot left.
-    this.tab.diskConflicted = f.conflicted === true;
+    this.shadowConflicted = f.conflicted === true;
+    this.tab.diskConflicted = this.shadowConflicted;
     this.cursors.clear();
     for (const c of f.cursors) {
       this.cursors.set(c.id, { w: c.w, x: c.x, y: c.y, tool: c.tool, selected: c.selected });
@@ -1716,10 +1761,9 @@ registerLiveSessionKind({
   tookDisk(tabId: string) {
     registry.get(tabId)?.endAppStateClaim();
   },
-  // A drawing's session has no gate for the base its tab names: the classic
-  // adoption takes a resolution's answer, and keeps a board's text past its
-  // base where the person kept the server's.
-  tookResolution() {
-    return false;
+  // A session whose board holds its scene takes an Overwrite's answer: the
+  // board's scene and the conflict with the disk are the session's word.
+  tookResolution(tabId: string, _answer: ResolvedText, took: ResolutionTook) {
+    return registry.get(tabId)?.takesResolution(took) ?? false;
   },
 });

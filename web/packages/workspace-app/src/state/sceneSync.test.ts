@@ -45,6 +45,7 @@ import {
   isDocSavePaused,
   isDocUnflushed,
   isDirty,
+  overwriteDiskConflict,
   reorderTab,
   saveTab,
   scheduleAutosave,
@@ -1590,6 +1591,224 @@ describe("a snapshot's word of a disk conflict", () => {
   });
 });
 
+// The resolve route's answer says what the server held when it resolved, and
+// it can reach the page after frames the server sent later. A board that has
+// adopted its session's scene mirrors those frames into the tab, so the tab's
+// scene, its version and its conflict with the disk are the session's word,
+// never the answer's.
+describe("Overwrite disk's answer on a drawing whose board holds its session's scene", () => {
+  const E1 = bufferOf("e1");
+  const BOTH = bufferOf("e1", "e2");
+  const WRITTEN = "2000000000";
+
+  /// A snapshot of the scene `ids` at `version`, as the authority holds it in
+  /// conflict with the disk or, with a file time, written.
+  const scene = (ids: string[], version: number, word: { conflicted: boolean; mtime_ns?: string }) => ({
+    ...snap(ids.map((id) => elem(id, 2)), { dirty: word.conflicted, ...word }),
+    version,
+  });
+
+  /// What the resolve route answers a resolution the server made at
+  /// `version`, which left the scene `content`.
+  const answered = (content: string, version: number) => ({
+    path: "boards/b.excalidraw", content, mtime: 2, mtime_ns: WRITTEN, authority_version: version,
+    disk_conflicted: false, writable: true,
+  }) as Awaited<ReturnType<typeof api.resolveSessionConflict>>;
+
+  /// A resolve request that stays out until it is answered.
+  function heldResolve() {
+    let answer: (response: Awaited<ReturnType<typeof api.resolveSessionConflict>>) => void = () => {};
+    const sent = vi.spyOn(api, "resolveSessionConflict").mockImplementation(() => new Promise((resolve) => { answer = resolve; }));
+    return { sent, answer: (response: Awaited<ReturnType<typeof api.resolveSessionConflict>>) => answer(response) };
+  }
+
+  /// Overwrite disk chosen on `tab` and answered yes, its request out.
+  async function overwriteChosen(tab: FileTab) {
+    const held = heldResolve();
+    const done = overwriteDiskConflict(tab.id);
+    await vi.waitFor(() => expect(confirmState.open).toBe(true));
+    resolveConfirm(true);
+    await vi.waitFor(() => expect(held.sent).toHaveBeenCalledTimes(1));
+    return { ...held, done };
+  }
+
+  /// A board attached over e1, which the authority holds at version 1 in
+  /// conflict with the disk.
+  function conflictedBoard() {
+    const [tab] = installTabs([sceneTab({ content: E1, saved: E1 })]);
+    const session = acquireSceneSession(tab!)!;
+    const sock = lastSocket();
+    const binding = new FakeBinding();
+    binding.session = session;
+    session.bindCanvas(binding);
+    sock.open();
+    sock.frame(scene(["e1"], 1, { conflicted: true }));
+    return { tab: tab!, session, sock, binding };
+  }
+
+  /// What the socket hears of an Overwrite the server made at version 1: the
+  /// flush of its write, then the snapshot it sends every attachment.
+  function overwriteHeard(sock: FakeSocket): void {
+    sock.frame({ type: "flush", dirty: false, mtime_ns: WRITTEN });
+    sock.frame(scene(["e1"], 1, { conflicted: false, mtime_ns: WRITTEN }));
+  }
+
+  const reads = (tab: FileTab) => ({ content: tab.content, saved: tab.saved, version: tab.authorityVersion ?? null,
+    conflicted: tab.diskConflicted ?? false });
+
+  type Board = ReturnType<typeof conflictedBoard>;
+  /// The board's flush: the buffer takes the board's scene and the session is
+  /// told.
+  const mirror = (f: Board, buffer: string) => {
+    f.tab.content = buffer;
+    f.session.bufferMirrored();
+  };
+
+  test.each([
+    [
+      "a stroke of this window's that was on the wire at the choice",
+      (f: Board) => {
+        f.binding.pending.push(elem("e2", 2));
+        f.binding.flushPendingLocal();
+        mirror(f, BOTH);
+      },
+      (f: Board) => f.sock.frame({ type: "push-ok", version: 2, changed: true }),
+    ],
+    [
+      "another window's stroke the board mirrored",
+      () => {},
+      (f: Board) => {
+        f.sock.frame({ type: "update", version: 2, elements: [elem("e2", 2)] });
+        mirror(f, BOTH);
+      },
+    ],
+  ])("the answer made at version 1, heard after %s was confirmed at version 2: no stroke is reverted and the version stays 2", async (_what, beforeTheChoice, confirmed) => {
+    const f = conflictedBoard();
+    beforeTheChoice(f);
+    const chosen = await overwriteChosen(f.tab);
+    // The server resolved at version 1, over e1, and took e2 after it.
+    overwriteHeard(f.sock);
+    confirmed(f);
+    const before = reads(f.tab);
+    chosen.answer(answered(E1, 1));
+    await chosen.done;
+
+    expect({ before, after: reads(f.tab) }).toEqual({
+      before: { content: BOTH, saved: BOTH, version: 2, conflicted: false },
+      after: { content: BOTH, saved: BOTH, version: 2, conflicted: false },
+    });
+  });
+
+  test.each([
+    ["on the same socket", (f: ReturnType<typeof conflictedBoard>) => f.sock],
+    ["at the next socket's first snapshot", (f: ReturnType<typeof conflictedBoard>) => {
+      vi.useFakeTimers();
+      f.sock.drop();
+      vi.advanceTimersByTime(600);
+      vi.useRealTimers();
+      const next = lastSocket();
+      next.open();
+      return next;
+    }],
+  ])("the answer heard after a conflict that began after the server resolved, said %s: the tab stays in conflict", async (_where, socketOf) => {
+    const f = conflictedBoard();
+    const chosen = await overwriteChosen(f.tab);
+    overwriteHeard(f.sock);
+    const resolved = f.tab.diskConflicted ?? false;
+    // Another program wrote the file again, and the authority holds that as a
+    // conflict at the very version the answer names.
+    socketOf(f).frame(scene(["e1"], 1, { conflicted: true, mtime_ns: WRITTEN }));
+    chosen.answer(answered(E1, 1));
+    await chosen.done;
+
+    expect({ resolved, after: reads(f.tab) }).toEqual({
+      resolved: false,
+      after: { content: E1, saved: E1, version: 1, conflicted: true },
+    });
+  });
+
+  // The socket brings the resolution's end as it brought the conflict: the
+  // answer that comes first ends nothing.
+  test("the answer heard before the socket says the conflict is over: the tab stays in conflict until the snapshot that says so", async () => {
+    const f = conflictedBoard();
+    const chosen = await overwriteChosen(f.tab);
+    chosen.answer(answered(E1, 1));
+    await chosen.done;
+    const atTheAnswer = f.tab.diskConflicted ?? false;
+    overwriteHeard(f.sock);
+
+    expect({ atTheAnswer, heard: f.tab.diskConflicted ?? false, token: f.tab.savedMtimeNs ?? null }).toEqual({
+      atTheAnswer: true, heard: false, token: WRITTEN,
+    });
+  });
+
+  // Guards, as the classic adoption has them: the answer is all such a tab has.
+  const THEIRS = bufferOf("e1", "theirs");
+
+  test("a session that has heard nothing yet has no word of its own: the tab takes the answer's scene, version and conflict", async () => {
+    const [tab] = installTabs([sceneTab({ content: E1, saved: E1, diskConflicted: true })]);
+    const session = acquireSceneSession(tab!)!;
+    const binding = new FakeBinding();
+    binding.session = session;
+    session.bindCanvas(binding);
+    lastSocket().open();
+    const chosen = await overwriteChosen(tab!);
+    chosen.answer(answered(THEIRS, 4));
+    await chosen.done;
+
+    expect({ state: tab!.doc?.state, ...reads(tab!) }).toEqual({
+      state: "connecting", content: THEIRS, saved: THEIRS, version: 4, conflicted: false,
+    });
+  });
+
+  test("a session no board has adopted the scene of speaks for no buffer: the tab takes the answer's scene, version and conflict", async () => {
+    const [tab] = installTabs([sceneTab({ content: E1, saved: E1 })]);
+    acquireSceneSession(tab!);
+    const sock = lastSocket();
+    sock.open();
+    sock.frame(scene(["e1"], 1, { conflicted: true }));
+    const chosen = await overwriteChosen(tab!);
+    chosen.answer(answered(THEIRS, 4));
+    await chosen.done;
+
+    expect({ state: tab!.doc?.state, ...reads(tab!) }).toEqual({
+      state: "attached", content: THEIRS, saved: THEIRS, version: 4, conflicted: false,
+    });
+  });
+
+  test("a session that has stopped owning the tab's saves leaves the answer to the classic adoption", async () => {
+    const f = conflictedBoard();
+    f.session.degrade();
+    const chosen = await overwriteChosen(f.tab);
+    chosen.answer(answered(THEIRS, 4));
+    await chosen.done;
+
+    expect(reads(f.tab)).toEqual({ content: THEIRS, saved: THEIRS, version: 4, conflicted: false });
+  });
+
+  // A Reload's answer is another matter: the board holds strokes no frame of
+  // the session's removes, so the disk's scene reaches it only as the tab's
+  // buffer, and a Reload that changes the scene sends no snapshot to say the
+  // conflict is over.
+  test("Reload from disk on such a board takes the answer's scene, version and word of the conflict", async () => {
+    const DISK = bufferOf("on-disk");
+    const f = conflictedBoard();
+    const held = heldResolve();
+    const reloading = forceReloadFromDisk(f.tab.id);
+    await vi.waitFor(() => expect(confirmState.open).toBe(true));
+    resolveConfirm(true);
+    await vi.waitFor(() => expect(held.sent).toHaveBeenCalledTimes(1));
+    // The reload changed the scene, which every attachment hears as an update.
+    f.sock.frame({ type: "update", version: 2, elements: [elem("e1", 3, { isDeleted: true }), elem("on-disk", 2)] });
+    held.answer(answered(DISK, 2));
+    await reloading;
+
+    expect({ state: f.tab.doc?.state, ...reads(f.tab), token: f.tab.savedMtimeNs ?? null }).toEqual({
+      state: "attached", content: DISK, saved: DISK, version: 2, conflicted: false, token: WRITTEN,
+    });
+  });
+});
+
 // ---- one writer, and the whole live-session contract -------------------------
 
 describe("a degraded session has exactly one writer", () => {
@@ -1894,11 +2113,16 @@ describe("the saved mark through a Hybrid Nav commit", () => {
 
 /// The scene buffer the canvas would have written after an element was drawn.
 function sceneBufferWith(elementId: string): string {
+  return bufferOf(elementId);
+}
+
+/// The scene buffer the canvas writes of a board that holds these elements.
+function bufferOf(...elementIds: string[]): string {
   return JSON.stringify({
     type: "excalidraw",
     version: 2,
     source: "test",
-    elements: [elem(elementId, 2)],
+    elements: elementIds.map((id) => elem(id, 2)),
     appState: {},
     files: {},
   });
