@@ -2257,6 +2257,15 @@ impl Workspace {
         self.fs.ensure_writable(rel)
     }
 
+    /// The file a write at `rel` would replace, judged as
+    /// [`ensure_writable`](Self::ensure_writable) judges its target, by a
+    /// look that makes no folder: for a caller that judges a write before it
+    /// commits, so a write refused then leaves no folder behind. A folder on
+    /// the way that is missing, or is a file, finds no target.
+    pub fn writable_target(&self, rel: &str) -> Result<WritableFile> {
+        self.fs.writable_target(rel)
+    }
+
     /// [`write_atomic_stream`](Self::write_atomic_stream) in two steps:
     /// stream the body from `feed` into a temporary beside the file, with
     /// the same gates, budget and UTF-8 policy, and publish nothing. The

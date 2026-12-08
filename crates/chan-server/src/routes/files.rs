@@ -3151,9 +3151,12 @@ async fn write_streamed_text(
                     chunk,
                 )
             };
+            // A look that makes no folder: a write this judgment refuses
+            // leaves none behind, and one whose folder went while its body
+            // arrived is not given it back.
             let judge_now = || {
-                let writable = workspace.ensure_writable(&path)?;
-                EarlyRefusal::at_start(writable.stat.as_ref(), digest, &preconditions)
+                let target = workspace.writable_target(&path)?;
+                EarlyRefusal::at_start(target.stat.as_ref(), digest, &preconditions)
             };
             let mut early = judge_now()?;
             #[cfg(test)]
@@ -3699,8 +3702,8 @@ async fn write_draft_file(
             )
         };
         let judge_now = || {
-            let writable = files.ensure_writable(&write_path, pin.id())?;
-            EarlyRefusal::at_start(writable.stat.as_ref(), digest, &preconditions)
+            let target = files.writable_target(&write_path, pin.id())?;
+            EarlyRefusal::at_start(target.stat.as_ref(), digest, &preconditions)
         };
         let mut early = judge_now()?;
         let feed = |sink: &mut dyn chan_workspace::AtomicWriteSink| {
@@ -15742,6 +15745,84 @@ mod text_safety_tests {
                 }
             );
         }
+    }
+
+    /// A refused write makes no folder, and a folder replaced by a file is
+    /// refused as a folder gone is. A write the file refused at its start
+    /// unless its body matches (a stale token) judges the file again when a
+    /// chunk differs; its folder moved out of the workspace by then, that
+    /// look makes no folder, and the write is the conflict with no folder
+    /// left at the path. A folder replaced by a regular file while the body
+    /// arrives is the same conflict, the file kept, whether the write met it
+    /// at that judgment or at its commit.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_write_whose_folder_went_makes_no_folder_and_is_the_conflict() {
+        let mut answers = Vec::new();
+        let mut expected = Vec::new();
+        for (stale, replaced) in [(true, false), (true, true), (false, true)] {
+            let (_cfg, root, state) = divert_app();
+            let workspace = state.try_workspace().unwrap();
+            workspace.write_text("notes/a.md", "base").unwrap();
+            let token = workspace.stat("notes/a.md").unwrap().mtime_ns.unwrap();
+            let named = if stale { token + 1 } else { token };
+            let away = tempfile::TempDir::new().unwrap();
+            let notes = root.path().join("notes");
+            let judged = super::early_judgment_hold::watch(workspace.root(), "notes/a.md");
+            let (tx, put) = put_arriving(
+                &state,
+                format!("/api/fs/notes/a.md?expected_mtime_ns={named}"),
+                "base".into(),
+            );
+            tokio::time::timeout(std::time::Duration::from_secs(10), judged)
+                .await
+                .expect("fixture: the write judged the file at its start")
+                .expect("fixture: the judgment's signal");
+            // The body's temporary, its first chunk in it: the file holds
+            // that chunk, so a stale write goes on streaming.
+            let staged = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                while !holds_a_staged_body(&notes) {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            })
+            .await;
+            assert!(
+                staged.is_ok(),
+                "fixture: the body's temporary in the folder"
+            );
+            std::fs::rename(&notes, away.path().join("moved")).unwrap();
+            if replaced {
+                std::fs::write(&notes, "not a folder\n").unwrap();
+            }
+            tx.send(Ok(Bytes::from_static(b" and more"))).unwrap();
+            drop(tx);
+            let status = put_answered(put).await;
+            let arm = format!(
+                "a {} write whose folder was {}",
+                if stale { "stale" } else { "current" },
+                if replaced {
+                    "replaced by a file"
+                } else {
+                    "moved out of the workspace"
+                }
+            );
+            answers.push((
+                arm.clone(),
+                status,
+                notes.is_dir(),
+                std::fs::read_to_string(&notes).ok(),
+            ));
+            expected.push((
+                arm,
+                StatusCode::CONFLICT,
+                false,
+                replaced.then(|| "not a folder\n".to_string()),
+            ));
+        }
+        assert_eq!(
+            answers, expected,
+            "(the write, its answer, a folder at the path, the file there) after its folder went \
+             while its body arrived"
+        );
     }
 
     /// A drawing session in the removed state serves no read either.

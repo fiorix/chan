@@ -1734,7 +1734,8 @@ impl StagedStream {
     /// the target's path names under `dir` now: the folder a caller judged
     /// the write in, under its lock, just before. A folder moved or replaced
     /// since the body was staged (renamed aside with another put at its
-    /// path, moved out of the root, removed) publishes nothing and answers
+    /// path, moved out of the root, removed, a file put in its place)
+    /// publishes nothing and answers
     /// `Ok(false)`; the dropped temporary is removed where it is. The
     /// target's mode and extended attributes are read here, from the file
     /// the commit replaces, so a change to them while the body streamed is
@@ -1770,7 +1771,8 @@ impl StagedStream {
     }
 
     /// The folder the target's path names under `dir` now, when it is the
-    /// folder the temporary was made in.
+    /// folder the temporary was made in. A folder on the way that is gone,
+    /// or is a file now, names none.
     fn named_folder_in(&self, dir: &cap_std::fs::Dir) -> Result<Option<cap_std::fs::Dir>> {
         let named = match self.rel.parent().filter(|p| !p.as_os_str().is_empty()) {
             Some(parent) => dir.open_dir(parent),
@@ -1778,7 +1780,14 @@ impl StagedStream {
         };
         let named = match named {
             Ok(named) => named,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Ok(None)
+            }
             Err(error) => return Err(map_cap_err(error, &self.rel)),
         };
         let same = same_dir(self.tmp.parent(), &named).map_err(|e| map_cap_err(e, &self.rel))?;

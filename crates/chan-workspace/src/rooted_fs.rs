@@ -416,22 +416,7 @@ impl RootedFs {
         self.ensure_root_available()?;
         let rel_path = self.rel(rel)?;
         let stat = match self.dir().symlink_metadata(&rel_path) {
-            Ok(metadata) => {
-                let file_type = metadata.file_type();
-                if !file_type.is_file() || file_type.is_symlink() {
-                    return Err(ChanError::SpecialFile {
-                        kind: describe_cap_file_kind(&file_type).to_string(),
-                        path: rel_path,
-                    });
-                }
-                if metadata.permissions().readonly() {
-                    return Err(ChanError::Io(format!(
-                        "path is read-only: {}",
-                        rel_path.display()
-                    )));
-                }
-                Some(file_stat_from_cap(&metadata))
-            }
+            Ok(metadata) => Some(writable_target_stat(&metadata, &rel_path)?),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => return Err(map_cap_err(error, &rel_path)),
         };
@@ -471,6 +456,30 @@ impl RootedFs {
         probe
             .close()
             .map_err(|error| map_cap_err(error, &rel_path))?;
+        Ok(WritableFile { stat })
+    }
+
+    /// The file a write at `rel` would replace, judged as
+    /// [`ensure_writable`](Self::ensure_writable) judges its target, by a
+    /// look that makes nothing: a writable regular file, or none where no
+    /// entry is at the path, a folder on the way missing or a file where a
+    /// folder was included. A special file or a read-only one refuses as
+    /// there; the folder's own writability is not probed.
+    pub(crate) fn writable_target(&self, rel: &str) -> Result<WritableFile> {
+        self.ensure_root_available()?;
+        let rel_path = self.rel(rel)?;
+        let stat = match self.dir().symlink_metadata(&rel_path) {
+            Ok(metadata) => Some(writable_target_stat(&metadata, &rel_path)?),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                None
+            }
+            Err(error) => return Err(map_cap_err(error, &rel_path)),
+        };
         Ok(WritableFile { stat })
     }
 
@@ -2148,6 +2157,28 @@ pub(crate) fn file_stat_from_cap(meta: &cap_std::fs::Metadata) -> FileStat {
         mtime_ns: mtime_ns_cap(meta),
         is_dir: meta.is_dir(),
     }
+}
+
+/// The stat of a write's target at `rel_path`, from its `lstat`: a writable
+/// regular file, or the refusal of a special file or a read-only one.
+fn writable_target_stat(
+    metadata: &cap_std::fs::Metadata,
+    rel_path: &std::path::Path,
+) -> Result<FileStat> {
+    let file_type = metadata.file_type();
+    if !file_type.is_file() || file_type.is_symlink() {
+        return Err(ChanError::SpecialFile {
+            kind: describe_cap_file_kind(&file_type).to_string(),
+            path: rel_path.to_path_buf(),
+        });
+    }
+    if metadata.permissions().readonly() {
+        return Err(ChanError::Io(format!(
+            "path is read-only: {}",
+            rel_path.display()
+        )));
+    }
+    Ok(file_stat_from_cap(metadata))
 }
 
 pub(crate) fn path_kind_cap(ft: &cap_std::fs::FileType) -> fs_ops::PathKind {

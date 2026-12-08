@@ -348,6 +348,13 @@ impl DraftFiles {
         self.fs.ensure_writable(&rel)
     }
 
+    /// The file a write at `rel` would replace, by a look that makes no
+    /// folder ([`crate::Workspace::writable_target`]).
+    pub fn writable_target(&self, rel: &str, draft_id: &str) -> Result<WritableFile> {
+        let rel = self.check_file(rel, draft_id)?;
+        self.fs.writable_target(&rel)
+    }
+
     pub fn write_text(&self, rel: &str, draft_id: &str, content: &str) -> Result<()> {
         let rel = self.check_file(rel, draft_id)?;
         self.fs.write_text(&rel, content)
