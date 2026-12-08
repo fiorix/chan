@@ -11439,9 +11439,10 @@ export async function overwriteDiskConflict(tabId: string): Promise<void> {
 /// and writes nothing: the page reads the path once and, where a disk
 /// conflict still stands, asks again, and a yes again names what the tab
 /// shows then, never what the read names, which the editor may not have
-/// shown (`askReloadAgain`). It sends nothing more where the conflict is
+/// shown (`askReloadAgain`); the disk side it decides over is the one the
+/// read named (`readDisk`). It sends nothing more where the conflict is
 /// over, the person says no, or the read fails.
-async function askOverwriteDisk(tabId: string, message: string): Promise<void> {
+async function askOverwriteDisk(tabId: string, message: string, readDisk?: string | null): Promise<void> {
   const ok = await uiConfirm({
     title: "Choose the live document or the disk file",
     message,
@@ -11463,8 +11464,12 @@ async function askOverwriteDisk(tabId: string, message: string): Promise<void> {
   let over: ChosenOver = chosen;
   try {
     // The disk's file time the conflict holds is the file this Overwrite
-    // decides over: the server refuses it where the file changed since.
-    const disk = conflictDiskOf(asked);
+    // decides over: the server refuses it where the file changed since. A
+    // question asked again decides over the disk side the read that asked it
+    // named (`readDisk`), as the dialog's does, never the session's older
+    // conflict frame: a rewrite of the file with the same bytes moves the
+    // conflict's time on the server and sends no frame.
+    const disk = readDisk !== undefined ? readDisk : conflictDiskOf(asked);
     over = { ...chosen, ...(disk !== undefined ? { diskMtimeNs: disk } : {}) };
     await sendResolution(path, "overwrite", over, (response) => {
       const live = liveFileTabById(tabId);
@@ -11493,7 +11498,8 @@ async function askOverwriteDisk(tabId: string, message: string): Promise<void> {
     // again decides over.
     const live = liveFileTabById(tabId);
     if (live) live.diskConflictMtimeNs = read.conflict_disk_mtime_ns;
-    await askOverwriteDisk(tabId, `${path} changed after Overwrite disk was chosen, and nothing was written. ${DOC_DISK_CONFLICT_BODY}`);
+    await askOverwriteDisk(tabId, `${path} changed after Overwrite disk was chosen, and nothing was written. ${DOC_DISK_CONFLICT_BODY}`,
+      read.conflict_disk_mtime_ns);
   }
 }
 

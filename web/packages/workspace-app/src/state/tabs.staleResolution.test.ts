@@ -205,7 +205,9 @@ describe("a resolution names what the page showed", () => {
         throw stale(kind);
       })
       .mockResolvedValue(answer(kind, "base"));
-    readSpy = vi.spyOn(api, "read").mockResolvedValue({ ...moved(kind), authority_version: 3 });
+    // The read that asks again names the file the session's conflict holds
+    // now, as its frame does.
+    readSpy = vi.spyOn(api, "read").mockResolvedValue({ ...moved(kind), authority_version: 3, conflict_disk_mtime_ns: "800" });
     const done = CHOICES["the banner's Overwrite disk"](kind);
     await vi.waitFor(() => expect(readSpy).toHaveBeenCalledTimes(1));
     await vi.waitFor(() => expect(confirmState.open).toBe(true));
@@ -217,6 +219,33 @@ describe("a resolution names what the page showed", () => {
       { version: 3, epoch: KINDS[kind].epoch, diskMtimeNs: "700" },
       { version: 3, epoch: KINDS[kind].epoch, diskMtimeNs: "800" },
     ]);
+  });
+
+  // A rewrite of the conflicted file with the same bytes moves the time the
+  // server's conflict holds and sends no frame, so the session's last
+  // conflict frame still names the old time. The question asked again
+  // decides over the disk side the read that asked it named, as the dialog's
+  // does, so its yes lands and the choice is not asked again for ever.
+  test.each(["document", "drawing"] as const)("a %s, the banner's Overwrite disk refused after the file was rewritten with the same bytes: the question asked again names the read's disk time, and its yes lands", async (kind) => {
+    resetLayout([conflicted(kind)]);
+    diskAt.set(TAB, "700");
+    resolveSpy = vi.spyOn(api, "resolveSessionConflict").mockImplementation(async (_path, _action, over) => {
+      if (over?.diskMtimeNs !== "887") throw stale(kind);
+      return answer(kind, "base");
+    });
+    readSpy = vi.spyOn(api, "read").mockResolvedValue({ ...moved(kind), authority_version: 3, conflict_disk_mtime_ns: "887" });
+    const done = CHOICES["the banner's Overwrite disk"](kind);
+    await vi.waitFor(() => expect(readSpy).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => expect(confirmState.open).toBe(true));
+    resolveConfirm(true);
+    await vi.waitFor(() => expect(resolveSpy).toHaveBeenCalledTimes(2));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const after = { named: resolveSpy.mock.calls.map((call) => (call[2] as { diskMtimeNs?: string }).diskMtimeNs),
+      reads: readSpy.mock.calls.length, asking: confirmState.open };
+    if (confirmState.open) resolveConfirm(false);
+    await done;
+
+    expect(after).toEqual({ named: ["700", "887"], reads: 1, asking: false });
   });
 
   // A tab with no session takes the conflict's disk side from its read; a
