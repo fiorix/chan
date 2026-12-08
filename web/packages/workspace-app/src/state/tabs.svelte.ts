@@ -4712,12 +4712,26 @@ function draftFileStays(tab: Tab): boolean {
   return isDraftTab(tab) && !tab.fileMissing;
 }
 
+/// Whether the close of a tab whose draft is gone goes on. A tab that holds
+/// no unsaved text closes. Unsaved text has no other copy once the draft is
+/// gone, so the close asks before it drops that text, with the question the
+/// close of a workspace file's missing tab asks. Both are read from the tab
+/// the layout holds, which a move during the close's awaits can replace.
+async function closeGoneDraftTab(tab: FileTab): Promise<boolean> {
+  const live = liveFileTabById(tab.id) ?? tab;
+  if (!holdsUnsavedText(live)) return true;
+  return confirmCloseWithoutSaving([live]);
+}
+
 async function handleDraftTabClose(tab: FileTab): Promise<boolean> {
   // A draft whose backing file vanished (the user moved or deleted it
   // on disk) has nothing to inspect, save, or discard. Close it like
   // any missing-file tab instead of 404-ing on inspectDraft and
-  // trapping the tab open (no Cmd+W / Ctrl+D / X would dismiss it).
-  if (tab.fileMissing) return true;
+  // trapping the tab open (no Cmd+W / Ctrl+D / X would dismiss it):
+  // at once where the tab holds nothing unsaved, and after a question
+  // where it does, since no draft flow can save that text and the tab
+  // holds its only copy.
+  if (tab.fileMissing) return closeGoneDraftTab(tab);
   try {
     const contentIsEmpty = tab.content.trim().length === 0;
     const isPristineSeed =
@@ -4763,10 +4777,12 @@ async function handleDraftTabClose(tab: FileTab): Promise<boolean> {
     return true;
   } catch (e) {
     // The draft is gone, so there is nothing left to inspect, save or
-    // discard: the tab closes as one whose file vanished does.
+    // discard: the tab closes as one whose file vanished does. Text the
+    // close did not save before it learned that (a drawing's that does not
+    // parse, as one case) is then the only copy, so the close asks first.
     if (e instanceof DraftGoneError) {
       markFileMissing(liveFileTabById(tab.id) ?? tab);
-      return true;
+      return closeGoneDraftTab(tab);
     }
     notify(
       reportUncertainOutcome("Draft close", e, refreshAfterDraftChange) ??
