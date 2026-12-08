@@ -1926,6 +1926,13 @@ const SCHEDULES: Record<string, readonly string[]> = {
     // A load of a file that was gone before the move was asked for.
     "remove watch t35 rename",
     "extEdit remove t35 watch bannerReload rename",
+    // A check of the path asked before another move of the page's renamed
+    // the file away, and answered while that move is on its way.
+    "dial srvClosed wsAll remove save http rename recreate rename",
+    "dial wsAll slow srvClosed rename stalled ws timeout remove rename recreate",
+    // A check asked before the tab followed a rename away and one back, and
+    // answered after: it read a path the tab has left and come back to.
+    "dial srvClosed wsAll typeInLine rename close slow http rename http",
   ],
   "a move whose answer the page gave up on leaves the tab at its path, told whether its file is there": [
     // The move still waits at the server, its session written and marked,

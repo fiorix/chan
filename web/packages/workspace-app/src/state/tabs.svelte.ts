@@ -8213,11 +8213,12 @@ async function performSaveOnce(t: FileTab): Promise<SaveHold> {
       // A refusal for a file that is gone is not an external edit: the tab
       // says the file was moved or deleted and keeps the buffer, and no
       // prompt asks to reload a file that has nothing to read.
+      const renames = renamesFollowed(t.id);
       if (await writeMetFileGone(path, data)) {
         // The read was of the path the write went to: a tab a move took from
         // it meanwhile is not missing the file it went with.
         const gone = liveFileTabById(t.id) ?? live;
-        if (gone.path === path && !gone.fileMissing) markTabFileMissing(gone.id);
+        if (noFileReadSaysGone(gone.id, path, renames) && !gone.fileMissing) markTabFileMissing(gone.id);
         return null;
       }
       // A create only refused: a file took the name. The tab is no longer
@@ -10720,11 +10721,32 @@ export function checkFileAfterRefusedAttach(tabId: string, path: string): void {
 function checkFileIsThere(tabId: string, path: string): void {
   const before = findFileTabById(tabId);
   if (!before || before.tab.path !== path || before.tab.fileMissing || before.tab.loading) return;
+  const renames = renamesFollowed(tabId);
   void api.read(path).catch((e: unknown) => {
-    if (!isMissingFileError(e)) return;
+    if (!isMissingFileError(e) || !noFileReadSaysGone(tabId, path, renames)) return;
     const found = findFileTabById(tabId);
-    if (found && found.tab.path === path && !found.tab.fileMissing) markTabFileMissing(tabId);
+    if (found && !found.tab.fileMissing) markTabFileMissing(tabId);
   });
+}
+
+/// The renames each file tab has followed (`rekeyTabsForRename`), by id.
+const renameCounts = new Map<string, number>();
+
+function renamesFollowed(tabId: string): number {
+  return renameCounts.get(tabId) ?? 0;
+}
+
+/// Whether a read of `path`, asked for the tab with `tabId` when it had
+/// followed `renames` renames, that found no file there says the tab's file
+/// is gone. It says so only of the file the tab was at when it was asked: a
+/// tab that has followed a rename since is at another file, back at that
+/// path included, where the rename put the file it left. Nor does it while a
+/// move this page asked for is taking the path away, since that move's rename
+/// leaves no file there; the move's end asks again of a tab it leaves at the
+/// path (`ownMoveIsOut`).
+function noFileReadSaysGone(tabId: string, path: string, renames: number): boolean {
+  if (renamesFollowed(tabId) !== renames || leavesByOwnMove(path)) return false;
+  return findFileTabById(tabId)?.tab.path === path;
 }
 
 async function resolveMissingFileCheck(
@@ -10745,6 +10767,7 @@ async function resolveMissingFileCheck(
   if (holdsUnsavedText(tab)) {
     // Buffer is dirty. Don't clobber the user's in-flight typing; just
     // probe existence and clear / set fileMissing.
+    const renames = renamesFollowed(tabId);
     try {
       await api.read(path);
       tab.fileMissing = null;
@@ -10752,7 +10775,7 @@ async function resolveMissingFileCheck(
     } catch (e) {
       // The read was of `path`: a tab a rename took from it meanwhile is not
       // missing the file it went with.
-      if (isMissingFileError(e) && findFileTabById(tabId)?.tab.path === path) markTabFileMissing(tabId);
+      if (isMissingFileError(e) && noFileReadSaysGone(tabId, path, renames)) markTabFileMissing(tabId);
       // Other errors (network etc.) leave the tab as-is.
     }
     return;
@@ -11267,6 +11290,7 @@ export function rekeyTabsForRename(from: string, to: string): void {
       } else {
         continue;
       }
+      renameCounts.set(t.id, renamesFollowed(t.id) + 1);
       // A drawing parse reason depends on the path's format; a failed write
       // still names an unwritten buffer after a rename. The hold stays.
       if (!isExcalidraw(t.path) && t.saveError?.startsWith(DRAWING_PARSE_FAILURE_PREFIX)) {
