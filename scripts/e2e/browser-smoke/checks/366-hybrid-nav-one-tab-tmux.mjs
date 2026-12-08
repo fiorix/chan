@@ -4,35 +4,37 @@
 // sends nothing; either way the file tab is the one the layout holds, so an
 // edit another page makes during the mode stays in it.
 //
-// tmux control mode is off by default, so the check runs its own `chan
-// serve` with `terminal.tmux.enabled` set, over a workspace of its own. A
-// terminal in window T runs `tmux -CC`; the tmux window it mints for the
+// tmux control mode is off by default, and a tmux window is minted into the
+// library's window registry, which the suite's `chan serve` does not list,
+// so the check runs its own `chan devserver` with `terminal.tmux.enabled`
+// set and turns a workspace of its own on there. A terminal in that
+// workspace's window T runs `tmux -CC`; the tmux window it mints for the
 // workspace (window W, found in the library's window list) opens on its tmux
 // pane, and the check opens a document in W beside it, attached to its live
-// session; a peer window holds the same document. W enters Hybrid Nav and
-// stages a split, which the draft must show as a new tmux pane; the peer
-// types a marker, which W's draft must show in the document's editor with no
-// unsaved dot. Escape must leave tmux with one pane and the document with the
-// marker once and no unsaved dot, the file holding exactly that text. W
-// enters again, stages a split, the peer types a second marker, and Enter
-// must have tmux split the window, W draw two panes, and the document keep
-// both markers once with no unsaved dot. The tab must then be the live one:
-// a marker the peer types after Enter shows in W and one W types reaches the
-// peer and the file, each once. No page may log a console error or warning
-// or a page error, or show a failure card.
+// session; a peer window of the workspace holds the same document. W enters
+// Hybrid Nav and stages a split, which the draft must show as a new tmux
+// pane; the peer types a marker, which W's draft must show in the document's
+// editor with no unsaved dot. Escape must leave tmux with one pane and the
+// document with the marker once and no unsaved dot, the file holding exactly
+// that text. W enters again, stages a split, the peer types a second marker,
+// and Enter must have tmux split the window, W draw two panes, and the
+// document keep both markers once with no unsaved dot. The tab must then be
+// the live one: a marker the peer types after Enter shows in W and one W
+// types reaches the peer and the file, each once. No page may log a console
+// error or warning or a page error, or show a failure card.
 //
 // Skips when tmux is not installed.
 
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { fetchWindows } from "../lib/launcher-devserver.mjs";
+import { basename, join } from "node:path";
+import { fetchWindows, killChild, spawnDevserver } from "../lib/launcher-devserver.mjs";
 import {
   check, consoleRecord, count, endMode, enterMode, openInPane, openWindow, press, readFileTab, readPanes, shellFor,
   svelteDevBundle, typeAtLineEnd, until, waitFile, waitTabText,
 } from "../lib/hybrid-nav-files.mjs";
-import { findControlSocket, launchServer, teardownServer } from "../lib/server.mjs";
+import { findControlSocket } from "../lib/server.mjs";
 import { openAttachedTerminal, TERMINAL_SURFACE } from "../lib/terminal-attach.mjs";
 import { maskTokens } from "../lib/token-mask.mjs";
 
@@ -41,7 +43,7 @@ const SOCKET = `chan-smoke-366-${RUN}`;
 const SESSION = "smoke366";
 
 function tmux(...args) {
-  return execFileSync("tmux", ["-L", SOCKET, ...args], { encoding: "utf8" }).trim();
+  return execFileSync("tmux", ["-L", SOCKET, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
 }
 
 function tmuxInstalled() {
@@ -55,22 +57,7 @@ function tmuxInstalled() {
 
 const tmuxPaneCount = () => tmux("list-panes", "-t", `${SESSION}:0`, "-F", "#{pane_id}").split("\n").filter(Boolean).length;
 
-/// The first window row in a listing that a tmux connection minted for one of
-/// its tmux windows (not its control window).
-function tmuxRow(listing) {
-  const stack = [listing];
-  while (stack.length) {
-    const value = stack.pop();
-    if (Array.isArray(value)) stack.push(...value);
-    else if (value && typeof value === "object") {
-      if (value.tmux && !value.tmux.control && (value.window_id || value.id)) return value;
-      stack.push(...Object.values(value));
-    }
-  }
-  return null;
-}
-
-/// Wait until the check's own server can address `windowId`.
+/// Wait until the devserver can address `windowId`.
 async function waitLive(shell, windowId) {
   await until(`window ${windowId} addressable`, 30_000, async () => {
     await shell(["pane", "list", "--window", windowId, "--json"]);
@@ -78,20 +65,38 @@ async function waitLive(shell, windowId) {
   });
 }
 
+async function devserverApi(origin, token, method, path, body) {
+  const response = await fetch(`${origin}${path}`, {
+    method,
+    headers: { Authorization: `Bearer ${token}`, ...(body ? { "content-type": "application/json" } : {}) },
+    body: body ? JSON.stringify(body) : undefined,
+    signal: AbortSignal.timeout(120_000),
+  });
+  if (!response.ok) throw new Error(`${method} ${path} answered ${response.status}: ${(await response.text()).slice(0, 300)}`);
+  return response.status === 204 ? null : response.json();
+}
+
+/// The URL of a window of a tenant whose row names `prefix` and `token`.
+function windowUrl(origin, prefix, token, windowId) {
+  const url = new URL(`/${String(prefix).replace(/^\/+|\/+$/g, "")}/`, origin);
+  url.searchParams.set("t", token);
+  url.searchParams.set("w", windowId);
+  return url.href;
+}
+
 export default {
   name: "hybrid-nav-one-tab-tmux",
   async run(ctx) {
     if (!tmuxInstalled()) ctx.skip("tmux is not installed");
-    const workspace = mkdtempSync(join(tmpdir(), "chan-hn366-"));
+    const chanHome = mkdtempSync(join(tmpdir(), "chan-hn366-home-"));
+    const workspace = mkdtempSync(join(tmpdir(), "chan-hn366-ws-"));
     const left = "left.md";
     const leftFile = join(workspace, left);
     const head = `left ${RUN}`;
     const tail = "\n\nleft body line\n";
     writeFileSync(leftFile, `${head}${tail}`);
-    const serverLog = [];
-    const server = launchServer(ctx.chanBin, workspace, (line) => { if (serverLog.length < 400) serverLog.push(maskTokens(line)); }, {
-      prepareChanHome: (home) => execFileSync(ctx.chanBin, ["config", "set", "terminal.tmux.enabled", "true"], { env: { ...process.env, CHAN_HOME: home }, stdio: "ignore" }),
-    });
+    execFileSync(ctx.chanBin, ["config", "set", "terminal.tmux.enabled", "true"], { env: { ...process.env, CHAN_HOME: chanHome }, stdio: "ignore" });
+    const devserver = spawnDevserver(ctx.chanBin, chanHome);
     const record = consoleRecord();
     const pages = [];
     const steps = [];
@@ -104,37 +109,39 @@ export default {
       ctx.mark(`366:${label}`);
     };
     try {
-      step("serve with tmux on");
-      const serverUrl = await server.url;
-      const origin = new URL(serverUrl).origin;
-      const token = new URL(serverUrl).searchParams.get("t");
-      check(token, "the check's server URL carries no token");
-      const controlSocket = await until("the check's server control socket", 30_000, () => findControlSocket(server.child.pid));
+      step("a devserver with tmux on and the workspace on");
+      const launchUrl = await devserver.url;
+      const origin = new URL(launchUrl).origin;
+      const token = new URL(launchUrl).searchParams.get("t");
+      check(token, "the devserver's launch URL carries no token");
+      await devserverApi(origin, token, "POST", "/api/devserver/workspaces", { path: workspace });
+      const rowOf = (rows) => (Array.isArray(rows) ? rows : []).find((r) => r.path === workspace || r.label === basename(workspace)) ?? null;
+      const tenant = await until("the workspace running on the devserver", 120_000, async () => {
+        const row = rowOf(await devserverApi(origin, token, "GET", "/api/devserver/workspaces"));
+        return row?.status === "running" && row.prefix && row.token ? row : null;
+      }, async () => maskTokens(JSON.stringify(await devserverApi(origin, token, "GET", "/api/devserver/workspaces").catch((e) => e.message))));
+      const controlSocket = await until("the devserver's control socket", 30_000, () => findControlSocket(devserver.child.pid));
       const own = { ...ctx, workspaceDir: workspace, controlSocket, waitWindowLive: async () => {} };
       try { tmux("kill-server"); } catch {}
 
       step("tmux -CC in window T");
       const tWin = `hn1tab-366-t-${RUN}`;
-      t = await openWindow(own, record, { serverUrl, windowId: tWin, label: "T", live: false });
+      t = await openWindow(own, record, { serverUrl: windowUrl(origin, tenant.prefix, tenant.token, tWin), windowId: tWin, label: "T", live: false });
       pages.push(["T", t.page]);
       const tShell = shellFor(own, tWin);
       await waitLive(tShell, tWin);
       const name = `hn366-${RUN}`;
       await openAttachedTerminal(own, t.page, (args) => tShell(["terminal", ...args]), tWin, name);
       await tShell(["terminal", "write", "--tab-name", name, `tmux -L ${SOCKET} -f /dev/null -CC new-session -s ${SESSION}\n`]);
-      const listings = async () => ({
-        library: await fetchWindows(origin, token).catch((e) => ({ error: e.message })),
-        shell: await tShell(["window", "list", "--json"]).then((r) => JSON.parse(String(r.stdout))).catch((e) => ({ error: e.message })),
-      });
       const row = await until("the tmux window's row", 60_000, async () => {
-        const { library, shell } = await listings();
-        return tmuxRow(library) ?? tmuxRow(shell);
-      }, async () => maskTokens(JSON.stringify(await listings())));
-      const wWin = row.window_id ?? row.id;
-      result.readings.tmuxRow = { id: wWin, kind: row.kind, label: row.label, prefix: row.prefix };
+        const rows = await fetchWindows(origin, token);
+        return rows.find((r) => r.tmux && !r.tmux.control) ?? null;
+      }, async () => maskTokens(JSON.stringify((await fetchWindows(origin, token).catch((e) => [{ error: e.message }])).map((r) => ({ id: r.window_id, kind: r.kind, label: r.label, prefix: r.prefix, tmux: r.tmux ?? null, error: r.error })))));
+      const wWin = row.window_id;
+      result.readings.tmuxRow = { id: wWin, kind: row.kind, label: row.label, prefix: row.prefix, workspacePrefix: tenant.prefix };
 
       step("open the tmux window and a document in it");
-      w = await openWindow(own, record, { serverUrl, windowId: wWin, label: "W", live: false });
+      w = await openWindow(own, record, { serverUrl: windowUrl(origin, row.prefix || tenant.prefix, row.token || tenant.token, wWin), windowId: wWin, label: "W", live: false });
       pages.push(["W", w.page]);
       const wShell = shellFor(own, wWin);
       await until("W's attached tmux pane", 60_000, () => w.page.evaluate((surface) => {
@@ -147,7 +154,7 @@ export default {
       result.svelteDevBundle = await svelteDevBundle(w.page);
       result.readings.opened = await readPanes(w.page);
       const peerWin = `hn1tab-366-peer-${RUN}`;
-      peer = await openWindow(own, record, { serverUrl, windowId: peerWin, label: "peer", live: false });
+      peer = await openWindow(own, record, { serverUrl: windowUrl(origin, tenant.prefix, tenant.token, peerWin), windowId: peerWin, label: "peer", live: false });
       pages.push(["peer", peer.page]);
       const peerShell = shellFor(own, peerWin);
       await waitLive(peerShell, peerWin);
@@ -219,6 +226,7 @@ export default {
       check(w.traffic.putsFor(left) === 0, `W wrote by the file route: ${JSON.stringify(w.traffic.traffic.puts)}`);
       await record.assertClean(pages, "at the end");
       result.markers = markers;
+      result.allowedConsole = record.allowed.length;
       result.traffic = { W: w.traffic.summary(left), peer: peer.traffic.summary(left) };
       return result;
     } catch (error) {
@@ -230,11 +238,12 @@ export default {
       error.smokeDetails = {
         ...result,
         console: record.entries,
+        http: record.http,
         tmuxPanes: panes,
         page: w ? await readPanes(w.page).catch((e) => String(e)) : null,
         left: w ? await readFileTab(w.page, left).catch((e) => String(e)) : null,
         file: (() => { try { return readFileSync(leftFile, "utf8"); } catch (e) { return String(e); } })(),
-        serverLog: serverLog.slice(-80),
+        devserverLog: devserver.lines().slice(-80),
       };
       throw error;
     } finally {
@@ -243,7 +252,9 @@ export default {
       }
       for (const window of [w, peer, t]) await window?.traffic.detach();
       try { tmux("kill-server"); } catch {}
-      await teardownServer(ctx.chanBin, server.child, workspace, server.chanHome, (line) => serverLog.push(line));
+      await killChild(devserver.child);
+      rmSync(chanHome, { recursive: true, force: true });
+      rmSync(workspace, { recursive: true, force: true });
     }
   },
 };

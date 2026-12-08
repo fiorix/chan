@@ -57,15 +57,38 @@ export async function until(label, timeoutMs, probe, describe = null) {
 /// check's pages. A production bundle drops Svelte's dev-only warnings
 /// (`state_proxy_equality_mismatch`, the ownership ones), so a clean record
 /// says nothing of them unless `svelteDevBundle` answered true.
+///
+/// One console error is answered here and not counted: the 404 a page's
+/// boot gets from `POST /api/library/command-capabilities`, a route `chan
+/// serve` does not mount, which every page of the suite logs whatever it
+/// does. It is matched by the resource the message names and kept in
+/// `allowed`; every 4xx and 5xx answer the pages got is kept in `http`.
 export function consoleRecord() {
   const entries = [];
+  const allowed = [];
+  const http = [];
   return {
     entries,
+    allowed,
+    http,
     watch(page, label) {
+      page.on("response", (response) => {
+        if (response.status() < 400 || http.length >= 200) return;
+        let path = response.url();
+        try { path = new URL(response.url()).pathname; } catch {}
+        http.push({ page: label, status: response.status(), method: response.request().method(), path, at: new Date().toISOString() });
+      });
       page.on("console", (message) => {
         const type = message.type();
         if (type !== "error" && type !== "warn" && type !== "warning" && type !== "assert") return;
-        entries.push({ page: label, type, text: maskTokens(message.text()).slice(0, 2_000), at: new Date().toISOString() });
+        const text = maskTokens(message.text()).slice(0, 2_000);
+        let resource = "";
+        try { resource = new URL(message.location()?.url ?? "").pathname; } catch {}
+        if (type === "error" && text.includes("status of 404") && resource.endsWith("/api/library/command-capabilities")) {
+          allowed.push({ page: label, text, resource });
+          return;
+        }
+        entries.push({ page: label, type, text, resource, at: new Date().toISOString() });
       });
       page.on("pageerror", (error) => {
         entries.push({ page: label, type: "pageerror", text: maskTokens(error?.stack ?? String(error)).slice(0, 4_000), at: new Date().toISOString() });
@@ -79,7 +102,7 @@ export function consoleRecord() {
         for (const text of failed) cards.push({ page: label, text });
       }
       if (entries.length || cards.length) {
-        throw new Error(`${stage}: the pages logged ${entries.length} console error(s), warning(s) or page error(s) and show ${cards.length} failure card(s): ${JSON.stringify({ entries: entries.slice(0, 20), cards })}`);
+        throw new Error(`${stage}: the pages logged ${entries.length} console error(s), warning(s) or page error(s) and show ${cards.length} failure card(s): ${JSON.stringify({ entries: entries.slice(0, 20), cards, http: http.slice(-20) })}`);
       }
     },
   };
@@ -270,10 +293,13 @@ export async function focusEditor(page, path) {
   await page.bringToFront();
   const focused = await page.evaluate((wanted) => {
     const tab = [...document.querySelectorAll(".pane .tab")].find((el) => el.getAttribute("title") === wanted);
-    const view = tab?.closest(".pane")?.querySelector(".editor-wrap .editor-tab .cm-content")?.cmTile?.root?.view;
+    const content = tab?.closest(".pane")?.querySelector(".editor-wrap .editor-tab .cm-content");
+    const view = content?.cmTile?.root?.view;
     if (!view) return false;
     view.focus();
-    return view.hasFocus;
+    // `view.hasFocus` also asks `document.hasFocus()`, which a headless
+    // page need not answer true; the keyboard follows the active element.
+    return content.contains(document.activeElement);
   }, path);
   check(focused, `the editor of ${path} did not take the keyboard`);
 }
