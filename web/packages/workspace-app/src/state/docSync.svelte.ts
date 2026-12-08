@@ -359,6 +359,74 @@ function textChange(from: string, to: string): ChangeSet {
   })), from.length);
 }
 
+/// Distinct lines a line diff tells apart, one UTF-16 code unit each: every
+/// unit but the surrogates, which the diff does not cut between.
+const LINE_IDS = 0x10000 - 0x800;
+
+/// The runs of lines that differ between `a` and `b`, as line indices: the
+/// hunks of a diff of the lines, each line read as one unit, or, where the
+/// two texts hold more distinct lines than there are units, the one run
+/// between the lines they begin with alike and the lines they end with alike.
+function changedLineRuns(a: readonly string[], b: readonly string[]): { fromA: number; toA: number; fromB: number; toB: number }[] {
+  const ids = new Map<string, number>();
+  const units = (lines: readonly string[]): string | null => {
+    let out = "";
+    for (const line of lines) {
+      let id = ids.get(line);
+      if (id === undefined) {
+        id = ids.size;
+        if (id >= LINE_IDS) return null;
+        ids.set(line, id);
+      }
+      out += String.fromCharCode(id < 0xd800 ? id : id + 0x800);
+    }
+    return out;
+  };
+  const unitsA = units(a);
+  const unitsB = unitsA === null ? null : units(b);
+  if (unitsA !== null && unitsB !== null) return [...diff(unitsA, unitsB)];
+  let head = 0;
+  while (head < a.length && head < b.length && a[head] === b[head]) head += 1;
+  let tail = 0;
+  while (tail < a.length - head && tail < b.length - head && a[a.length - 1 - tail] === b[b.length - 1 - tail]) tail += 1;
+  return [{ fromA: head, toA: a.length - tail, fromB: head, toB: b.length - tail }];
+}
+
+/// The change from one text to another as whole changed lines, the shape
+/// chan-server gives a text it learned whole (`synthetic_changes`): each run
+/// of changed lines is replaced by the lines that take its place, and the
+/// lines both texts hold alike are kept. It is what Overwrite server text
+/// sends, the difference from the server's text to the tab's, which is no
+/// edit of the tab's on a text it descends from. A diff of characters keeps
+/// every character the two texts share, inside the tab's own lines too, and
+/// another writer's change that lands before the server takes the overwrite
+/// then removes those characters from the tab's text. Here a line the tab's
+/// text changed is sent whole, so such a change takes or changes only lines
+/// the two texts held alike.
+///
+/// A line goes with the newline after it, and a run that reaches the end of
+/// the text goes with the newline before each line, as the last line has
+/// none after it.
+function lineChange(from: string, to: string): ChangeSet {
+  const a = from.split("\n");
+  const b = to.split("\n");
+  const starts: number[] = [0];
+  for (const line of a) starts.push(starts[starts.length - 1]! + line.length + 1);
+  const specs: { from: number; to: number; insert: string }[] = [];
+  for (const run of changedLineRuns(a, b)) {
+    if (run.fromA === run.toA && run.fromB === run.toB) continue;
+    if (run.toA < a.length) {
+      specs.push({ from: starts[run.fromA]!, to: starts[run.toA]!,
+        insert: b.slice(run.fromB, run.toB).map((line) => `${line}\n`).join("") });
+      continue;
+    }
+    const added = b.slice(run.fromB);
+    specs.push({ from: run.fromA > 0 ? starts[run.fromA]! - 1 : 0, to: from.length,
+      insert: added.length === 0 ? "" : (run.fromA > 0 ? "\n" : "") + added.join("\n") });
+  }
+  return ChangeSet.of(specs, from.length);
+}
+
 type ServerFrame =
   /// The first message of an accepted upgrade, which a server sends before
   /// it attaches the session. `onFrame` has no arm for it: as a socket's
@@ -650,6 +718,13 @@ export class DocSession {
   /// refused), and has sent no other since: its edits never reached the
   /// server's document and are unsent text in the tab.
   private endForgotUnsent = false;
+  /// The person chose Overwrite server text and no editor's collab has taken
+  /// the tab's text in since: what the next attach sends is the difference
+  /// from the server's text to the tab's, built of whole changed lines
+  /// (`lineChange`), whether an editor is bound at the choice or binds
+  /// later. Each answer to the choice sets it, and it ends when an attach
+  /// installs collab.
+  private overwriting = false;
 
   private cursors = new Map<number, PeerCursor>();
   private cursorTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1511,6 +1586,12 @@ export class DocSession {
           pendingOverride !== null && !pendingOverride.empty
             ? pendingOverride
             : null;
+      } else if (this.overwriting) {
+        // The person's choice of the tab's text over the server's: the two
+        // are not one text and the edits made on it, so whole changed lines
+        // go out, none of them kept in part.
+        pending = lineChange(S, D);
+        if (pending.empty) pending = null;
       } else {
         pending = presentableDiff(S, D).map((c) => ({
           from: c.fromA,
@@ -1564,6 +1645,7 @@ export class DocSession {
     this.unboundBase = null;
     this.firstAttachBase = null;
     this.firstAttachMustHold = false;
+    this.overwriting = false;
     // An editor carries the tab's text at the shadow from here.
     this.stampShadow();
     this.tab.diskConflicted = this.shadowConflicted;
@@ -2697,6 +2779,7 @@ export class DocSession {
     this.firstAttachBase = authority;
     this.firstAttachMustHold = false;
     this.firstAttachUnknownPush = false;
+    this.overwriting = action === "overwrite";
     // The attach names the server's text, and only once it holds: an
     // Overwrite whose editor commit or history fails leaves the question open
     // over the base the tab named before it.

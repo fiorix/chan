@@ -49,8 +49,11 @@
 // Outside the model: a server of another release, a session that holds no
 // file time, a write error, a write that is still on its way when its
 // request fails, drawings, drafts and their promotion, a recovery copy
-// offered on a later page, whitespace as text, and a dirty session's clean
-// merge of another program's write (the model always holds the conflict).
+// offered on a later page, whitespace as text, a dirty session's clean
+// merge of another program's write (the model always holds the conflict),
+// and the close of a session that holds text it cannot write, which
+// chan-server keeps in the session's record and builds the session from
+// again (the model closes no session in conflict with the disk).
 
 import { ChangeSet, Text } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
@@ -187,9 +190,6 @@ class World {
   /// editors, so only input that passes both (an input method, a paste from
   /// a menu, dictation) reaches one.
   hiddenUi = false;
-  /// The person chose Overwrite server text and the server has not confirmed
-  /// it yet (`othersHeld`).
-  overwriting = false;
   /// The event being asked about is let through the holds the walks keep
   /// around the open defects (`replay`).
   unheld = false;
@@ -646,27 +646,6 @@ function deliverFrame(sock: Sock): void {
 
 const quiet = (p: Promise<unknown>): void => { p.catch(() => {}); };
 
-/// Whether another writer's change is on its way to the page.
-function changeOnItsWay(): boolean {
-  return openSock()?.inbound.some((f) => f.type === "updates") ?? false;
-}
-
-/// Whether the other writers hold still. Overwrite server text sends the
-/// change from the server's text to the tab's as a character diff, which
-/// keeps every character the two texts share. Until the server confirms it,
-/// another writer's change of those kept characters takes them out of the
-/// person's text too (`OPEN`). So the walks make that choice only where no
-/// other writer's change is on its way, and let no other writer change the
-/// document between the choice and its confirmation: the other rules are
-/// then explored without that loss in every schedule that passes through an
-/// Overwrite.
-function othersHeld(): boolean {
-  if (!w.overwriting || w.unheld) return false;
-  const t = live();
-  if (t === undefined || (t.content === t.saved && unread() === undefined)) w.overwriting = false;
-  return w.overwriting;
-}
-
 type Event = { on: () => boolean; act: () => void | Promise<void>; weight?: number };
 
 const EVENTS: Record<string, Event> = {
@@ -701,18 +680,10 @@ const EVENTS: Record<string, Event> = {
   } },
   no: { on: () => confirmState.open, act: () => resolveConfirm(false) },
   dlgReload: { on: () => conflictDialog.open, act: () => { released(); quiet(reloadConflictedTab()); } },
-  dlgOverwrite: { on: () => conflictDialog.open && !(conflictDialog.kind === "first_attach" && changeOnItsWay()), act: () => {
-    decided();
-    if (conflictDialog.kind === "first_attach") w.overwriting = true;
-    quiet(overwriteConflictedTab());
-  } },
+  dlgOverwrite: { on: () => conflictDialog.open, act: () => { decided(); quiet(overwriteConflictedTab()); } },
   dlgDismiss: { on: () => conflictDialog.open, act: () => dismissConflict() },
   useServer: { on: () => live()?.doc?.firstAttachChoice === true, act: () => { released(); chooseFirstAttachForTab(w.tabId, "reload"); } },
-  overwriteServer: { on: () => live()?.doc?.firstAttachChoice === true && !changeOnItsWay(), act: () => {
-    decided();
-    w.overwriting = true;
-    chooseFirstAttachForTab(w.tabId, "overwrite");
-  } },
+  overwriteServer: { on: () => live()?.doc?.firstAttachChoice === true, act: () => { decided(); chooseFirstAttachForTab(w.tabId, "overwrite"); } },
   overwriteDisk: { on: () => live()?.diskConflicted === true && !confirmState.open, act: () => quiet(overwriteDiskConflict(w.tabId)) },
   saveHere: { on: () => Boolean(live()?.fileMissing), act: () => { decided(); quiet(saveMissingTabHere(w.tabId)); } },
   // Two renames are held back (`OPEN`). One back to a path whose session
@@ -759,9 +730,13 @@ const EVENTS: Record<string, Event> = {
   reap: { on: () => { sweep(); return [...w.sessions.values()].some((s) => s.socks.size === 0 && !s.dirty && !s.conflicted); }, act: () => {
     for (const [path, s] of w.sessions) if (s.socks.size === 0 && !s.dirty && !s.conflicted) w.sessions.delete(path);
   } },
-  srvClosed: { on: () => { sweep(); return [...w.sessions.values()].some((s) => s.socks.size > 0); }, act: () => {
+  // The server closes its sessions, as at a storage reset. One in conflict
+  // with the disk stays as it is: chan-server writes such a session's text to
+  // its record before it closes it, says so on its sockets, and builds the
+  // session again from the record, none of which the model follows.
+  srvClosed: { on: () => { sweep(); return [...w.sessions.values()].some((s) => s.socks.size > 0 && !s.conflicted); }, act: () => {
     for (const [path, s] of w.sessions) {
-      if (s.socks.size === 0) continue;
+      if (s.socks.size === 0 || s.conflicted) continue;
       flush(s);
       fan(s, { type: "closed", reason: "reset" });
       fan(s, { type: "__close" });
@@ -771,7 +746,7 @@ const EVENTS: Record<string, Event> = {
   reconcileRemoved: { on: () => [...w.sessions.values()].some((s) => s.removed && w.files.has(s.path)), act: () => {
     for (const s of w.sessions.values()) if (s.removed && w.files.has(s.path)) reconcileRemoved(s);
   } },
-  peer: { weight: 2, on: () => { const path = docPath(); return !othersHeld() && w.files.has(path) && w.sessions.get(path)?.removed !== true; }, act: () => {
+  peer: { weight: 2, on: () => { const path = docPath(); return w.files.has(path) && w.sessions.get(path)?.removed !== true; }, act: () => {
     sweep();
     const path = docPath();
     let s = w.sessions.get(path);
@@ -793,7 +768,7 @@ const EVENTS: Record<string, Event> = {
     // The peer leaves again, and the last attachment's leaving writes.
     if (s.socks.size === 0) flush(s);
   } },
-  revert: { weight: 2, on: () => { const f = w.files.get(docPath()); return !othersHeld() && f !== undefined && w.history.some((h) => h !== f.text); }, act: () => {
+  revert: { weight: 2, on: () => { const f = w.files.get(docPath()); return f !== undefined && w.history.some((h) => h !== f.text); }, act: () => {
     sweep();
     const path = docPath();
     const before = w.files.get(path)!.text;
@@ -803,7 +778,7 @@ const EVENTS: Record<string, Event> = {
     w.watch.push({ kind: "Modified", path });
     reconcile(path);
   } },
-  extEdit: { on: () => !othersHeld() && w.files.has(docPath()), act: () => {
+  extEdit: { on: () => w.files.has(docPath()), act: () => {
     sweep();
     const path = docPath();
     const before = w.files.get(path)!.text;
@@ -813,14 +788,14 @@ const EVENTS: Record<string, Event> = {
     w.watch.push({ kind: "Modified", path });
     reconcile(path);
   } },
-  remove: { on: () => !othersHeld() && w.files.has(docPath()), act: () => {
+  remove: { on: () => w.files.has(docPath()), act: () => {
     sweep();
     const path = docPath();
     w.files.delete(path);
     w.watch.push({ kind: "Removed", path });
     reconcile(path);
   } },
-  recreate: { on: () => !othersHeld() && !w.files.has(docPath()), act: () => {
+  recreate: { on: () => !w.files.has(docPath()), act: () => {
     sweep();
     const path = docPath();
     const to = `[X${(w.counts.X += 1)}]\n${INITIAL}`;
@@ -1014,8 +989,8 @@ async function run(next: (enabled: string[], step: number) => string | null | un
 }
 
 /// Run a list of events, skipping those that cannot happen where they fall.
-/// An event written with a leading "!" is another writer's, let through
-/// where the walks hold the other writers still (`othersHeld`).
+/// An event written with a leading "!" is let through where the walks hold
+/// it back (the renames, in `EVENTS`).
 function replay(events: readonly string[]): Promise<Outcome> {
   return run((enabled, step) => {
     if (step >= events.length) return null;
@@ -1024,7 +999,6 @@ function replay(events: readonly string[]): Promise<Outcome> {
       w.unheld = true;
       const can = EVENTS[name.slice(1)]!.on();
       w.unheld = false;
-      if (can) w.overwriting = false;
       return can ? name.slice(1) : undefined;
     }
     return enabled.includes(name) ? name : undefined;
@@ -1293,17 +1267,19 @@ const SCHEDULES: Record<string, readonly string[]> = {
     "dial wsAll drop remove reload type close",
     "reload reload http t35 type moveOut",
   ],
+  "Overwrite server text met by another writer's change keeps the person's text whole": [
+    "extEdit type peer type dial wsAll overwriteServer revert",
+    "extEdit type peer type dial wsAll overwriteServer peer",
+    "extEdit type peer type dial wsAll overwriteServer extEdit",
+    "extEdit type peer type dial wsAll overwriteServer revert srvRead wsAll revert",
+    "extEdit type dial peer ws ws overwriteServer wsAll",
+  ],
 };
 
 /// Schedules that break a rule, each pinned as the open defect it is. An
 /// event written with a leading "!" is let through where the walks would
-/// hold it back (`othersHeld`).
+/// hold it back.
 const OPEN: Record<string, string> = {
-  // The overwrite kept the characters its text shares with the server's,
-  // the other program's change removed some of them before the server had
-  // taken the overwrite, and the person's text lost them.
-  "Overwrite server text met by another writer's change keeps the person's text whole":
-    "extEdit type peer type dial wsAll overwriteServer !revert",
   // A push still unread when a rename releases its session lands on that
   // session object afterwards. The tab is renamed back, attaches to that
   // object again and sends the edit once more.

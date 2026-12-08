@@ -18,6 +18,13 @@
 //     beside that hunk's new lines.
 // The Rust test `line_hunk_mapping_fixture_is_current` fails while the fixture
 // is not what the server sends; CHAN_RECORD_LINE_HUNKS=1 makes it record it.
+//
+// The page builds a change of whole lines too, wherever it knows a change only
+// as two texts and sends it: Overwrite server text is the difference from the
+// server's text to the tab's. The same fixture's pairs, taken as the server's
+// text and the tab's, pin that it replaces whole changed lines and keeps
+// whole lines, so another writer's change that lands before the server takes
+// it removes nothing from a line the tab's text changed.
 
 import { readFileSync } from "node:fs";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
@@ -338,3 +345,166 @@ describe("a disk change of line hunks carried over a tab's unconfirmed edit", ()
     expect(counts.outside).toBeGreaterThan(80);
   });
 });
+
+type Push = { version: number; updates: { clientID: string; changes: unknown }[] };
+
+/// A tab that holds `mine` over the saved text `base` meets a server that
+/// holds `server`, neither of them the base: it asks which text to keep, and
+/// the person chooses Overwrite server text. With `bound: "after"` no editor
+/// is bound when the person chooses, and one binds afterwards.
+async function overwrite(server: string, mine: string, base: string, bound: "before" | "after" = "before"):
+    Promise<{ sock: FakeSocket; view: EditorView; end: () => void }> {
+  tabs += 1;
+  const tab = fileTab({ id: `line-hunks-${tabs}`, content: mine, saved: base, savedMtimeNs: "1000000000", mode: "source" });
+  const session = acquireDocSession(tab);
+  expect(session).not.toBeNull();
+  const sock = sockets[sockets.length - 1]!;
+  const parent = document.createElement("div");
+  document.body.append(parent);
+  const bind = () => new EditorView({
+    parent,
+    state: EditorState.create({
+      doc: mine,
+      extensions: [
+        session!.extension(),
+        EditorView.updateListener.of((u) => {
+          if (u.docChanged) tab.content = u.state.doc.toString();
+        }),
+      ],
+    }),
+  });
+  let view = bound === "before" ? bind() : null;
+  await micro();
+  sock.open();
+  sock.frame({ type: "snapshot", path: tab.path, version: 3, doc: server, dirty: false, mtime_ns: "2000000000", cursors: [] });
+  await micro();
+  expect(session!.firstAttachChoicePending(), "fixture: the tab asks which text to keep").toBe(true);
+  expect(session!.chooseFirstAttach("overwrite")).toBe(true);
+  await micro();
+  if (view === null) {
+    expect(sock.pushes(), "fixture: nothing is sent before an editor binds").toHaveLength(0);
+    view = bind();
+    await micro();
+  }
+  const shown = view;
+  return { sock, view: shown, end: () => { shown.destroy(); parent.remove(); resetDocSyncForTests(); } };
+}
+
+/// The updates of a push as one change of `over`.
+function pushed(push: Push, over: string): ChangeSet {
+  let all = ChangeSet.empty(over.length);
+  for (const u of push.updates) all = all.compose(ChangeSet.fromJSON(u.changes));
+  return all;
+}
+
+const applied = (text: string, changes: ChangeSet): string => changes.apply(EditorState.create({ doc: text }).doc).toString();
+
+/// The parts of `old` that `changes` keeps which are not runs of whole lines:
+/// a kept part begins where a line begins, and ends where a line ends, with
+/// that line's newline or before it.
+function keptPartLines(old: string, changes: ChangeSet): string[] {
+  const broken: string[] = [];
+  let from = 0;
+  const kept = (to: number) => {
+    if (to > from) {
+      const begins = from === 0 || old[from - 1] === "\n";
+      const ends = to === old.length || old[to - 1] === "\n" || old[to] === "\n";
+      if (!begins || !ends) broken.push(old.slice(from, to));
+    }
+  };
+  changes.iterChangedRanges((fromA, toA) => {
+    kept(fromA);
+    from = toA;
+  });
+  kept(old.length);
+  return broken;
+}
+
+describe("a change the page builds from two texts to send", () => {
+  test("Overwrite server text keeps the tab's text whole where another writer's change lands before the server takes it", async () => {
+    const server = "[P1]\n[X1]\nhello";
+    const mine = "hello\n[T1]\n[T2]";
+    const { sock, view, end } = await overwrite(server, mine, "hello");
+    const first = sock.pushes() as unknown as Push[];
+    expect(first.map((p) => p.version), "the overwrite is pushed over the server's text").toEqual([3]);
+    expect(applied(server, pushed(first[0]!, server))).toBe(mine);
+
+    // Another program takes its first line out again, and the server takes
+    // that before it reads the push, which it then answers stale.
+    const theirs = "[X1]\nhello";
+    sock.frame({ type: "updates", version: 3, updates: [{ clientID: "$disk",
+      changes: ChangeSet.of({ from: 0, to: 5 }, server.length).toJSON() }] });
+    sock.frame({ type: "push-stale", version: 4 });
+    await micro();
+    const again = (sock.pushes() as unknown as Push[])[1];
+    const sent = again === undefined ? null : { version: again.version, text: applied(theirs, pushed(again, theirs)) };
+    const shown = view.state.doc.toString();
+    end();
+
+    expect({ shown, sent }).toEqual({ shown: mine, sent: { version: 4, text: mine } });
+  });
+
+  test.each(["before", "after"] as const)("Overwrite server text replaces whole changed lines and keeps whole lines, an editor bound %s the choice", async (bound) => {
+    const pairs: [string, string][] = [
+      ["[P1]\n[X1]\nhello", "hello\n[T1]\n[T2]"],
+      ["hello", "hello\n[T1]"],
+      ["hello\n[T1]", "hello"],
+      ["a\n\nb", "x\n\ny"],
+      ["one\ntwo\nthree\n", "one\n2\nthree\n"],
+      ["", "typed"],
+      ["typed", ""],
+      ["same end\n", "same end"],
+      ...[...fixture.hand, ...fixture.cases].map((c): [string, string] => [c.old, c.new]),
+    ];
+    let checked = 0;
+    for (const [server, mine] of pairs) {
+      if (server === mine) continue;
+      // A base that is neither text, so the tab asks.
+      const base = `${server}\nneither\n${mine}`;
+      const { sock, end } = await overwrite(server, mine, base, bound);
+      const [push] = sock.pushes() as unknown as Push[];
+      end();
+      expect(push, JSON.stringify({ server, mine })).toBeDefined();
+      const changes = pushed(push!, server);
+      expect(applied(server, changes), JSON.stringify({ server, mine })).toBe(mine);
+      expect(keptPartLines(server, changes), JSON.stringify({ server, mine })).toEqual([]);
+      checked += 1;
+    }
+    expect(checked).toBeGreaterThan(100);
+  });
+
+  // A guard: a line both texts hold alike is kept, not sent again, so
+  // another writer's edit inside it lands where it was made.
+  test("Overwrite server text keeps a line both texts hold, and another writer's edit inside it lands where it was made", async () => {
+    const server = "a\nkeep\nb";
+    const { sock, view, end } = await overwrite(server, "x\nkeep\ny", "neither");
+    sock.frame({ type: "updates", version: 3, updates: [{ clientID: "peer",
+      changes: ChangeSet.of({ from: 4, insert: "!" }, server.length).toJSON() }] });
+    sock.frame({ type: "push-stale", version: 4 });
+    await micro();
+    const shown = view.state.doc.toString();
+    end();
+
+    expect(shown).toBe("x\nke!ep\ny");
+  });
+
+  test("Overwrite server text over more distinct lines than a line diff tells apart replaces the one run of changed lines", async () => {
+    const lines = Array.from({ length: 64_000 }, (_, i) => `line ${i}`);
+    const server = lines.join("\n");
+    const changed = [...lines];
+    changed[10] = "mine, early";
+    changed[63_990] = "mine, late";
+    const mine = changed.join("\n");
+    const { sock, end } = await overwrite(server, mine, "neither");
+    const [push] = sock.pushes() as unknown as Push[];
+    end();
+    const changes = pushed(push!, server);
+    const runs: string[] = [];
+    changes.iterChangedRanges((fromA, toA) => runs.push(`${server.slice(fromA, fromA + 8)} .. ${server.slice(toA - 10, toA)}`));
+
+    expect({ whole: applied(server, changes) === mine, parts: keptPartLines(server, changes), runs }).toEqual({
+      whole: true, parts: [], runs: ["line 10\n .. ine 63990\n"],
+    });
+  });
+});
+
