@@ -646,9 +646,10 @@ type Over = { version: number | null; epoch: string | null };
 /// out text another writer put in that document after the page last showed
 /// it: the person did not choose over that text. Only for a document whose
 /// frames the page had heard; a page that heard nothing of it names nothing
-/// it showed.
+/// it showed. A session that had let its file go holds text no file holds:
+/// the program that removed the file took it, and a Reload takes nothing more.
 function checkLetGo(s: Sess, after: string, seen: Seen): void {
-  if (!seen.heard.has(s.epoch)) return;
+  if (!seen.heard.has(s.epoch) || s.removed) return;
   const kept = new Set(tokensOf(after));
   for (const x of tokensOf(s.text)) {
     if (kept.has(x) || seen.shown.has(x) || w.decided.has(x) || w.ext.get(s.path)?.get(x) !== "added") continue;
@@ -2011,6 +2012,14 @@ const SCHEDULES: Record<string, readonly string[]> = {
     "dial wsAll type srvRead wsAll extEdit wsAll slow reload yes peer srvHttp http wsAll http yes http wsAll",
     "dial wsAll type srvRead wsAll extEdit wsAll slow overwriteDisk yes peer srvHttp http wsAll http yes http wsAll",
     "dial wsAll type srvRead wsAll extEdit wsAll slow overwriteDisk yes peerInLine srvHttp http revert http wsAll",
+    // A tab whose text a choice holds names no version of its own: its
+    // Reload names what its session last heard.
+    "peerInLine typeInLine reload dial wsAll peer yes",
+    "peerInLine typeInLine reload dial wsAll peer yes http yes http wsAll",
+    "type dial peer wsAll reload peer yes http",
+    // The file removed under a session that held nothing unwritten: the
+    // Reload finds it gone, and takes nothing the removal had not.
+    "peerInLine typeInLine reload dial remove ws ws yes",
   ],
   "a Reload's answer older than the session's frames changes nothing the session has said since": [
     "dial reload peer extEdit",
