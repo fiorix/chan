@@ -3540,6 +3540,53 @@ mod tests {
         assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
     }
 
+    /// A staged write committed create-only takes its name only where
+    /// nothing has it: a file another program put at the path after the
+    /// body was staged keeps its name and its bytes, the commit is the write
+    /// conflict naming that file's time, and no temporary is left. With
+    /// nothing at the path, the same commit publishes the file.
+    #[test]
+    fn a_create_only_commit_keeps_a_file_put_at_its_path_after_staging() {
+        let (_cfg, root, workspace) = workspace_fixture();
+        let staged = workspace
+            .stage_atomic_stream("taken.md", AtomicWriteKind::Text, |sink| {
+                sink.write_chunk(b"mine")
+            })
+            .unwrap();
+        std::fs::write(root.path().join("taken.md"), "theirs").unwrap();
+        let theirs = workspace.stat("taken.md").unwrap().mtime_ns;
+        let refused = match workspace.commit_staged_create_only(staged) {
+            Err(ChanError::WriteConflict { current_mtime_ns }) => Ok(current_mtime_ns),
+            other => Err(format!("{other:?}")),
+        };
+        let free = workspace
+            .stage_atomic_stream("free.md", AtomicWriteKind::Text, |sink| {
+                sink.write_chunk(b"mine")
+            })
+            .unwrap();
+        let created = workspace
+            .commit_staged_create_only(free)
+            .map(|stat| stat.size)
+            .map_err(|error| error.to_string());
+        assert_eq!(
+            (
+                refused,
+                std::fs::read_to_string(root.path().join("taken.md")).unwrap(),
+                created,
+                std::fs::read_to_string(root.path().join("free.md")).unwrap(),
+                std::fs::read_dir(root.path()).unwrap().count(),
+            ),
+            (
+                Ok(theirs),
+                "theirs".to_string(),
+                Ok(4),
+                "mine".to_string(),
+                2
+            ),
+            "(the taken path's commit, its file, the free path's commit, its file, the entries)"
+        );
+    }
+
     #[test]
     fn atomic_stream_feed_error_leaves_no_target_or_temp() {
         let (_cfg, root, workspace) = workspace_fixture();
