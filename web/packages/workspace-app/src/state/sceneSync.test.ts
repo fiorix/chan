@@ -51,6 +51,7 @@ import {
   overwriteDiskConflict,
   ownMoveIsOut,
   rekeyTabsForRename,
+  reloadTabFromDisk,
   reorderTab,
   saveMissingTabHere,
   saveTab,
@@ -5027,6 +5028,47 @@ describe("a drawing released at once with its push on the wire", () => {
       snapshot: { closed: false, held: false, line: null, version: 0, mtimeNs: "3000000000" },
       same: true,
     });
+  });
+
+  /// A load of the tab's file inside the wait, as a Reload in Source makes:
+  /// the files route serves the session's scene, at `version`, with the time
+  /// of the file as `mtimeNs` names it.
+  async function loadedInWait(tab: FileTab, version: number, mtimeNs: string) {
+    vi.spyOn(api, "readStream").mockResolvedValue({ path: tab.path, content: SCENE_BUFFER, mtime: 1, mtime_ns: mtimeNs,
+      authority_version: version, writable: true } as Awaited<ReturnType<typeof api.readStream>>);
+    await reloadTabFromDisk(tab.id);
+  }
+
+  // A load inside the wait gives the tab another base, of which the push
+  // says nothing: here the session's scene past another writer's change
+  // applied after the push, read before the push's answer came on its
+  // socket. The answer names nothing over that base: the version the release
+  // left is the only one it moves.
+  test("a load that gives the tab another base before the push's answer: the answer names nothing on the tab", async () => {
+    const { tab, sock } = releasedWithPush();
+    await loadedInWait(tab, 2, MTIME);
+    const loaded = state(tab, sock);
+    sock.frame({ type: "push-ok", version: 1, changed: true });
+    const answered = state(tab, sock);
+    sock.frame({ type: "update", version: 2, elements: [elem("peer")] });
+    sock.frame({ type: "flush", dirty: false, mtime_ns: "2000000000" });
+
+    expect({ loaded, answered, flushed: state(tab, sock) }).toEqual({
+      loaded: { closed: false, held: false, line: null, version: 2, mtimeNs: MTIME },
+      answered: { closed: true, held: false, line: null, version: 2, mtimeNs: MTIME },
+      flushed: { closed: true, held: false, line: null, version: 2, mtimeNs: MTIME },
+    });
+  });
+
+  // With no answer within the bound, a push in doubt holds only the base the
+  // release left: a tab that took another meanwhile is not held for it.
+  test("a load that gives the tab another base, and no answer within the bound: nothing holds the tab's save", async () => {
+    vi.useFakeTimers();
+    const { tab, sock } = releasedWithPush();
+    await loadedInWait(tab, 2, "3000000000");
+    vi.advanceTimersByTime(SCENE_RELEASE_ANSWER_MS);
+
+    expect(state(tab, sock)).toEqual({ closed: true, held: false, line: null, version: 2, mtimeNs: "3000000000" });
   });
 
   // A guard: a release at once that does not wait, as a tab's close, closes

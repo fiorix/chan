@@ -2640,6 +2640,36 @@ describe("a live drawing", () => {
       });
     });
 
+    // Back on the board while the release's wait still runs, with text typed
+    // in Source: nothing is written and no session dialed until the push's
+    // answer, which gives the write the version and the file time to name.
+    // Then one write goes, and the session after it.
+    test("a stroke on the wire as the board leaves for Source, text typed there, and the board shown again before the answer: nothing is written or dialed until it comes, then one write naming its version and time, then the session", async () => {
+      const { tab, board, socket, write, dialsAtWrite, landed } = await sourceDrawing();
+      board.stroke(STROKE);
+      vi.advanceTimersByTime(50);
+      setMode(tab, "source");
+      await tick();
+      await typeInSource(relabel);
+      const next = await backOnBoard(tab);
+      const waiting = { writes: write.mock.calls.length, sockets: sceneSockets.length, session: sceneSessionFor(tab.id) !== undefined,
+        held: tab.unresolvedLivePush === true };
+      socket.frame({ type: "push-ok", version: 2, changed: true });
+      socket.frame({ type: "flush", dirty: false, mtime_ns: "2000000000" });
+      await vi.advanceTimersByTimeAsync(1000);
+      const writes = write.mock.calls.map((call) => ({ text: textOf(String(call[1])), mtimeNs: call[2], version: call[4] }));
+      const dials = [...dialsAtWrite];
+      await sessionAnswers(tab, [ON_DISK, TEXT, STROKE], landed);
+      vi.useRealTimers();
+
+      const shown = ["label:new label", "on-disk", "stroke"];
+      expect({ waiting, writes, dials, board: live(next.elements), buffer: textOf(tab.content), dirty: isDirty(tab) }).toEqual({
+        waiting: { writes: 0, sockets: 1, session: false, held: true },
+        writes: [{ text: shown, mtimeNs: "2000000000", version: 2 }],
+        dials: [1], board: shown, buffer: shown, dirty: false,
+      });
+    });
+
     // Past the bound the push stays in doubt and holds Source's saves, as at
     // a release with no wait. Back on the board the text is written all the
     // same, naming the version the release left: a push that landed moved
