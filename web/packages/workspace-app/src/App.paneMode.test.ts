@@ -8,6 +8,8 @@
 // wherever the launcher offers one, a window with no workspace included and no
 // control terminal; h shows the help. A staged terminal takes the server's
 // name, and settling it leaves the draft fresh. The dock toggles commit first.
+// The strip's close button closes a file tab wherever the draft shows it, and
+// Enter then finds the draft stale.
 // A draft gone stale answers only Escape and h. Outside it, the spawn commands
 // and the new-terminal chord open at the focused tab's folder, and the pane
 // commands close tabs, panes and empty sides. Cmd+W closes a tab the same way
@@ -487,6 +489,68 @@ describe("a stale draft", () => {
     expect(document.querySelector(".pane-mode-help")).not.toBeNull();
     await keys("Escape");
     expect(paneMode.active).toBe(false);
+  });
+});
+
+describe("the strip's close button on a file tab the draft moved", () => {
+  /// The README's pane and the doc's pane beside it, the doc's focused.
+  /// Answers the doc's pane.
+  async function twoDocs(): Promise<string> {
+    resetLayout([fileTab({ id: "readme", path: "README.md", content: "hello", saved: "hello" })]);
+    const other = splitPane("pane-test", "row")!;
+    leaf(layout, other).tabs.push(DOC());
+    leaf(layout, other).activeTabId = "doc";
+    await settle();
+    return other;
+  }
+
+  /// The close button of the doc's strip tab in the pane the window draws
+  /// under `paneId`.
+  function closeButton(paneId: string): HTMLButtonElement | null {
+    return document.querySelector<HTMLButtonElement>(`.pane[data-pane-id="${paneId}"] .tab[title="notes/a.md"] .close`);
+  }
+
+  function fileTabIds(): string[] {
+    return Object.values(layout.nodes).flatMap((node) => (node.kind === "leaf" ? node.tabs.map((tab) => tab.id) : []));
+  }
+
+  /// Enter does nothing to a draft whose layout lost the tab, and Escape
+  /// ends the mode with the tab closed and the other one where it was.
+  async function closedForGood(): Promise<void> {
+    await vi.waitFor(() => expect(fileTabIds()).toEqual(["readme"]));
+    await keys("Enter");
+    expect(paneMode.active).toBe(true);
+    expect(document.querySelector(".pane-mode-stale-warning")?.textContent).toBe("Layout changed. Esc to discard.");
+    await keys("Escape");
+    expect(paneMode.active).toBe(false);
+    expect(fileTabIds()).toEqual(["readme"]);
+    expect(leaf(layout, "pane-test").tabs.map((tab) => tab.id)).toEqual(["readme"]);
+  }
+
+  test("closes the tab where a swap put it in the draft", async () => {
+    const other = await twoDocs();
+    await enterHybridNav();
+    await keys("a");
+    expect({ drawn: !!closeButton("pane-test"), held: leaf(layout, other).tabs.map((tab) => tab.id) })
+      .toEqual({ drawn: true, held: ["doc"] });
+
+    closeButton("pane-test")!.click();
+
+    await closedForGood();
+  });
+
+  test("closes the tab in a pane only the draft has", async () => {
+    const other = await twoDocs();
+    await enterHybridNav();
+    await keys("/");
+    const fresh = draft().activePaneId;
+    await keys("a");
+    expect({ drawn: !!closeButton(fresh), inLayout: fresh in layout.nodes, held: leaf(layout, other).tabs.map((tab) => tab.id) })
+      .toEqual({ drawn: true, inLayout: false, held: ["doc"] });
+
+    closeButton(fresh)!.click();
+
+    await closedForGood();
   });
 });
 

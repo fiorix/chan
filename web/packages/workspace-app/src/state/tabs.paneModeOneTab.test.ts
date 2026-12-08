@@ -6,14 +6,17 @@
 // placed it. So a tab's text and the base that text descends from are in one
 // place for the whole mode, whatever writes them (an editor, a document
 // session, a load's install, a resolution's answer, a save's answer), and
-// nothing has to be carried from one copy to another when the mode ends.
+// nothing has to be carried from one copy to another when the mode ends. A
+// close names the pane that draws its tab, the draft's during the mode, and
+// closes the tab the layout holds.
 
 import { afterEach, describe, expect, test } from "vitest";
 
 import { fileTab, readTab, resetLayout, terminalTab } from "../__tests__/tabs";
 import {
-  activeLayout, cancelPaneMode, commitPaneMode, enterPaneMode, layout, liveFileTabById, moveActiveTabToSide, moveTab,
-  paneMode, paneModeSplit, reorderTab, splitPane, type FileTab, type LeafNode, type Tab,
+  activeLayout, cancelPaneMode, closeTab, commitPaneMode, enterPaneMode, layout, liveFileTabById, moveActiveTabToSide,
+  moveTab, paneMode, paneModeOpenTerminal, paneModeSplit, paneModeSwap, registerTerminalCloseSink, reorderTab, splitPane,
+  type FileTab, type LeafNode, type Tab,
 } from "./tabs.svelte";
 
 afterEach(() => {
@@ -162,6 +165,105 @@ describe("a layout that gained or lost a file tab during the mode makes the draf
     commitPaneMode();
     expect({ active: paneMode.active, panes: Object.values(layout.nodes).filter((n) => n.kind === "leaf").length })
       .toEqual({ active: false, panes: 2 });
+  });
+});
+
+describe("a close that names the pane the draft shows a tab in closes the layout's tab", () => {
+  /// Two panes side by side, `other` in the first and `doc` in the second,
+  /// which is the focused one.
+  function twoPanes(): { first: string; second: string } {
+    resetLayout([fileTab({ id: "other", path: "notes/b.md" })]);
+    const first = layout.rootId;
+    const second = splitPane(first, "row")!;
+    const pane = layout.nodes[second] as LeafNode;
+    pane.tabs.push(fileTab({ id: "doc", mode: "source", content: "hello", saved: "hello" }));
+    pane.activeTabId = "doc";
+    return { first, second };
+  }
+
+  /// The pane of the shown layout whose strip holds `id`.
+  function shownIn(id: string): string | undefined {
+    return Object.values(activeLayout().nodes).find((n) => n.kind === "leaf" && n.tabs.some((t) => t.id === id))?.id;
+  }
+
+  /// The ids the layout's pane holds.
+  function held(paneId: string): string[] {
+    return (layout.nodes[paneId] as LeafNode).tabs.map((t) => t.id);
+  }
+
+  /// What Enter and then Escape leave.
+  function endOfMode(): unknown {
+    commitPaneMode();
+    const afterEnter = { active: paneMode.active, stale: paneMode.stale };
+    cancelPaneMode();
+    return { afterEnter, active: paneMode.active, doc: readTab("doc") ?? null, other: readTab("other")?.id };
+  }
+
+  /// The tab is gone, so Enter does nothing and Escape ends the mode.
+  const CLOSED = { afterEnter: { active: true, stale: true }, active: false, doc: null, other: "other" };
+
+  test("a tab the draft moved to another pane by a swap", async () => {
+    const { first, second } = twoPanes();
+    enterPaneMode();
+    paneModeSwap("left");
+    expect({ shown: shownIn("doc"), held: held(second) }).toEqual({ shown: first, held: ["doc"] });
+
+    await closeTab(first, "doc");
+
+    expect(readTab("doc") ?? null).toBeNull();
+    expect(endOfMode()).toEqual(CLOSED);
+  });
+
+  test("a tab in a pane only the draft has", async () => {
+    const { second } = twoPanes();
+    enterPaneMode();
+    paneModeSplit("row");
+    const fresh = paneMode.draft!.activePaneId;
+    paneModeSwap("left");
+    expect({ shown: shownIn("doc"), inLayout: fresh in layout.nodes, held: held(second) })
+      .toEqual({ shown: fresh, inLayout: false, held: ["doc"] });
+
+    await closeTab(fresh, "doc");
+
+    expect(readTab("doc") ?? null).toBeNull();
+    expect(endOfMode()).toEqual(CLOSED);
+  });
+
+  test("a pane of the draft that does not show the tab closes nothing, whether or not the layout has the pane", async () => {
+    const { first, second } = twoPanes();
+    enterPaneMode();
+    paneModeSplit("row");
+    const fresh = paneMode.draft!.activePaneId;
+    expect({ shown: shownIn("doc"), inLayout: fresh in layout.nodes }).toEqual({ shown: second, inLayout: false });
+
+    await closeTab(fresh, "doc");
+    await closeTab(first, "doc");
+
+    expect(held(second)).toEqual(["doc"]);
+  });
+
+  test("the layout's pane names its tab during the mode, wherever the draft shows it", async () => {
+    const { second } = twoPanes();
+    enterPaneMode();
+    paneModeSwap("left");
+    expect(shownIn("doc")).not.toBe(second);
+
+    await closeTab(second, "doc");
+
+    expect(readTab("doc") ?? null).toBeNull();
+  });
+
+  test("a tab only the draft holds is not the layout's to close: its terminal is not asked to end", async () => {
+    const { second } = twoPanes();
+    enterPaneMode();
+    paneModeOpenTerminal();
+    const staged = (paneMode.draft!.nodes[second] as LeafNode).tabs.find((t) => t.kind === "terminal")!;
+    let asked = 0;
+    const unregister = registerTerminalCloseSink(staged.id, () => void (asked += 1));
+
+    await closeTab(second, staged.id).finally(unregister);
+
+    expect({ asked, shown: shownIn(staged.id) }).toEqual({ asked: 0, shown: second });
   });
 });
 

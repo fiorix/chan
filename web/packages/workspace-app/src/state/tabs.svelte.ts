@@ -4484,6 +4484,23 @@ function locateTab(tabId: string): {
   return null;
 }
 
+/// The tab a close names, as the layout holds it, or null when pane `paneId`
+/// does not show it.
+///
+/// A caller names the pane it draws the tab in, and Hybrid Nav draws the
+/// draft: its panes place the layout's tabs elsewhere, some in panes the
+/// layout lacks. A pane of the draft that shows the tab therefore names it as
+/// the layout's own pane does, and the tab closed is the one the layout holds
+/// under that id. A tab only the draft holds is not the layout's to close.
+function tabNamedByClose(paneId: string, tabId: string): Tab | null {
+  const draft = paneMode.active ? paneMode.draft : null;
+  const drawn = draft ? leafPaneFrom(draft, paneId) : null;
+  if (drawn && findTabInPane(drawn, tabId)) return locateTab(tabId)?.tab ?? null;
+  // A pane only the draft has holds nothing of the layout's.
+  if (drawn && !leafPaneFrom(layout, paneId)) return null;
+  return findTabInPane(pane(paneId), tabId)?.tab ?? null;
+}
+
 /// Remove `ids` from wherever each one sits now, and only from there.
 ///
 /// Per id this does what the end of `closeTabAsync` does for its one tab:
@@ -4564,10 +4581,8 @@ async function closeTabOnce(
   tabId: string,
   opts?: CloseTabOptions,
 ): Promise<void> {
-  const p = pane(paneId);
-  const found = findTabInPane(p, tabId);
-  if (!found) return;
-  const { tab } = found;
+  const tab = tabNamedByClose(paneId, tabId);
+  if (!tab) return;
   // Capture move-out intent NOW, before the terminal close-sink below consumes
   // `terminalsMovingOut`. A cross-window MOVE marks the tab moving-out
   // (Pane.svelte drag-end) right before this call. The session id is captured
