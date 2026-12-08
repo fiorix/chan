@@ -28,7 +28,8 @@
 //              listening for one;
 //   missing    a tab says its file is gone only at a path that has been
 //              without a file since the tab took it, and never comes to say
-//              so while a move the page asked for is taking that path away.
+//              so of a file that a move the page asked for took, while that
+//              move is on its way.
 //
 // The model server delivers nothing by itself. Its socket frames, its HTTP
 // answers and its watcher frames each wait in a queue of their own, and a
@@ -282,13 +283,17 @@ class World {
   leftAtRemoved = false;
   /// The paths a move the page asked for is taking away, each with the
   /// number of such moves: from the request until the page has followed its
-  /// answer, or heard that it was refused, failed or got no answer.
+  /// answer, or heard that it was refused, failed or got no answer. And of
+  /// those, the paths whose file such a move has renamed away.
   moves = new Map<string, number>();
+  took = new Set<string>();
   /// The path each tab is at, whether that path has been without a file
   /// since the tab took it, and whether the tab said its file was gone at the
   /// last step.
   at = new Map<string, { path: string; without: boolean; missing: boolean }>();
   violation: Violation | null = null;
+  /// The schedule has ended, and the page was told of every move still out.
+  over = false;
   constructor(readonly tabId: string) {}
 }
 
@@ -768,6 +773,7 @@ function moveEnds(from: string, to: string, marked: Sess | null): void {
   }
   // The watcher's word of the rename, for the path the file left.
   w.watch.push({ kind: "Removed", path: from });
+  if (leaving(from)) w.took.add(from);
   // A session that held a conflict over the destination's missing file
   // holds it over the file that arrived.
   if (w.sessions.get(to)?.conflicted) reconcile(to);
@@ -975,7 +981,9 @@ function ownMove(from: string, to: string, request: Promise<unknown>): void {
     const left = (world.moves.get(from) ?? 1) - 1;
     if (left > 0) world.moves.set(from, left);
     else world.moves.delete(from);
-    ownMoveIsOut([from], false);
+    if (left <= 0) world.took.delete(from);
+    // A schedule that has ended told the page so already (`end`).
+    if (world === w && !world.over) ownMoveIsOut([from], false);
   }));
 }
 
@@ -1297,17 +1305,19 @@ function checkStep(): void {
   for (const tab of fileTabs()) {
     const was = w.at.get(tab.id);
     const here = was?.path === tab.path ? was : { path: tab.path, without: false, missing: false };
-    if (!w.files.has(tab.path)) here.without = true;
+    // A session a move has written and marked answers as one whose file is
+    // gone from then on, before the rename: a page told so believes it.
+    if (!w.files.has(tab.path) || w.sessions.get(tab.path)?.leaving === true) here.without = true;
     w.at.set(tab.id, here);
     const missing = Boolean(tab.fileMissing);
     if (missing && !here.without) {
       violate("missing", `the tab at ${tab.path} says its file is gone, and a file has been there since the tab took that path`);
     }
     // The server says `removed` on the path a move vacates before it answers
-    // the move: the page that asked for the move does not take that as its
-    // file gone.
-    if (missing && !here.missing && leaving(tab.path)) {
-      violate("missing", `the tab at ${tab.path} came to say its file is gone while the page's own move of it was on its way`);
+    // the move, and a read of that path finds nothing there: the page that
+    // asked for the move takes neither as its file gone.
+    if (missing && !here.missing && leaving(tab.path) && w.took.has(tab.path)) {
+      violate("missing", `the tab at ${tab.path} came to say its file is gone, which the page's own move took, while that move was on its way`);
     }
     here.missing = missing;
   }
@@ -1461,6 +1471,12 @@ async function end(): Promise<void> {
   target?.remove();
   target = null;
   cancelPaneMode();
+  // A schedule that stops at a broken rule leaves its requests unanswered:
+  // the page is told that every move still out has ended, so nothing of this
+  // schedule's is left in the page's state for the next.
+  w.over = true;
+  for (const [from, count] of w.moves) for (let i = 0; i < count; i += 1) ownMoveIsOut([from], false);
+  w.moves.clear();
   resetDocSyncForTests();
   if (confirmState.open) resolveConfirm(false);
   dismissConflict();
@@ -1895,7 +1911,26 @@ const SCHEDULES: Record<string, readonly string[]> = {
     "dial wsAll remove wsAll rename http",
     "remove rename http",
   ],
+  "a read that finds nothing at a path the page's own move took the file from marks no tab missing the file it went with": [
+    // A classic save refused for a file that is gone, whose check of the path
+    // is answered after the move's answer took the tab on.
+    "rename save",
+    "type rename close",
+    "type rename moveOut",
+    "save rename",
+    // A second tab's first load, which reaches the server after the rename.
+    "stalled sibling rename",
+    "slow sibling rename",
+    "dial wsAll slow sibling rename http srvHttp http http",
+    // A load of a file that was gone before the move was asked for.
+    "remove watch t35 rename",
+    "extEdit remove t35 watch bannerReload rename",
+  ],
   "a move whose answer the page gave up on leaves the tab at its path, told whether its file is there": [
+    // The move still waits at the server, its session written and marked,
+    // when the page gives up: a push is refused as into a file that is gone.
+    "dial type stalled rename timeout",
+    "dial stalled rename type timeout",
     "dial wsAll rename wsAll timeout t1 dial wsAll",
     "dial wsAll rename timeout wsAll",
     "dial wsAll stalled rename timeout srvHttp wsAll",
