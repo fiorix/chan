@@ -2631,6 +2631,73 @@ async fn upsert_existing_email_links_identity_to_existing_user() {
 }
 
 #[tokio::test]
+async fn upsert_oidc_identity_keyed_by_issuer_and_subject_attaches_by_email() {
+    // A generic OpenID Connect issuer's subject is the raw issuer, one
+    // space, then `sub`: two issuers may hand out the same `sub`.
+    const SUBJECT: &str = "https://idp.example.test/realms/chan 248289761001";
+    let app = TestApp::new().await;
+    let (_, gh) = app
+        .req(
+            Method::POST,
+            "/v1/users/upsert-by-identity",
+            Some(json!({
+                "provider": "github",
+                "provider_subject": "4004",
+                "email": "dana@example.com",
+            })),
+        )
+        .await;
+    let uid = gh["user"]["id"].clone();
+
+    let upsert = |subject: &'static str, email: Option<&'static str>| {
+        app.req(
+            Method::POST,
+            "/v1/users/upsert-by-identity",
+            Some(json!({
+                "provider": "oidc",
+                "provider_subject": subject,
+                "email": email,
+                "display_name": "Dana",
+            })),
+        )
+    };
+    let (s, oidc) = upsert(SUBJECT, Some("dana@example.com")).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(oidc["user_created"], false);
+    assert_eq!(oidc["identity_created"], true);
+    assert_eq!(oidc["user"]["id"], uid, "should attach to the GitHub user");
+
+    // The next sign-in finds the identity itself, email or not.
+    let (s, again) = upsert(SUBJECT, None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(again["identity_created"], false);
+    assert_eq!(again["user"]["id"], uid);
+    let (s, by_subject) = app
+        .req(
+            Method::GET,
+            "/v1/users/by-identity?provider=oidc&subject=https%3A%2F%2Fidp.example.test%2Frealms%2Fchan%20248289761001",
+            None,
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(by_subject["id"], uid);
+
+    // The same `sub` from another issuer is another identity: with no
+    // verified email it is refused, not matched to Dana.
+    let (s, _) = upsert("https://other.example.test 248289761001", None).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (s, _) = app
+        .req(
+            Method::GET,
+            "/v1/users/by-identity?provider=oidc&subject=248289761001",
+            None,
+        )
+        .await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    app.cleanup().await;
+}
+
+#[tokio::test]
 async fn upsert_missing_email_for_unknown_user_is_400() {
     let app = TestApp::new().await;
     let (s, _) = app

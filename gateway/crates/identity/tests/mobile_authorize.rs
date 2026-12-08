@@ -10,6 +10,8 @@
 
 #[path = "../../../tests-shared/identity_config.rs"]
 mod identity_config;
+#[path = "../../../tests-shared/oidc_issuer.rs"]
+mod oidc_issuer;
 #[path = "../../../tests-shared/identity_db.rs"]
 mod test_db;
 
@@ -66,6 +68,7 @@ struct TestApp {
     profile: MockServer,
     control: MockServer,
     github: MockServer,
+    oidc: oidc_issuer::FakeIssuer,
     entry_verifier: EntryVerifierRing,
 }
 
@@ -98,6 +101,8 @@ impl TestApp {
             github_endpoints,
         )
         .expect("github provider");
+        let oidc = oidc_issuer::FakeIssuer::start().await;
+        let oidc_provider = oidc.provider(Default::default());
 
         let base_url: Url = "http://localhost:7000/".parse().unwrap();
         let api_tokens = ApiTokenService::new(pool.clone());
@@ -109,7 +114,7 @@ impl TestApp {
             base_url,
             devserver_proxy_origin: "https://proxy.chan.app".parse().unwrap(),
             entry_signer,
-            providers: vec![Arc::new(provider)],
+            providers: vec![Arc::new(provider), Arc::new(oidc_provider)],
             wireguard,
             workspace_admin: DevserverControlClient::new(
                 control.uri().parse().unwrap(),
@@ -135,6 +140,7 @@ impl TestApp {
             profile,
             control,
             github,
+            oidc,
             entry_verifier,
         }
     }
@@ -604,6 +610,85 @@ async fn mobile_authorize_end_to_end_mints_and_redeems_mobile_pat() {
     actions.sort_unstable();
     assert_eq!(actions, vec!["created_via_mobile", "mobile.redeem", "used"]);
 
+    app.cleanup().await;
+}
+
+#[tokio::test]
+async fn mobile_authorize_completes_through_the_oidc_button() {
+    let app = TestApp::new().await;
+    let uid = Uuid::new_v4();
+    let email = "mobile-oidc@example.com";
+    app.insert_user(uid, email).await;
+
+    let mut c = Client::new(&app);
+    let resp = c.get(MOBILE_AUTH_URI).await;
+    assert_eq!(resp.status, StatusCode::SEE_OTHER);
+    assert_eq!(resp.location, "/");
+
+    mount_oauth(&app, uid, email, false, true).await;
+    mock_get_user(&app, uid, email, false).await;
+
+    // The sign-in page's OIDC button.
+    let start = c.get("/auth/oidc").await;
+    assert_eq!(start.status, StatusCode::SEE_OTHER);
+    assert!(start.location.starts_with(&app.oidc.url("/authorize?")));
+    let state = oidc_issuer::query_value(&start.location, "state");
+    let nonce = oidc_issuer::query_value(&start.location, "nonce");
+    let claims = app.oidc.claims(&nonce, "mobile-oidc-1", email);
+    app.oidc
+        .answer_code("mobile-code", &app.oidc.key.sign(oidc_issuer::KID, &claims))
+        .await;
+    let cb = c
+        .get(&format!(
+            "/auth/oidc/callback?code=mobile-code&state={state}"
+        ))
+        .await;
+    assert_eq!(cb.status, StatusCode::SEE_OTHER, "{}", cb.body_str());
+    assert_eq!(cb.location, "/mobile/authorize/consent");
+
+    // Profile was asked for the OIDC identity, keyed by the raw issuer and
+    // `sub`, with the verified email.
+    let upserts: Vec<Value> = app
+        .profile
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|request| request.url.path() == "/v1/users/upsert-by-identity")
+        .map(|request| serde_json::from_slice(&request.body).unwrap())
+        .collect();
+    assert_eq!(
+        upserts,
+        [json!({
+            "provider": "oidc",
+            "provider_subject": format!("{} mobile-oidc-1", app.oidc.issuer()),
+            "email": email,
+            "display_name": "Olivia Issuer",
+            "avatar_url": null,
+        })]
+    );
+
+    let consent = c.get("/mobile/authorize/consent").await;
+    assert_eq!(consent.status, StatusCode::OK);
+    let html = consent.body_str();
+    assert!(html.contains("<h1>Authorize a mobile app?</h1>"));
+    let csrf = extract_csrf(html);
+    let confirm = c
+        .post_form(
+            "/mobile/authorize/confirm",
+            &[("csrf", &csrf), ("action", "allow")],
+        )
+        .await;
+    assert_eq!(confirm.status, StatusCode::OK);
+    let query = parse_callback_query(&extract_handoff_url_with_prefix(
+        confirm.body_str(),
+        "chan://auth/callback?",
+    ));
+    assert_eq!(
+        query.get("state").map(String::as_str),
+        Some("mobile-nonce-1")
+    );
+    assert!(query.contains_key("code"));
     app.cleanup().await;
 }
 
