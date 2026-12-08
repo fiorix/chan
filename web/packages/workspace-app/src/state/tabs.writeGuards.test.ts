@@ -850,6 +850,71 @@ describe("create-only ends only where the tab takes a token for the file", () =>
   });
 });
 
+describe("a tab that holds a token for its file beside create-only", () => {
+  test("its save names the token and the base, as any save does, and no create only: the file that holds its base text takes the write, and create-only ends with the token that write gives", async () => {
+    file = { text: "loaded", token: "100" };
+    resetLayout([fileTab({ id: TAB, path: PATH, mode: "source", content: "loaded and mine", saved: "loaded", savedMtime: 1,
+      savedMtimeNs: "100", createOnly: true })]);
+    await saveTab(readTab(TAB)!);
+
+    const t = readTab(TAB)!;
+    expect({ puts, file: file?.text, prompt: conflictDialog.open, unsaved: isDirty(t), createOnly: t.createOnly === true,
+      token: t.savedMtimeNs ?? null }).toEqual({
+      puts: [{ token: "100", base: sha256("loaded"), ifAbsent: null, body: "loaded and mine" }],
+      file: "loaded and mine",
+      prompt: false,
+      unsaved: false,
+      createOnly: false,
+      token: "101",
+    });
+  });
+
+  // How a tab comes to hold both: a Save here the gate holds keeps the tokens
+  // a later session judges the held push by.
+  test.each([
+    ["a file back at the path that holds the tab's base text takes the write", { text: "old", token: "300" },
+      { file: TYPED, missing: false, prompt: { open: false, tab: null, current: null } }],
+    ["another program's file at the path is met as the write conflict, not replaced", { text: "theirs", token: "300" },
+      { file: "theirs", prompt: { open: true, tab: TAB, current: "300" } }],
+    ["the file still gone leaves the tab missing it, with its text and nothing asked", null,
+      { file: null, missing: true, prompt: { open: false, tab: null, current: null } }],
+  ] as const)("a Save here the gate holds over a tab that holds a file token, once its saves go through, names the token and the base and no create only: %s", async (_how, then, met) => {
+    resetLayout([missingTab({ unresolvedLivePush: true })]);
+    await saveMissingTabHere(TAB);
+    const held = { puts: puts.length, token: readTab(TAB)!.savedMtimeNs ?? null, createOnly: readTab(TAB)!.createOnly === true };
+    readTab(TAB)!.unresolvedLivePush = false;
+    file = then === null ? null : { ...then };
+    await saveTab(readTab(TAB)!);
+    const t = readTab(TAB)!;
+
+    expect({ held, put: puts.at(-1), file: file?.text ?? null, missing: t.fileMissing !== null, prompt: prompt(),
+      content: t.content }).toMatchObject({
+      held: { puts: 0, token: "100", createOnly: true },
+      put: { token: "100", base: sha256("old"), ifAbsent: null, body: TYPED },
+      ...met,
+      content: TYPED,
+    });
+  });
+
+  test("the file still gone, then Save here again, which the gate holds no more: its write names nothing of a file, creates only, and creates it", async () => {
+    resetLayout([missingTab({ unresolvedLivePush: true })]);
+    await saveMissingTabHere(TAB);
+    readTab(TAB)!.unresolvedLivePush = false;
+    await saveTab(readTab(TAB)!);
+    await saveMissingTabHere(TAB);
+
+    expect({ puts, file: file?.text ?? null, missing: readTab(TAB)!.fileMissing !== null, prompt: conflictDialog.open }).toEqual({
+      puts: [
+        { token: "100", base: sha256("old"), ifAbsent: null, body: TYPED },
+        { token: null, base: null, ifAbsent: "1", body: TYPED },
+      ],
+      file: TYPED,
+      missing: false,
+      prompt: false,
+    });
+  });
+});
+
 describe("Overwrite of a refusal for a file that was gone creates only", () => {
   /// A tab that read the file, whose save is refused while the file is gone;
   /// another program puts a file at the path before the page reads it to
@@ -969,6 +1034,29 @@ describe("a classic write that holds no token creates only, missing or not", () 
       put: { token: null, base: null, ifAbsent: "1", body: `${TYPED}, and the sibling's` },
       file: "theirs",
       prompt: { open: true, tab: SIBLING, current: "300" },
+    });
+  });
+
+  test("a tab never set create-only whose write created the file and was answered with no file time, then a read of a live session's text with its version and no file time: the write marked the tab create-only, so its next save creates only still, which that session refuses, and the tab asks", async () => {
+    resetLayout([fileTab({ id: TAB, path: PATH, mode: "source", content: TYPED, saved: "", savedMtime: null, savedMtimeNs: null })]);
+    tokenless = true;
+    await saveTab(readTab(TAB)!);
+    tokenless = false;
+    const created = { put: puts.at(-1), file: file?.text ?? null, createOnly: readTab(TAB)!.createOnly === true };
+    // A live session holds the path with no file time, and the tab reads it.
+    session = { version: 3, epoch: "object-1", token: null };
+    await reloadTabFromDisk(TAB);
+    const t = readTab(TAB)!;
+    const read = { version: t.authorityVersion ?? null, token: t.savedMtimeNs ?? null };
+    t.content = `${TYPED}!`;
+    await saveTab(t);
+
+    expect({ created, read, put: puts.at(-1), prompt: conflictDialog.open, file: file?.text }).toEqual({
+      created: { put: { token: null, base: null, ifAbsent: "1", body: TYPED }, file: TYPED, createOnly: true },
+      read: { version: 3, token: null },
+      put: { token: null, base: null, ifAbsent: "1", body: `${TYPED}!` },
+      prompt: true,
+      file: TYPED,
     });
   });
 

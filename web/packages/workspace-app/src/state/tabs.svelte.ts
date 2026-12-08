@@ -445,7 +445,9 @@ export type FileTab = {
   /// its base with the hash of its text. It stands in for the token the tab
   /// lacks, so it goes with the tab to another path (a rename, a rename back,
   /// a promotion, a re-open): the file there is one the tab holds no token
-  /// for either. It stays through a Save here the gate
+  /// for either. A tab that holds a token beside it (a Save here the gate
+  /// held keeps its tokens) names the file by that token and its base, and
+  /// its writes do not create only. It stays through a Save here the gate
   /// holds or refuses and through any answer that names no file time. It ends
   /// only where the tab takes a token for the file (an accepted write, a
   /// load's install, a resolution's adoption, a live session's base with the
@@ -7570,9 +7572,16 @@ async function performSaveOnce(t: FileTab): Promise<SaveHold> {
   // the text it holds and no file time (the session holds none to name): the
   // write names that version, which says what it replaces, and a session
   // refuses every create only, so asking for one would refuse it for good.
+  //
+  // A tab that holds a token names the file by it and by its base, as any
+  // save does, whatever its create-only reads (a Save here the gate held
+  // keeps the tokens a later session judges the held push by). Create only
+  // asks for an absent file and a token or a base hash names a file's, so a
+  // write that carried both is one no file can meet: it is refused where the
+  // tab's own file is there, and where none is.
   const overSession = overwriting && !holdsToken && authorityVersion !== null;
-  if (!holdsToken && !overSession && !namesVersionBase) live.createOnly = true;
-  const creating = (!holdsToken && !overSession && !namesVersionBase) || (live.createOnly === true && !overwriting);
+  const creating = !holdsToken && !overSession && !namesVersionBase;
+  if (creating) live.createOnly = true;
   const loadedText = (holdsToken || namesVersionBase) && hashable ? live.saved : null;
   // What the tab holds as the request goes out. The answer is the tab's to
   // take only while the tab still holds it (`holdsWhatWasSentOver`).
