@@ -1479,6 +1479,13 @@ impl SceneSession {
             );
             return;
         }
+        Self::removed_locked(&mut st);
+    }
+
+    /// The removal of a session that holds no scene its file lacks: what
+    /// [`Self::mark_removed`] does to a clean session, and a move to each
+    /// session whose file it took away.
+    fn removed_locked(st: &mut SceneState) {
         st.flushed_mtime_ns = None;
         st.flushed_size = None;
         st.write_budget = TEXT_WRITE_LIMIT;
@@ -2563,6 +2570,58 @@ impl SceneRegistry {
         session.holds_unwritten_text()
     }
 
+    /// Write the live session at `path` for a move of its file and mark it
+    /// removed, as the document registry's
+    /// [`write_for_move`](crate::doc_sessions::DocRegistry::write_for_move)
+    /// does: a canvas's push read after the mark is refused `removed`, one
+    /// read before it is in the file the move takes, and the answer's
+    /// [`Leaving`] keeps the session's io lock until the move settles it.
+    pub(crate) async fn write_for_move(
+        &self,
+        path: &str,
+        workspace: &Arc<Workspace>,
+        self_writes: &SelfWrites,
+    ) -> MoveWrite {
+        let Some(session) = self.get(path) else {
+            return MoveWrite::Nothing;
+        };
+        if session.conflict_baseline().is_some() {
+            return MoveWrite::Unwritten;
+        }
+        let mut io = session.lock_io().await;
+        let mut rounds = 0;
+        let written = loop {
+            rounds += 1;
+            session.lock_state().flush_now = true;
+            let durable;
+            (durable, io) = flush_session_locked(&session, workspace, self_writes, io).await;
+            let mut st = session.lock_state();
+            if session.closed.load(Ordering::SeqCst)
+                || matches!(st.session_state, SessionState::Removed)
+            {
+                break MoveWrite::Nothing;
+            }
+            if durable && !st.session_state.is_dirty() {
+                let left = st.set_session_state(SessionState::Removed);
+                break MoveWrite::Leaving(Leaving {
+                    session: Arc::clone(&session),
+                    left: Some(left),
+                    _io: io,
+                });
+            }
+            // A write that failed, or met a conflict, keeps a scene from the
+            // file; elements taken after the write's capture are written in
+            // another round, as a close writes them.
+            if !durable || rounds == CLOSE_WRITE_ROUNDS {
+                break MoveWrite::Unwritten;
+            }
+        };
+        if let Err(error) = session.persist_record(workspace).await {
+            tracing::warn!(error = %error, path = %session.path, "persist scene recovery failed");
+        }
+        written
+    }
+
     /// Route one raw watcher event into the affected session, if any.
     /// Every path-bearing event reconciles stat-first, `Removed`
     /// included: the flusher's atomic temp+rename surfaces a watcher
@@ -2746,6 +2805,60 @@ fn load_recovery(workspace: &Arc<Workspace>, path: &str, gone: GoneFiles) -> Loa
             },
             conflict_baseline: Some(baseline),
         }),
+    }
+}
+
+/// What a move's write of the live session at a path left
+/// ([`SceneRegistry::write_for_move`]).
+pub(crate) enum MoveWrite {
+    /// No live session is there, or it is closed or already removed: the
+    /// move takes nothing of it.
+    Nothing,
+    /// The session still holds a scene its file lacks: the move must not go
+    /// ahead.
+    Unwritten,
+    /// The session's scene is in its file, and the session is marked
+    /// removed until the move settles it.
+    Leaving(Leaving),
+}
+
+/// A session a move of its file wrote and marked removed, with its io lock,
+/// until the move settles it, as the document registry's
+/// [`Leaving`](crate::doc_sessions::Leaving) is; dropped unsettled, it
+/// takes its mark back.
+pub(crate) struct Leaving {
+    session: Arc<SceneSession>,
+    /// The state the mark replaced, until the move settles.
+    left: Option<SessionState>,
+    _io: IoGuard,
+}
+
+impl Leaving {
+    /// The path of the session's file.
+    pub(crate) fn path(&self) -> &str {
+        &self.session.path
+    }
+
+    /// The move is done with the file. `gone` says no file is at the
+    /// session's path any more: the session stays removed, with no conflict
+    /// and no record, and tells its canvases so. Otherwise the session is as
+    /// it was before the mark, its canvases told nothing.
+    pub(crate) fn settle(mut self, gone: bool) {
+        if let Some(left) = self.left.take() {
+            let mut st = self.session.lock_state();
+            st.set_session_state(left);
+            if gone {
+                SceneSession::removed_locked(&mut st);
+            }
+        }
+    }
+}
+
+impl Drop for Leaving {
+    fn drop(&mut self) {
+        if let Some(left) = self.left.take() {
+            self.session.lock_state().set_session_state(left);
+        }
     }
 }
 

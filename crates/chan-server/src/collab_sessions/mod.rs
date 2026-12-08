@@ -520,8 +520,13 @@ impl SessionState {
         };
     }
 
+    /// Start corroborating a file's absence. A conflicted session does that
+    /// through its own pending slot. A removed one already let its text go
+    /// with its file, so a later look that finds the file still away is no
+    /// new absence: the session stays removed and takes no edit, where an
+    /// observation would take edits until it held.
     pub(crate) fn observe_removal(&mut self) {
-        if matches!(self, Self::Conflicted(_)) {
+        if matches!(self, Self::Conflicted(_) | Self::Removed) {
             return;
         }
         let dirty_since = self.dirty_since();

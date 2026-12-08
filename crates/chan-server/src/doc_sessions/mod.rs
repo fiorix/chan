@@ -47,7 +47,9 @@
 //! echo for an external edit. A flush's write of the file hands the lock's
 //! guard to the blocking job that writes, which takes in the write (token,
 //! baseline, echo) before it lets go, so a caller dropped mid-write cannot
-//! split the write from what the session knows of it.
+//! split the write from what the session knows of it. A move of a session's
+//! file holds the lock from its last write of the session through its
+//! rename, the session marked removed meanwhile ([`Leaving`]).
 //!
 //! Every write and removal of a session's recovery record runs under the
 //! session's async `record_lock`, which also covers the capture that decides
@@ -2304,6 +2306,13 @@ impl DocSession {
             );
             return;
         }
+        Self::removed_locked(&mut st);
+    }
+
+    /// The removal of a session that holds no text its file lacks: what
+    /// [`Self::mark_removed`] does to a clean session, and a move to each
+    /// session whose file it took away.
+    fn removed_locked(st: &mut DocState) {
         st.flushed_mtime_ns = None;
         st.flushed_size = None;
         st.write_budget = TEXT_WRITE_LIMIT;
@@ -3847,6 +3856,60 @@ impl DocRegistry {
         session.holds_unwritten_text()
     }
 
+    /// Write the live session at `path` for a move of its file, under the
+    /// session's io lock, until it holds no text its file lacks, and mark it
+    /// removed in the same look at its state. A push takes no lock the move
+    /// holds, so one read after the mark is refused `removed` and stays
+    /// unsent in its page, and one read before it is in the file the move
+    /// takes. The answer's [`Leaving`] keeps the io lock, so no reconcile
+    /// reads the disk into the session until the move settles it. A session
+    /// in a conflict is not asked to write, as [`Self::flush_path`] says.
+    pub(crate) async fn write_for_move(
+        &self,
+        path: &str,
+        workspace: &Arc<Workspace>,
+        self_writes: &SelfWrites,
+    ) -> MoveWrite {
+        let Some(session) = self.get(path) else {
+            return MoveWrite::Nothing;
+        };
+        if session.conflict_baseline().is_some() {
+            return MoveWrite::Unwritten;
+        }
+        let mut io = session.lock_io().await;
+        let mut rounds = 0;
+        let written = loop {
+            rounds += 1;
+            session.lock_state().flush_now = true;
+            let durable;
+            (durable, io) = flush_session_locked(&session, workspace, self_writes, io).await;
+            let mut st = session.lock_state();
+            if session.closed.load(Ordering::SeqCst)
+                || matches!(st.session_state, SessionState::Removed)
+            {
+                break MoveWrite::Nothing;
+            }
+            if durable && !st.session_state.is_dirty() {
+                let left = st.set_session_state(SessionState::Removed);
+                break MoveWrite::Leaving(Leaving {
+                    session: Arc::clone(&session),
+                    left: Some(left),
+                    _io: io,
+                });
+            }
+            // A write that failed, or met a conflict, keeps text from the
+            // file; an edit taken after the write's capture is written in
+            // another round, as a close writes it.
+            if !durable || rounds == CLOSE_WRITE_ROUNDS {
+                break MoveWrite::Unwritten;
+            }
+        };
+        if let Err(error) = session.persist_record(workspace).await {
+            tracing::warn!(error = %error, path = %session.path, "persist document recovery failed");
+        }
+        written
+    }
+
     /// Route one raw watcher event into the affected session, if any.
     /// Every path-bearing event reconciles stat-first, `Removed`
     /// included: the flusher's atomic temp+rename surfaces a watcher
@@ -3895,6 +3958,65 @@ impl DocRegistry {
             if pending {
                 reconcile_session(&session, workspace).await;
             }
+        }
+    }
+}
+
+/// What a move's write of the live session at a path left
+/// ([`DocRegistry::write_for_move`]).
+pub(crate) enum MoveWrite {
+    /// No live session is there, or it is closed or already removed: the
+    /// move takes nothing of it.
+    Nothing,
+    /// The session still holds text its file lacks: the move must not go
+    /// ahead.
+    Unwritten,
+    /// The session's text is in its file, and the session is marked removed
+    /// until the move settles it.
+    Leaving(Leaving),
+}
+
+/// A session a move of its file wrote and marked removed, with its io lock,
+/// until the move settles it once its rename is done or has failed. Marked
+/// removed, it takes no push and no classic write and serves no read, and
+/// its pages are told nothing until the move settles it.
+///
+/// Dropped unsettled (a move's job that never ran, or panicked), it takes
+/// its mark back: the session is as it was, and the watcher's report of its
+/// path settles it as any change on disk.
+pub(crate) struct Leaving {
+    session: Arc<DocSession>,
+    /// The state the mark replaced, until the move settles.
+    left: Option<SessionState>,
+    _io: IoGuard,
+}
+
+impl Leaving {
+    /// The path of the session's file.
+    pub(crate) fn path(&self) -> &str {
+        &self.session.path
+    }
+
+    /// The move is done with the file. `gone` says no file is at the
+    /// session's path any more: the session stays removed, with no conflict
+    /// and no record, and tells its pages so. Otherwise the file is still
+    /// there (the rename failed), and the session is as it was before the
+    /// mark, its pages told nothing.
+    pub(crate) fn settle(mut self, gone: bool) {
+        if let Some(left) = self.left.take() {
+            let mut st = self.session.lock_state();
+            st.set_session_state(left);
+            if gone {
+                DocSession::removed_locked(&mut st);
+            }
+        }
+    }
+}
+
+impl Drop for Leaving {
+    fn drop(&mut self) {
+        if let Some(left) = self.left.take() {
+            self.session.lock_state().set_session_state(left);
         }
     }
 }
