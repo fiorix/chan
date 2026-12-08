@@ -42,6 +42,8 @@ use oidc_issuer::{
 };
 
 const PROFILE_TOKEN: &str = "test-profile-token";
+const PROFILE_ADMIN_TOKEN: &str = "test-profile-admin-token";
+const ADMIN_TOKEN: &str = "test-identity-admin-token";
 const REDIRECT_URI: &str = "http://localhost:7000/auth/oidc/callback";
 const REFUSED: &str = "sign-in could not be verified";
 const UNAVAILABLE: &str = "sign-in with this provider is unavailable right now";
@@ -54,6 +56,8 @@ struct TestApp {
     issuer: FakeIssuer,
     provider: Arc<OidcProvider>,
     profile: ProfileClient,
+    /// devserver-control's admin API, for the access revoke composite.
+    control: MockServer,
     stop_profile: tokio::sync::oneshot::Sender<()>,
     profile_server: tokio::task::JoinHandle<()>,
 }
@@ -69,6 +73,17 @@ impl TestApp {
     }
 
     async fn with_provider(issuer: FakeIssuer, provider: Arc<OidcProvider>) -> Self {
+        Self::assemble(issuer, provider, true).await
+    }
+
+    /// An app whose only provider is GitHub's, so no OIDC issuer is set.
+    async fn without_oidc() -> Self {
+        let issuer = FakeIssuer::start().await;
+        let provider = Arc::new(issuer.provider(OidcTuning::default()));
+        Self::assemble(issuer, provider, false).await
+    }
+
+    async fn assemble(issuer: FakeIssuer, provider: Arc<OidcProvider>, oidc: bool) -> Self {
         let (url, schema, pool, store) =
             test_db::create_schema(test_db::MigrationOrder::SessionsFirst).await;
         // A fresh deploy admits nobody; these tests are about the provider.
@@ -80,7 +95,7 @@ impl TestApp {
         let profile_app = profile::http::app(profile::http::AppState {
             pool: pool.clone(),
             auth_token: PROFILE_TOKEN.into(),
-            admin_token: None,
+            admin_token: Some(PROFILE_ADMIN_TOKEN.into()),
             wireguard: profile::wireguard::Config::default(),
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -95,10 +110,30 @@ impl TestApp {
                 .unwrap();
         });
         let profile_url: Url = format!("http://{address}").parse().unwrap();
-        let profile = ProfileClient::new(profile_url, PROFILE_TOKEN.into()).unwrap();
+        let profile = ProfileClient::new(profile_url, PROFILE_TOKEN.into())
+            .unwrap()
+            .with_admin_token(PROFILE_ADMIN_TOKEN.into())
+            .unwrap();
+        let control = MockServer::start().await;
 
+        let providers: Vec<Arc<dyn Provider>> = if oidc {
+            vec![provider.clone()]
+        } else {
+            let github = identity::providers::github::GitHubProvider::new(
+                "github-client".into(),
+                "github-secret".into(),
+            )
+            .unwrap();
+            vec![Arc::new(github)]
+        };
         let cfg = Arc::new(Config {
-            providers: vec![provider.clone() as Arc<dyn Provider>],
+            providers,
+            identity_admin_token: ADMIN_TOKEN.into(),
+            workspace_admin: gateway_common::devserver_control_client::DevserverControlClient::new(
+                control.uri().parse().unwrap(),
+                "test-control-token".into(),
+            )
+            .unwrap(),
             ..identity_config::test_config(&url, profile.clone())
         });
         let router = http::router(
@@ -115,6 +150,7 @@ impl TestApp {
             issuer,
             provider,
             profile,
+            control,
             stop_profile,
             profile_server,
         }
@@ -1579,5 +1615,200 @@ async fn an_issuer_that_signs_with_es256_alone_is_accepted() {
     let identities = app.identities().await;
     assert_eq!(identities.len(), 1);
     assert_eq!(identities[0].2, app.subject("es-1"));
+    app.cleanup().await;
+}
+
+/// Call an `/admin/v1` route with the operator bearer.
+async fn admin(
+    app: &TestApp,
+    method: Method,
+    uri: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let mut request = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::AUTHORIZATION, format!("Bearer {ADMIN_TOKEN}"));
+    let body = match body {
+        Some(value) => {
+            request = request.header(header::CONTENT_TYPE, "application/json");
+            Body::from(serde_json::to_vec(&value).unwrap())
+        }
+        None => Body::empty(),
+    };
+    let response = app
+        .router
+        .clone()
+        .oneshot(request.body(body).unwrap())
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+/// `GET /admin/v1/users/by-oidc-subject` for `sub`, encoded as a query
+/// value the way the admin tool sends it.
+async fn user_by_oidc_subject(app: &TestApp, sub: &str) -> (StatusCode, Value) {
+    let mut uri = Url::parse("http://localhost/admin/v1/users/by-oidc-subject").unwrap();
+    uri.query_pairs_mut().append_pair("sub", sub);
+    let path_and_query = format!("{}?{}", uri.path(), uri.query().unwrap());
+    admin(app, Method::GET, &path_and_query, None).await
+}
+
+#[tokio::test]
+async fn an_oidc_subject_finds_its_user_and_access_revoke_through_it_ends_its_access() {
+    let app = TestApp::new().await;
+    // A subject with the characters a query value must carry encoded, the
+    // `#` that would end the query unencoded, a non-ASCII character, and
+    // the `@` an email-shaped subject has.
+    let sub = "a b@c/d?e&f=g+h%i#j\u{e9}";
+    let email = "member@example.test";
+    let mut client = Client::new(&app);
+    let sent = client
+        .sign_in("code-member", |nonce| {
+            signed(&app.issuer, &app.issuer.claims(nonce, sub, email))
+        })
+        .await;
+    assert_eq!(sent.status, StatusCode::SEE_OTHER, "{:?}", sent.body);
+    let user_id = client.me().await.body["user"]["id"].clone();
+
+    let (status, found) = user_by_oidc_subject(&app, sub).await;
+    assert_eq!(status, StatusCode::OK, "{found:?}");
+    assert_eq!(found["id"], user_id);
+    assert_eq!(found["email"], email);
+    // The stored subject names the issuer, so neither the raw `sub` nor a
+    // near miss is linked to anyone.
+    for other in [
+        &app.subject(sub),
+        "a b@c/d?e&f=g+h%i#j",
+        "a b@c/d?e&f=g+h%i#je",
+        "A b@c/d?e&f=g+h%i#j\u{e9}",
+    ] {
+        let (status, body) = user_by_oidc_subject(&app, other).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{other}: {body:?}");
+        assert_eq!(body, json!({ "error": "not found" }));
+    }
+
+    // A token minted for the member, then the access revoke the lookup
+    // leads to.
+    let (status, minted) = admin(
+        &app,
+        Method::POST,
+        "/admin/v1/tokens",
+        Some(json!({ "email": email })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{minted:?}");
+    let user_id: Uuid = user_id.as_str().unwrap().parse().unwrap();
+    Mock::given(method("POST"))
+        .and(path("/admin/v1/sessions/revoke"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "revoked": 1,
+            "tenant_sessions_revoked": 1,
+            "proxies_confirmed": 1,
+            "proxies_expected": 1,
+        })))
+        .expect(1)
+        .mount(&app.control)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(format!("/admin/v1/owners/{user_id}/tunnels/kill")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "killed": 0 })))
+        .expect(1)
+        .mount(&app.control)
+        .await;
+    let (status, report) = admin(
+        &app,
+        Method::POST,
+        &format!("/admin/v1/users/{user_id}/access/revoke"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{report:?}");
+    assert_eq!(report["pats_revoked"], 1);
+    assert_eq!(report["oauth_sessions_revoked"], 1);
+    app.control.verify().await;
+
+    // The session and the token are gone; the member is not blocked and
+    // the lookup still finds them, so a later sign-in works.
+    assert_eq!(client.me().await.status, StatusCode::UNAUTHORIZED);
+    let live: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM api_tokens WHERE user_id = $1 AND revoked_at IS NULL",
+    )
+    .bind(user_id)
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    assert_eq!(live, 0);
+    let (status, found) = user_by_oidc_subject(&app, sub).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(found["blocked_at"], Value::Null);
+    let mut again = Client::new(&app);
+    let sent = again
+        .sign_in("code-member-again", |nonce| {
+            signed(&app.issuer, &app.issuer.claims(nonce, sub, email))
+        })
+        .await;
+    assert_eq!(sent.status, StatusCode::SEE_OTHER, "{:?}", sent.body);
+    assert_eq!(again.me().await.body["user"]["id"], user_id.to_string());
+    app.cleanup().await;
+}
+
+#[tokio::test]
+async fn a_user_the_admin_created_signs_in_through_oidc_as_itself() {
+    let app = TestApp::new().await;
+    let email = "early@example.test";
+    // The profile route `chan-gateway-admin user create --email` calls.
+    let created = app.profile.create_user(email, None, None).await.unwrap();
+
+    let mut client = Client::new(&app);
+    let sent = client
+        .sign_in("code-early", |nonce| {
+            signed(
+                &app.issuer,
+                &app.issuer.claims(nonce, "early-1", "Early@Example.test"),
+            )
+        })
+        .await;
+    assert_eq!(sent.status, StatusCode::SEE_OTHER, "{:?}", sent.body);
+    assert_eq!(client.me().await.body["user"]["id"], created.id.to_string());
+    assert_eq!(app.user_count().await, 1);
+    let (status, found) = user_by_oidc_subject(&app, "early-1").await;
+    assert_eq!(status, StatusCode::OK, "{found:?}");
+    assert_eq!(found["id"], created.id.to_string());
+    app.cleanup().await;
+}
+
+#[tokio::test]
+async fn the_subject_lookup_refuses_without_an_issuer_or_a_subject() {
+    let app = TestApp::without_oidc().await;
+    let (status, body) = user_by_oidc_subject(&app, "anyone").await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(
+        body,
+        json!({ "error": "no OpenID Connect issuer is configured" })
+    );
+    app.cleanup().await;
+
+    let app = TestApp::new().await;
+    for uri in [
+        "/admin/v1/users/by-oidc-subject",
+        "/admin/v1/users/by-oidc-subject?sub=",
+    ] {
+        let (status, body) = admin(&app, Method::GET, uri, None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {body:?}");
+        assert_eq!(body, json!({ "error": "sub is required" }));
+    }
+    // Behind the operator bearer like its neighbours.
+    let request = Request::get("/admin/v1/users/by-oidc-subject?sub=x")
+        .header(header::AUTHORIZATION, "Bearer wrong")
+        .body(Body::empty())
+        .unwrap();
+    let response = app.router.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     app.cleanup().await;
 }

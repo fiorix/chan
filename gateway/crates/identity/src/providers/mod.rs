@@ -106,6 +106,13 @@ pub trait Provider: Send + Sync {
         None
     }
 
+    /// The `provider_subject` a sign-in stores for the account this
+    /// provider calls `subject`. The OAuth providers store it as given; a
+    /// provider configured by issuer qualifies it with the issuer.
+    fn stored_subject(&self, subject: &str) -> String {
+        subject.to_owned()
+    }
+
     /// Start one sign-in. Async because a provider configured by issuer
     /// learns its authorize endpoint from discovery; fallible because that
     /// discovery, or the URL parsing behind any provider's endpoints, can

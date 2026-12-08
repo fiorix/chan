@@ -244,6 +244,10 @@ pub fn routers(
             "/admin/v1/sessions/overview",
             get(admin_oauth_session_overview),
         )
+        .route(
+            "/admin/v1/users/by-oidc-subject",
+            get(admin_user_by_oidc_subject),
+        )
         .route("/admin/v1/fleet", get(admin_get_fleet))
         .route("/admin/v1/fleet/pause", post(admin_pause_fleet))
         .route("/admin/v1/fleet/resume", post(admin_resume_fleet))
@@ -2868,6 +2872,40 @@ async fn admin_put_devserver_policy(
         "tenant_sessions_revoked": tenant_sessions_revoked,
         "tunnels_evicted": tunnels_evicted,
     })))
+}
+
+#[derive(Deserialize)]
+struct OidcSubjectQuery {
+    #[serde(default)]
+    sub: String,
+}
+
+/// `GET /admin/v1/users/by-oidc-subject?sub=` -- the user linked to `sub`
+/// at the configured OpenID Connect issuer. The caller knows only the
+/// issuer's `sub`; the stored subject also names the issuer, which only
+/// identity knows, so identity composes it exactly as the sign-in does.
+/// No linked user is a 404; a gateway without an issuer is a 409, so a
+/// caller pointed at the wrong gateway does not read "no such member".
+async fn admin_user_by_oidc_subject(
+    State(state): State<AppState>,
+    Query(query): Query<OidcSubjectQuery>,
+) -> Result<Json<User>> {
+    let oidc = state
+        .cfg
+        .providers
+        .iter()
+        .find(|provider| provider.name() == "oidc")
+        .ok_or_else(|| Error::Conflict("no OpenID Connect issuer is configured".into()))?;
+    if query.sub.is_empty() {
+        return Err(Error::BadRequest("sub is required".into()));
+    }
+    state
+        .cfg
+        .profile_client
+        .find_user_by_identity("oidc", &oidc.stored_subject(&query.sub))
+        .await?
+        .map(Json)
+        .ok_or(Error::NotFound)
 }
 
 async fn admin_get_fleet(

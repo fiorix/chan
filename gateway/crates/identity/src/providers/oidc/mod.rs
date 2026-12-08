@@ -179,6 +179,12 @@ impl Issuer {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// The subject stored for `sub` at this issuer: the raw issuer, one
+    /// space, then `sub`, so another issuer's same `sub` never matches.
+    pub fn subject(&self, sub: &str) -> String {
+        format!("{} {sub}", self.0)
+    }
 }
 
 /// `OIDC_LABEL`, the sign-in button's text.
@@ -449,6 +455,10 @@ impl Provider for OidcProvider {
         Some(self.label.as_str())
     }
 
+    fn stored_subject(&self, subject: &str) -> String {
+        self.state.issuer.subject(subject)
+    }
+
     async fn authorize(&self, redirect_uri: &Url) -> Result<AuthRequest> {
         let discovery = self.discovery().await?;
         let client = build_oauth_client(
@@ -630,7 +640,7 @@ impl Profile {
     fn into_user_info(self, issuer: &Issuer) -> UserInfo {
         let present = |value: Option<String>| value.filter(|text| !text.trim().is_empty());
         UserInfo {
-            provider_subject: format!("{} {}", issuer.as_str(), self.sub),
+            provider_subject: issuer.subject(&self.sub),
             email: self.email.filter(|_| self.email_verified),
             display_name: present(self.name).or(present(self.preferred_username)),
             picture_url: self
