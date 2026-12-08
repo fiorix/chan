@@ -4714,7 +4714,9 @@ async fn reconcile_session_locked(
 /// fold-in; once corroborated, a disk that converged on the authority
 /// collapses the conflict to clean, a disk restored to the baseline
 /// collapses it to dirty (the flusher resumes), and anything else
-/// refreshes the retained side in place.
+/// refreshes the retained side in place. The retained bytes at another
+/// time take that time at once. Every change of the retained side is
+/// fanned as a `conflict` frame naming its time.
 fn reconcile_conflicted_locked(
     st: &mut DocState,
     disk_text: String,
@@ -4731,10 +4733,17 @@ fn reconcile_conflicted_locked(
         // anyway: a same-bytes rewrite (touch, no-op formatter save)
         // bumps only the mtime, and "Keep mine" CAS-writes against the
         // retained token, so a stale one turns the overwrite into a
-        // guaranteed first-click 409.
-        if let SessionState::Conflicted(conflict) = &mut st.session_state {
+        // guaranteed first-click 409. The pages hear the new time: an
+        // overwrite names the time its page was told, and one naming the
+        // old time is refused for as long as the conflict stands.
+        let SessionState::Conflicted(conflict) = &mut st.session_state else {
+            return;
+        };
+        conflict.pending = None;
+        if conflict.disk_mtime_ns != disk_stat.mtime_ns {
             conflict.disk_mtime_ns = disk_stat.mtime_ns;
-            conflict.pending = None;
+            let frame = conflict_frame(true, disk_stat.mtime_ns);
+            st.fan(&frame);
         }
         return;
     }

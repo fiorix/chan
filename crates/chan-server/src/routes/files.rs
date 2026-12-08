@@ -12926,6 +12926,38 @@ mod scene_divert_tests {
         state.scene_sessions.reconcile_pending(&workspace).await;
     }
 
+    /// What `frames` has heard since it was last read, each frame parsed.
+    fn heard(frames: &mut tokio::sync::mpsc::UnboundedReceiver<String>) -> Vec<Value> {
+        let mut out = Vec::new();
+        while let Ok(frame) = frames.try_recv() {
+            out.push(serde_json::from_str(&frame).unwrap());
+        }
+        out
+    }
+
+    /// Set the file time of `path` to `ns`, as a program that keeps or puts
+    /// back a file's time does, and check that the workspace reads that time.
+    fn set_file_time(
+        state: &std::sync::Arc<crate::state::AppState>,
+        root: &std::path::Path,
+        path: &str,
+        ns: i64,
+    ) {
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(root.join(path))
+            .unwrap();
+        let at = std::time::UNIX_EPOCH + std::time::Duration::from_nanos(ns.try_into().unwrap());
+        file.set_times(std::fs::FileTimes::new().set_modified(at))
+            .unwrap();
+        drop(file);
+        assert_eq!(
+            state.try_workspace().unwrap().stat(path).unwrap().mtime_ns,
+            Some(ns),
+            "fixture: the workspace reads the time set on {path}"
+        );
+    }
+
     /// A document session and a drawing session, each holding text its file
     /// lacks, whose files another program removed: each is in a conflict
     /// over its file's removal, which names no file time.
@@ -13249,6 +13281,78 @@ mod scene_divert_tests {
              overwrite over what the read named, the drawing's, n.md, the version nonce of \
              b.excalidraw's element (the session's is 2, the other program's 3), both \
              conflicts after)"
+        );
+    }
+
+    /// A document's conflict follows its file's time. Another program
+    /// rewrites the file with the bytes the conflict holds (a touch, a
+    /// formatter's save that changes nothing): the conflict takes the new
+    /// time in, and every page attached hears a `conflict` frame naming it,
+    /// so a page names the time the server compares, and an Overwrite naming
+    /// the time the page heard lands.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_conflicted_documents_file_rewritten_with_the_same_bytes_is_told_to_its_pages() {
+        const LATER: i64 = 1_700_000_000_000_000_777;
+        let (_cfg, root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        let (doc, _canvas) = conflicted_note_and_board(&state).await;
+        let mut page = state
+            .doc_sessions
+            .attach(&workspace, "n.md", "win-2", None)
+            .await
+            .unwrap();
+        let mut frames = page.take_frames();
+        let opening = heard(&mut frames);
+        let shown = doc.session().http_write_view().conflict_mtime_ns;
+        assert!(
+            opening.len() == 1
+                && opening[0]["type"] == "snapshot"
+                && opening[0]["conflicted"] == json!(true)
+                && matches!(shown, Some(Some(ns)) if ns != LATER),
+            "fixture: a page attached to the conflicted document: {opening:?}, its disk side \
+             {shown:?}"
+        );
+
+        workspace.write_text("n.md", "theirs\n").unwrap();
+        set_file_time(&state, root.path(), "n.md", LATER);
+        watcher_reports(&state, &["n.md"]).await;
+
+        let told = heard(&mut frames);
+        let held = doc.session().http_write_view().conflict_mtime_ns;
+        let read = read_names_conflict_disk(&state, "n.md").await;
+        // The page names the disk side its last `conflict` frame named.
+        let named = told
+            .iter()
+            .rev()
+            .find(|frame| frame["type"] == "conflict")
+            .map_or(json!(shown.flatten().map(|ns| ns.to_string())), |frame| {
+                frame["disk_mtime_ns"].clone()
+            });
+        let version = doc.session().http_read_view().authority_version;
+        let answer = resolve_with(&state, overwrite_over("n.md", version, named))
+            .await
+            .status();
+        assert_eq!(
+            (
+                told,
+                held,
+                read,
+                answer,
+                std::fs::read_to_string(root.path().join("n.md")).unwrap(),
+            ),
+            (
+                vec![json!({
+                    "type": "conflict",
+                    "active": true,
+                    "disk_mtime_ns": LATER.to_string(),
+                })],
+                Some(Some(LATER)),
+                Some(json!(LATER.to_string())),
+                StatusCode::OK,
+                "mine\n".to_string(),
+            ),
+            "(what the page heard after the rewrite, the conflict's disk side, what a read \
+             names, an Overwrite naming the time the page was last told, n.md after it)"
         );
     }
 

@@ -225,9 +225,10 @@ pub(crate) enum ServerFrame {
     /// edits diverged irreconcilably, the authority paused flushing,
     /// and both sides are held for explicit resolution through
     /// `/api/session-conflicts/resolve`. A retained-side refresh (the
-    /// disk moved again mid-conflict) re-announces with `active: true`.
-    /// `disk_mtime_ns` is the retained disk token, same encoding as
-    /// `mtime_ns` elsewhere.
+    /// disk moved again mid-conflict, its bytes or its time alone)
+    /// re-announces with `active: true`. `disk_mtime_ns` is the retained
+    /// disk token, same encoding as `mtime_ns` elsewhere: the time an
+    /// overwrite names.
     #[serde(rename = "conflict")]
     Conflict {
         active: bool,
