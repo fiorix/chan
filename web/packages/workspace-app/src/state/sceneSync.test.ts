@@ -1401,6 +1401,32 @@ describe("a degraded session has exactly one writer", () => {
 
     expect(session.ownsSaves()).toBe(true);
   });
+
+  test("a classic save whose own update and flush reach the degraded session's open socket before its answer: the tab takes the answer and reads saved, and the session takes ownership back", async () => {
+    // chan-server takes the write through the drawing's session, and every
+    // attachment hears the update and the flush before the request is
+    // answered: they name the version and the file's time on the tab first.
+    let answer: (taken: Awaited<ReturnType<typeof api.write>>) => void = () => {};
+    vi.spyOn(api, "write").mockImplementation(() => new Promise((resolve) => { answer = resolve; }));
+    const [tab] = installTabs([sceneTab()]);
+    const { session, sock } = attached(tab);
+    session.degrade();
+    tab.content = tab.content + "\n";
+    const saving = saveTab(tab);
+    await flushMicro();
+    sock.frame({ type: "update", version: 5, elements: [] });
+    sock.frame({ type: "flush", dirty: false, mtime_ns: "2000000000", size: 1 });
+    const named = { token: tab.savedMtimeNs ?? null, version: tab.authorityVersion ?? null };
+    answer({ mtime: 2, mtime_ns: "2000000000", authority_version: 5 });
+    await saving;
+    await flushMicro();
+
+    expect({ named, unsaved: isDirty(readTab(tab.id)!), owns: session.ownsSaves() }).toEqual({
+      named: { token: "2000000000", version: 5 },
+      unsaved: false,
+      owns: true,
+    });
+  });
 });
 
 

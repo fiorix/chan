@@ -9155,7 +9155,7 @@ describe("a base named while Hybrid Nav is up is named on the tab the mode shows
       });
   });
 
-  test("a tab with no session, its save of \"!\" sent, then another program's text installed by a Reload's read before the mode was entered, and the save's answer heard while it is up: the answer names the base it wrote on the tab the mode shows, over the read's text, so the tab reads unsaved, and its next save meets the file as the write conflict, both texts kept", async () => {
+  test("a tab with no session, its save of \"!\" sent, then another program's text installed by a Reload's read before the mode was entered, and the save's answer heard while it is up: the tab the mode shows takes nothing of the answer, keeps the read's text and base and reads saved, and its next save names that base with nothing asked", async () => {
     resetLayout([fileTab({ id: "writer", mode: "source", content: "hello!", saved: "hello", savedMtimeNs: "1000000000" })]);
     const authority = new Authority("hello");
     authority.closed = true;
@@ -9173,10 +9173,13 @@ describe("a base named while Hybrid Nav is up is named on the tab the mode shows
     const answered = { content: drafted().content, saved: drafted().saved, mtime: drafted().savedMtimeNs ?? null,
       unsaved: isDirty(drafted()) };
     await save();
-    expect({ read: mtime, answered, dialog: conflictDialog.open, tab: writer().content, disk: authority.disk }).toEqual({
+    const next = vi.mocked(api.write).mock.calls.at(-1)!;
+    expect({ read: mtime, answered, dialog: conflictDialog.open, tab: writer().content, disk: authority.disk,
+      next: { body: next[1], token: next[2] ?? null, base: next[5] ?? null } }).toEqual({
       read: "3000000000",
-      answered: { content: "theirs", saved: "hello!", mtime: "2000000000", unsaved: true },
-      dialog: true, tab: "theirs", disk: "theirs",
+      answered: { content: "theirs", saved: "theirs", mtime: "3000000000", unsaved: false },
+      dialog: false, tab: "theirs", disk: "theirs",
+      next: { body: "theirs", token: "3000000000", base: "theirs" },
     });
   });
 });

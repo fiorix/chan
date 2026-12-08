@@ -33,15 +33,18 @@ import {
   enterPaneMode,
   followPromotedDraft,
   forceReloadFromDisk,
+  isDirty,
   layout,
   openInPane,
   liveFileTabById,
+  markTabFileMissing,
   overwriteConflictedTab,
   paneMode,
   registerLiveSessionKind,
   rekeyTabsForRename,
   reloadTabFromDisk,
   resolveDraftClose,
+  saveMissingTabHere,
   saveTab,
   withholdUnresolvedLiveSave,
   type FileTab,
@@ -1724,6 +1727,221 @@ describe("another tab's save while a load reads", () => {
     expect({ sibling, tab: what(readTab(TAB)!) }).toEqual({
       sibling: "the sibling's",
       tab: { ...KEPT, content: "old", mark: false, line: null },
+    });
+  });
+});
+
+describe("a save's answer heard by a tab that holds another buffer than the save was sent over", () => {
+  /// A dirty tab on a file that holds the tab's base, with no mark or banner.
+  const SAVING = { unresolvedLiveSave: false, saveError: null, externalChange: false };
+
+  /// The tab's next write over the files route: the server judges and applies
+  /// it when it arrives, and the page hears the answer once `answer` is
+  /// called.
+  function writeAnsweredLater(): () => void {
+    const send = api.write.bind(api);
+    let answer: () => void = () => {};
+    const heard = new Promise<void>((resolve) => { answer = resolve; });
+    vi.spyOn(api, "write").mockImplementationOnce(async (...request) => {
+      const outcome = await send(...request).then((taken) => ({ taken }), (refused: unknown) => ({ refused }));
+      await heard;
+      if ("refused" in outcome) throw outcome.refused;
+      return outcome.taken;
+    });
+    return () => answer();
+  }
+
+  test("a taken write, after a Reload put another program's text in the tab and in a clean tab beside it: neither tab takes the sent text or its token, and a save once the file holds the sent text again meets that file as the write conflict", async () => {
+    vi.stubGlobal("crypto", webcrypto);
+    file = { text: "old", token: "100" };
+    resetLayout([
+      heldTab(SAVING),
+      fileTab({ id: "beside", path: PATH, mode: "source", content: "old", saved: "old", savedMtime: 1, savedMtimeNs: "100" }),
+    ]);
+    const answer = writeAnsweredLater();
+    const saving = saveTab(readTab(TAB)!);
+    await settle();
+    const written = file;
+    file = { text: "theirs", token: "300" };
+    await reloadTabFromDisk(TAB);
+    await reloadTabFromDisk("beside");
+    answer();
+    await saving;
+    const base = (t: FileTab) => ({ content: t.content, saved: t.saved, token: t.savedMtimeNs ?? null, unsaved: isDirty(t) });
+    const heard = { tab: base(readTab(TAB)!), beside: base(readTab("beside")!) };
+    // Another program puts the sent text back, under a later time.
+    file = { text: "important", token: "400" };
+    await saveTab(readTab(TAB)!);
+
+    const THEIRS = { content: "theirs", saved: "theirs", token: "300", unsaved: false };
+    expect({ written, heard, asked: conflictDialog.open, file: file!.text }).toEqual({
+      written: { text: "important", token: "101" },
+      heard: { tab: THEIRS, beside: THEIRS },
+      asked: true,
+      file: "important",
+    });
+  });
+
+  test("a taken write, after a Reload found the file gone: the tab stays missing its file and unsaved over the base it had, and its close asks", async () => {
+    file = { text: "old", token: "100" };
+    resetLayout([heldTab(SAVING)]);
+    const answer = writeAnsweredLater();
+    const saving = saveTab(readTab(TAB)!);
+    await settle();
+    const written = file;
+    file = null;
+    await reloadTabFromDisk(TAB);
+    answer();
+    await saving;
+    const heard = { ...what(readTab(TAB)!), unsaved: isDirty(readTab(TAB)!) };
+    const closing = closeTab("pane-test", TAB);
+    await settle();
+    const asked = confirmState.open;
+    if (confirmState.open) resolveConfirm(false);
+    await closing;
+
+    expect({ written, heard, asked, open: readTab(TAB)?.content ?? null }).toEqual({
+      written: { text: "important", token: "101" },
+      heard: { ...KEPT, mark: false, line: null, missing: PATH, unsaved: true },
+      asked: true,
+      open: "important",
+    });
+  });
+
+  test.each([
+    ["the tab's own base text under the file's later time", { text: "old", token: "300" }],
+    ["another program's text under the time the tab named", { text: "theirs", token: "100" }],
+  ])("a taken write, after a Reload installed %s: the tab keeps the read's text and token and reads saved", async (_what, theirs) => {
+    file = { text: "old", token: "100" };
+    resetLayout([heldTab(SAVING)]);
+    const answer = writeAnsweredLater();
+    const saving = saveTab(readTab(TAB)!);
+    await settle();
+    // Another program's write, which a file's time does not always tell.
+    file = { ...theirs };
+    await reloadTabFromDisk(TAB);
+    answer();
+    await saving;
+
+    expect({ ...what(readTab(TAB)!), unsaved: isDirty(readTab(TAB)!) }).toEqual({
+      ...KEPT, content: theirs.text, saved: theirs.text, token: theirs.token, mark: false, line: null, unsaved: false,
+    });
+  });
+
+  test("a taken write heard while a Reload reads, which then fails: the tab keeps its text over the base and token it had", async () => {
+    file = { text: "old", token: "100" };
+    resetLayout([heldTab(SAVING)]);
+    const answer = writeAnsweredLater();
+    const saving = saveTab(readTab(TAB)!);
+    await settle();
+    nextRead = "hold";
+    const reloading = reloadTabFromDisk(TAB);
+    await settle();
+    answer();
+    await saving;
+    const reading = what(readTab(TAB)!);
+    held!.drop();
+    await reloading;
+
+    const AS_SENT = { ...KEPT, mark: false, line: null };
+    expect({ reading, after: what(readTab(TAB)!) }).toEqual({ reading: { ...AS_SENT, loading: true }, after: AS_SENT });
+  });
+
+  test("a refused write, after a Reload installed the file's text: no conflict is asked of the tab, which holds the file's text and token", async () => {
+    resetLayout([heldTab(SAVING)]);
+    const answer = writeAnsweredLater();
+    const saving = saveTab(readTab(TAB)!);
+    await settle();
+    await reloadTabFromDisk(TAB);
+    answer();
+    await saving;
+
+    expect({ sent: writes, asked: conflictDialog.open, tab: what(readTab(TAB)!) }).toEqual({
+      sent: [{ token: "100", body: "important" }],
+      asked: false,
+      tab: { ...KEPT, content: "theirs to", saved: "theirs to", token: "150", mark: false, line: null },
+    });
+  });
+
+  test.each([
+    ["taken", null],
+    ["refused", { text: "theirs since", token: "160" }],
+  ] as const)("a write made under Overwrite's choice and %s, after the tab went missing its file: the choice is answered, so a Save here once a file is back names the tab's base and meets another program's file as the write conflict", async (_how, since) => {
+    vi.stubGlobal("crypto", webcrypto);
+    resetLayout([heldTab(SAVING)]);
+    await saveTab(readTab(TAB)!);
+    const asked = { open: conflictDialog.open, current: conflictDialog.currentMtimeNs };
+    if (since !== null) file = { ...since };
+    const answer = writeAnsweredLater();
+    const overwriting = overwriteConflictedTab();
+    await settle();
+    // As a session's word that the file is gone marks it, or the watcher's.
+    markTabFileMissing(TAB);
+    answer();
+    await overwriting;
+    const heard = { asked: conflictDialog.open, missing: readTab(TAB)!.fileMissing !== null };
+    // Another program's file is at the path, under the time the choice named.
+    file = { text: "another's", token: "150" };
+    vi.spyOn(api, "read").mockResolvedValue({ path: PATH, content: file.text, mtime: 1, mtime_ns: file.token,
+      writable: true } as Awaited<ReturnType<typeof api.read>>);
+    await saveMissingTabHere(TAB);
+
+    expect({ asked, heard, bases, file: file.text, prompt: conflictDialog.open, content: readTab(TAB)!.content }).toEqual({
+      asked: { open: true, current: "150" },
+      heard: { asked: false, missing: true },
+      bases: [sha256("old"), null, sha256("old")],
+      file: "another's",
+      prompt: true,
+      content: "important",
+    });
+  });
+
+  test("a taken write built before an Overwrite's click and heard after it, which moved the tab's token and nothing of its buffer: the tab takes the answer and reads saved, and the choice ends with no further write", async () => {
+    resetLayout([heldTab(SAVING)]);
+    await saveTab(readTab(TAB)!);
+    const asked = { open: conflictDialog.open, current: conflictDialog.currentMtimeNs };
+    // Another program puts the old text back under the time the tab names,
+    // and the person types on: the tab's next write is taken.
+    file = { text: "old", token: "100" };
+    readTab(TAB)!.content = "important!";
+    const answer = writeAnsweredLater();
+    const saving = saveTab(readTab(TAB)!);
+    await settle();
+    const overwriting = overwriteConflictedTab();
+    await settle();
+    const clicked = readTab(TAB)!.savedMtimeNs ?? null;
+    answer();
+    await saving;
+    await overwriting;
+
+    expect({ asked, clicked, writes, file, prompt: conflictDialog.open,
+      tab: { ...what(readTab(TAB)!), unsaved: isDirty(readTab(TAB)!) } }).toEqual({
+      asked: { open: true, current: "150" },
+      clicked: "150",
+      writes: [{ token: "100", body: "important" }, { token: "100", body: "important!" }],
+      file: { text: "important!", token: "101" },
+      prompt: false,
+      tab: { ...KEPT, content: "important!", saved: "important!", token: "101", mark: false, line: null, unsaved: false },
+    });
+  });
+
+  test("a write a session took and could not write to the file, after a Reload installed the file's text: the tab names neither the sent text nor the session's version, and the save fails", async () => {
+    resetLayout([heldTab(SAVING)]);
+    let answer: (error: unknown) => void = () => {};
+    vi.spyOn(api, "write").mockImplementationOnce(() => new Promise((_resolve, reject) => { answer = reject; }));
+    const saving = saveTab(readTab(TAB)!).then(() => "saved", () => "failed");
+    await settle();
+    await reloadTabFromDisk(TAB);
+    answer(new ApiError(503, "doc session accepted the write but the disk flush failed; retry", {
+      code: "write_unflushed", authority_version: 7, authority_epoch: "object-1" }));
+    const ended = await saving;
+
+    const t = readTab(TAB)!;
+    expect({ ended, tab: what(t), version: t.authorityVersion ?? null, epoch: t.authorityEpoch ?? null }).toEqual({
+      ended: "failed",
+      tab: { ...KEPT, content: "theirs to", saved: "theirs to", token: "150", mark: false, line: null },
+      version: null,
+      epoch: null,
     });
   });
 });

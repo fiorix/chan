@@ -7574,6 +7574,17 @@ async function performSaveOnce(t: FileTab): Promise<SaveHold> {
   if (!holdsToken && !overSession && !namesVersionBase) live.createOnly = true;
   const creating = (!holdsToken && !overSession && !namesVersionBase) || (live.createOnly === true && !overwriting);
   const loadedText = (holdsToken || namesVersionBase) && hashable ? live.saved : null;
+  // What the tab holds as the request goes out. The answer is the tab's to
+  // take only while the tab still holds it (`holdsWhatWasSentOver`).
+  const sentOver: SentOver = {
+    saved: live.saved,
+    mtimeNs: expectedMtimeNs,
+    mtime: expectedMtime,
+    version: authorityVersion,
+    epoch: authorityEpoch,
+    missing: live.fileMissing !== null,
+    loads: tabLoadVersions.get(live.id),
+  };
   try {
     // The loaded text is an argument only of a save that has one, and the
     // create only of one that asks for it, so every other save is the same
@@ -7613,6 +7624,22 @@ async function performSaveOnce(t: FileTab): Promise<SaveHold> {
         r.authority_version == null ? new TextEncoder().encode(content).byteLength : undefined,
       );
       notify(`The save went to ${path}, which the tab left for ${done.path} while it saved. The tab keeps its text, unsaved at ${done.path}.`);
+      return null;
+    }
+    // The answer is of the buffer the write was sent over. A tab that holds
+    // another when it arrives takes none of it, and no other tab on the path
+    // is handed the sent text from it: what the answer names is older or
+    // newer than what the tab has read since, and nothing here can say
+    // which. The write did reach the path, so the file's entry in the tree
+    // takes its time, and an Overwrite's choice it was made under is
+    // answered.
+    if (!holdsWhatWasSentOver(done, sentOver)) {
+      if (overwriting) overwritePending.delete(done.id);
+      noteSavedStat(
+        path,
+        r.mtime_ns,
+        r.authority_version == null ? new TextEncoder().encode(content).byteLength : undefined,
+      );
       return null;
     }
     if (stripOnSave && content !== sourceContent && done.content === sourceContent) {
@@ -7655,6 +7682,14 @@ async function performSaveOnce(t: FileTab): Promise<SaveHold> {
       apiErrorCode(e) === "write_conflict"
     ) {
       const current = liveFileTabById(t.id) ?? live;
+      // The refusal is of the buffer the write was sent over. A tab that
+      // holds another when it arrives is asked nothing and marked by nothing
+      // of it: its next save names what it holds, and the file decides that
+      // one. An Overwrite's choice the write was made under is answered.
+      if (!holdsWhatWasSentOver(current, sentOver)) {
+        if (overwriting) overwritePending.delete(t.id);
+        return null;
+      }
       if (current.saveError?.startsWith(CLASSIC_SAVE_FAILURE_PREFIX)) {
         current.saveError = null;
       }
@@ -7694,7 +7729,9 @@ async function performSaveOnce(t: FileTab): Promise<SaveHold> {
     // write_unflushed): it holds the sent text at the version it names. The
     // tab names that text and version as its base, so its next save does not
     // meet its own write as the conflict, and stays marked unsaved, as the
-    // file lacks the text. The save still failed, which the caller says.
+    // file lacks the text. The save still failed, which the caller says. A
+    // tab that holds another buffer than the one the write was sent over
+    // names nothing of the answer.
     //
     // The answer carries out an Overwrite's choice the write was made under,
     // wherever the tab is now, and a tab that names the text it sent names
@@ -7705,7 +7742,8 @@ async function performSaveOnce(t: FileTab): Promise<SaveHold> {
     if (e instanceof ApiError && e.status === 503 && apiErrorCode(e) === "write_unflushed") {
       const data = e.data as { authority_version?: number | null; authority_epoch?: string | null } | null;
       const current = liveFileTabById(t.id) ?? live;
-      const named = current.path === path && typeof data?.authority_version === "number";
+      const named = current.path === path && typeof data?.authority_version === "number" &&
+        holdsWhatWasSentOver(current, sentOver);
       if (named) {
         current.saved = content;
         current.authorityVersion = data.authority_version;
@@ -7724,6 +7762,43 @@ async function performSaveOnce(t: FileTab): Promise<SaveHold> {
     if (e instanceof DraftGoneError) markFileMissing(liveFileTabById(t.id) ?? live);
     throw e;
   }
+}
+
+/// What a tab holds as a classic write of its text goes out: the base it
+/// names (the saved text, the file's time, a session's version and object),
+/// whether it is missing its file, and the count of its loads.
+type SentOver = {
+  saved: string;
+  mtimeNs: string | null;
+  mtime: number | null;
+  version: number | null;
+  epoch: string | null;
+  missing: boolean;
+  loads: number | undefined;
+};
+
+/// Whether `now` still holds the buffer a classic write was sent over, so
+/// that write's answer is this tab's to take: its saved text, token and
+/// version, the end of its marks and of its missing state. The request takes
+/// a round trip, and the tab is not held for it.
+///
+/// It does not where the tab is loading, whose buffer is its load's; where
+/// its saved text is another, which a load's install, a resolution, another
+/// tab's save or a session put there; where it went missing after the
+/// request went out, which the answer to a write sent before that cannot
+/// take back; or where a load that began after it left the tab another token
+/// or version, which is a read of the file installed over the same saved
+/// text.
+///
+/// The token and the version alone say nothing: the frames of the write
+/// itself move them before its answer where a drawing's session still has a
+/// socket, and so does an Overwrite chosen while the request is out.
+function holdsWhatWasSentOver(now: FileTab, sent: SentOver): boolean {
+  if (now.loading || now.saved !== sent.saved) return false;
+  if (now.fileMissing !== null && !sent.missing) return false;
+  if (tabLoadVersions.get(now.id) === sent.loads) return true;
+  return (now.savedMtimeNs ?? null) === sent.mtimeNs && now.savedMtime === sent.mtime &&
+    (now.authorityVersion ?? null) === sent.version && (now.authorityEpoch ?? null) === sent.epoch;
 }
 
 /// The body of a write refused as the write conflict.
