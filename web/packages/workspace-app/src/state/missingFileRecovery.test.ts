@@ -7,6 +7,7 @@ import type { SearchHit } from "../api/types";
 import {
   attemptInPlaceReopen,
   cancelMissingFileCheck,
+  checkFileAfterRefusedAttach,
   closeTab,
   commitPaneMode,
   conflictDialog,
@@ -371,5 +372,84 @@ describe("a watcher reload that lands during Hybrid Nav", () => {
     expect(committed?.saved).toBe("theirs");
     expect(committed?.savedMtimeNs).toBe("9000000009");
     expect(committed?.externalChange ?? false, "nothing to warn about").toBe(false);
+  });
+});
+
+// A read that says nothing of the file (a transport error, a refusal other
+// than 404) leaves the word that started the check standing: the check is
+// asked again, after a wait that doubles from 1 s, until a read answers.
+describe("a check of the file whose read says nothing of it is asked again", () => {
+  const GONE = (path: string) => new ApiError(404, `not found: ${path}`);
+
+  test("the watcher's check of a tab holding unsaved text marks it missing at the read that answers", async () => {
+    vi.useFakeTimers();
+    const seed = fileTab({ id: "tab-retry-a", path: "notes/retry-a.md", content: "typed", saved: "older" });
+    resetLayout([seed]);
+    const read = vi.spyOn(api, "read")
+      .mockRejectedValueOnce(new TypeError("Failed to fetch"))
+      .mockRejectedValueOnce(new ApiError(503, "service unavailable"))
+      .mockRejectedValue(GONE(seed.path));
+    vi.spyOn(api, "search").mockResolvedValue([]);
+
+    scheduleMissingFileCheck(seed.id, seed.path);
+    await vi.advanceTimersByTimeAsync(200);
+    const afterFirst = { reads: read.mock.calls.length, missing: readTab(seed.id)?.fileMissing ?? null };
+    await vi.advanceTimersByTimeAsync(5_000);
+
+    expect(afterFirst).toEqual({ reads: 1, missing: null });
+    expect(read).toHaveBeenCalledTimes(3);
+    expect(readTab(seed.id)?.fileMissing?.path).toBe(seed.path);
+    expect(readTab(seed.id)?.content).toBe("typed");
+  });
+
+  test("the check a refused attach asks marks the tab missing at the read that answers", async () => {
+    vi.useFakeTimers();
+    const seed = fileTab({ id: "tab-retry-b", path: "notes/retry-b.md", content: "x", saved: "x" });
+    resetLayout([seed]);
+    const read = vi.spyOn(api, "read")
+      .mockRejectedValueOnce(new TypeError("Failed to fetch"))
+      .mockRejectedValue(GONE(seed.path));
+    vi.spyOn(api, "search").mockResolvedValue([]);
+
+    checkFileAfterRefusedAttach(seed.id, seed.path);
+    await vi.advanceTimersByTimeAsync(0);
+    const afterFirst = { reads: read.mock.calls.length, missing: readTab(seed.id)?.fileMissing ?? null };
+    await vi.advanceTimersByTimeAsync(1_500);
+
+    expect(afterFirst).toEqual({ reads: 1, missing: null });
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(readTab(seed.id)?.fileMissing?.path).toBe(seed.path);
+  });
+
+  test("a read that finds the file ends the checks asked again", async () => {
+    vi.useFakeTimers();
+    const seed = fileTab({ id: "tab-retry-c", path: "notes/retry-c.md", content: "typed", saved: "older" });
+    resetLayout([seed]);
+    const read = vi.spyOn(api, "read")
+      .mockRejectedValueOnce(new TypeError("Failed to fetch"))
+      .mockResolvedValue({ path: seed.path, content: "older", mtime: 1, writable: true });
+    vi.spyOn(api, "search").mockResolvedValue([]);
+
+    scheduleMissingFileCheck(seed.id, seed.path);
+    await vi.advanceTimersByTimeAsync(120_000);
+
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(readTab(seed.id)?.fileMissing).toBeNull();
+  });
+
+  test("the watcher's word that the file is back ends a check that was to be asked again", async () => {
+    vi.useFakeTimers();
+    const seed = fileTab({ id: "tab-retry-d", path: "notes/retry-d.md", content: "typed", saved: "older" });
+    resetLayout([seed]);
+    const read = vi.spyOn(api, "read").mockRejectedValue(new TypeError("Failed to fetch"));
+    vi.spyOn(api, "search").mockResolvedValue([]);
+
+    scheduleMissingFileCheck(seed.id, seed.path);
+    await vi.advanceTimersByTimeAsync(200);
+    cancelMissingFileCheck(seed.id);
+    await vi.advanceTimersByTimeAsync(120_000);
+
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(readTab(seed.id)?.fileMissing).toBeNull();
   });
 });

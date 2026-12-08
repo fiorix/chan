@@ -10766,6 +10766,35 @@ export function followPromotedDraft(source: string, destination: string): void {
 const pendingMissingChecks = new Map<string, ReturnType<typeof setTimeout>>();
 const MISSING_CHECK_DEBOUNCE_MS = 150;
 
+/// A check of a tab's file whose read said nothing of the file (no answer
+/// within the load's bound, a transport error, a refusal other than 404) is
+/// asked again, by tab id, after a wait that doubles from the first to the
+/// last: the word that started it (the watcher's removal, a refused attach,
+/// a move's end) has no other check behind it, and a tab whose file is gone
+/// would read saved over no file. A read that answers ends it, and so does
+/// the watcher's word that the file is back (`cancelMissingFileCheck`).
+const fileCheckRetries = new Map<string, { timer: ReturnType<typeof setTimeout> | null; attempts: number }>();
+const FILE_CHECK_RETRY_FIRST_MS = 1_000;
+const FILE_CHECK_RETRY_MAX_MS = 30_000;
+
+function askFileCheckAgain(tabId: string, check: () => void): void {
+  const prior = fileCheckRetries.get(tabId);
+  if (prior?.timer) clearTimeout(prior.timer);
+  const attempts = (prior?.attempts ?? 0) + 1;
+  const entry: { timer: ReturnType<typeof setTimeout> | null; attempts: number } = { timer: null, attempts };
+  entry.timer = setTimeout(() => {
+    entry.timer = null;
+    check();
+  }, Math.min(FILE_CHECK_RETRY_FIRST_MS * 2 ** (attempts - 1), FILE_CHECK_RETRY_MAX_MS));
+  fileCheckRetries.set(tabId, entry);
+}
+
+function fileCheckAnswered(tabId: string): void {
+  const prior = fileCheckRetries.get(tabId);
+  if (prior?.timer) clearTimeout(prior.timer);
+  fileCheckRetries.delete(tabId);
+}
+
 /// The watcher's removals heard while a live session held the tab, by tab
 /// id: the path each named. The session speaks for the path while the page
 /// can hear it, so the check waits. It is not dropped: a session that ends
@@ -10818,6 +10847,7 @@ export function scheduleMissingFileCheck(tabId: string, path: string): void {
 /// avoids the extra read.
 export function cancelMissingFileCheck(tabId: string): void {
   removalsHeard.delete(tabId);
+  fileCheckAnswered(tabId);
   const prior = pendingMissingChecks.get(tabId);
   if (prior === undefined) return;
   clearTimeout(prior);
@@ -10910,8 +10940,14 @@ function checkFileIsThere(tabId: string, path: string): void {
   const before = findFileTabById(tabId);
   if (!before || before.tab.path !== path || before.tab.fileMissing || before.tab.loading) return;
   const renames = renamesFollowed(tabId);
-  void api.read(path).catch((e: unknown) => {
-    if (!isMissingFileError(e) || !noFileReadSaysGone(tabId, path, renames)) return;
+  void api.read(path).then(() => fileCheckAnswered(tabId), (e: unknown) => {
+    // A read that said nothing of the file is asked again.
+    if (!isMissingFileError(e)) {
+      askFileCheckAgain(tabId, () => checkFileIsThere(tabId, path));
+      return;
+    }
+    fileCheckAnswered(tabId);
+    if (!noFileReadSaysGone(tabId, path, renames)) return;
     const found = findFileTabById(tabId);
     if (found && !found.tab.fileMissing) markTabFileMissing(tabId);
   });
@@ -10942,10 +10978,13 @@ async function resolveMissingFileCheck(
   path: string,
 ): Promise<void> {
   const before = findFileTabById(tabId);
-  if (!before) return;
   // Watcher event was for a stale path that the tab no longer
-  // points at (rename rekey happened in between). Drop.
-  if (before.tab.path !== path) return;
+  // points at (rename rekey happened in between). Drop, with any check of
+  // the path the tab left that was to be asked again.
+  if (!before || before.tab.path !== path) {
+    fileCheckAnswered(tabId);
+    return;
+  }
   // Input an editor still holds is not in the buffer yet, so the tab would
   // read clean and the reload below would replace what was just entered.
   flushTabEdits([before.tab]);
@@ -10958,21 +10997,35 @@ async function resolveMissingFileCheck(
     const renames = renamesFollowed(tabId);
     try {
       await api.read(path);
+      fileCheckAnswered(tabId);
       tab.fileMissing = null;
       tab.error = null;
     } catch (e) {
+      // Any other error (no answer, a transport's, another status) says
+      // nothing of the file: the tab is left as it is, and asked about again.
+      if (!isMissingFileError(e)) {
+        askFileCheckAgain(tabId, () => scheduleMissingFileCheck(tabId, path));
+        return;
+      }
+      fileCheckAnswered(tabId);
       // The read was of `path`: a tab a rename took from it meanwhile is not
       // missing the file it went with.
-      if (isMissingFileError(e) && noFileReadSaysGone(tabId, path, renames)) markTabFileMissing(tabId);
-      // Other errors (network etc.) leave the tab as-is.
+      if (noFileReadSaysGone(tabId, path, renames)) markTabFileMissing(tabId);
     }
     return;
   }
   // Clean buffer - full reload is safe. loadTabContent fires
   // markFileMissing on a genuine 404 in its catch branch, and keeps the text
   // of a missing tab that may be its only copy where the file is back with
-  // other text (`fileBackUnderText`).
-  await loadTabContent(tabId, path);
+  // other text (`fileBackUnderText`). A read that failed (no answer within
+  // the load's bound, a transport error, another status) keeps the tab's
+  // text and says nothing of the file, so the check is asked again.
+  const ended = await loadTabContent(tabId, path);
+  if (ended === "failed") {
+    askFileCheckAgain(tabId, () => scheduleMissingFileCheck(tabId, path));
+    return;
+  }
+  fileCheckAnswered(tabId);
   if (tab.fileMissing) {
     void runSuggestReopenLookup(tabId, path);
   }

@@ -2241,6 +2241,17 @@ const SCHEDULES: Record<string, readonly string[]> = {
     "dial wsAll sibling http http siblingType type srvRead dial wsAll dlgOverwrite siblingType yes",
     "dial wsAll sibling http http siblingType peer dial wsAll dlgOverwrite",
   ],
+  "a removal whose check of the files route got no answer is asked about again, and the tab ends missing its file": [
+    // Heard under a session that then drops before its first frame.
+    "remove dial watch drop t35",
+    "t35 remove watch t35 dial drop",
+    // Heard with no session.
+    "dial drop remove watch t1 t35",
+    "dial drop t1 remove watch t35",
+    // The file back meanwhile: the check asked again finds it.
+    "dial drop remove watch t1 t35 recreate watch",
+    "remove dial watch drop t35 recreate t1 t35",
+  ],
   "an Overwrite chosen over text another program changed unheard and then put back takes out what the person chose over, and asks over any other text": [
     "reload peer type dial ws ws revert overwriteServer revert",
     "peer type dial ws ws revert overwriteServer revert drop t1 dial wsAll",
@@ -2256,13 +2267,7 @@ const SCHEDULES: Record<string, readonly string[]> = {
 /// Schedules that break a rule, each pinned as the open defect it is. An
 /// event written with a leading "!" is let through where the walks would
 /// hold it back.
-const OPEN: Record<string, string> = {
-  // A removal the watcher reports while a session that has heard nothing
-  // holds the tab, then the session's socket lost: the tab reads saved over
-  // no file.
-  "a removal heard under a session that then drops leaves the tab reading saved": "remove dial watch drop t35",
-  "a removal heard under a degraded session that then drops leaves the tab reading saved": "t35 remove watch t35 dial drop",
-};
+const OPEN: Record<string, string> = {};
 
 describe("Overwrite server text's question over another tab's text", () => {
   // The second tab is asked, then the first tab's line reaches the server and
