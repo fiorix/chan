@@ -9681,6 +9681,110 @@ describe("a session that let its file go, met by a tab that holds an edit of its
   });
 });
 
+describe("the wait for a session's removed, once its socket is gone or the removed has come", () => {
+  /// A writer with `content` over the saved text `saved`, and the server's
+  /// session for the path, which let its file go: the hello and the snapshot
+  /// of the text it let go, naming no file time, are delivered, and the
+  /// `removed` that follows is not. The session waits for it.
+  async function waitsForRemoved(content: string, saved: string) {
+    resetLayout([fileTab({ id: "writer", mode: "source", content, saved, savedMtimeNs: "1000000000" })]);
+    const authority = new Authority("hello");
+    server = authority;
+    authority.deleted();
+    const session = acquireDocSession(writer())!;
+    const socket = last();
+    const view = mount(writer(), session);
+    await micro();
+    authority.attach(socket);
+    socket.deliver(); await micro();
+    socket.deliver(); await micro();
+    return { authority, session, socket, view };
+  }
+  const held = (view: EditorView) => ({ tab: writer().content, editor: text(view), saved: writer().saved,
+    token: writer().savedMtimeNs ?? null });
+  /// Deliver what the server sent on `socket` up to its `removed`.
+  async function untilRemoved(socket: Socket) {
+    while (socket.inbound.length > 0 && socket.inbound[0]!.type !== "removed") { socket.deliver(); await micro(); }
+  }
+
+  test("a clean tab whose socket is lost just before the bound takes nothing of the let-go text when the bound passes with no socket up", async () => {
+    const f = await waitsForRemoved("theirs", "theirs");
+    // The socket goes inside the reconnect's first backoff before the bound,
+    // so the bound passes with no dial made yet.
+    await vi.advanceTimersByTimeAsync(DOC_FLUSH_TIMEOUT_MS - 200);
+    f.authority.lose(f.socket);
+    f.socket.drop();
+    const dialed = sockets.length;
+    await vi.advanceTimersByTimeAsync(300);
+    await micro();
+
+    expect({ dialedSince: sockets.length - dialed, ...held(f.view), unsaved: isDirty(writer()) }).toEqual({
+      dialedSince: 0, tab: "theirs", editor: "theirs", saved: "theirs", token: "1000000000", unsaved: false,
+    });
+  });
+
+  test("a clean tab whose socket is lost while it waits dials for a snapshot, not a resume, and takes nothing of the let-go text before the removed or after it", async () => {
+    const f = await waitsForRemoved("theirs", "theirs");
+    f.authority.lose(f.socket);
+    f.socket.drop();
+    // No dial is answered until the bound has passed.
+    await vi.advanceTimersByTimeAsync(DOC_FLUSH_TIMEOUT_MS + 1);
+    const redial = last();
+    f.authority.attach(redial);
+    const answer = redial.inbound.map(frame => frame.type);
+    await untilRemoved(redial);
+    const beforeRemoved = held(f.view);
+    await redial.drain();
+    if (writer().fileMissing !== null) releaseDocSession("writer", { immediate: true });
+    await vi.advanceTimersByTimeAsync(DOC_FLUSH_TIMEOUT_MS + SETTLE_MS);
+
+    expect({ another: redial !== f.socket, resumes: redial.query("version"), answer, beforeRemoved, after: held(f.view),
+      missing: writer().fileMissing !== null, pushes: redial.pushes().length }).toEqual({
+      another: true, resumes: null, answer: ["hello", "snapshot", "removed"],
+      beforeRemoved: { tab: "theirs", editor: "theirs", saved: "theirs", token: "1000000000" },
+      after: { tab: "theirs", editor: "theirs", saved: "theirs", token: null }, missing: true, pushes: 0,
+    });
+  });
+
+  test("a tab that holds an edit and whose socket is lost while it waits pushes nothing into the session that let its file go, at the redial's answer or after it", async () => {
+    const f = await waitsForRemoved("helloZ", "hello");
+    f.authority.lose(f.socket);
+    f.socket.drop();
+    await vi.advanceTimersByTimeAsync(DOC_FLUSH_TIMEOUT_MS + 1);
+    const redial = last();
+    f.authority.attach(redial);
+    await untilRemoved(redial);
+    const beforeRemoved = { pushes: redial.pushes().length, state: writer().doc?.state, tab: writer().content };
+    await redial.drain();
+    if (writer().fileMissing !== null) releaseDocSession("writer", { immediate: true });
+    await vi.advanceTimersByTimeAsync(DOC_FLUSH_TIMEOUT_MS + SETTLE_MS);
+
+    expect({ resumes: redial.query("version"), beforeRemoved, pushes: redial.pushes().length, taken: f.authority.accepted.length,
+      tab: writer().content, editor: text(f.view), unsaved: isDirty(writer()), missing: writer().fileMissing !== null }).toEqual({
+      resumes: null, beforeRemoved: { pushes: 0, state: "connecting", tab: "helloZ" }, pushes: 0, taken: 0,
+      tab: "helloZ", editor: "helloZ", unsaved: true, missing: true,
+    });
+  });
+
+  // The removed ends the wait it was waited for. A session nobody released
+  // by then (its tab's mount releases it on the missing state) attaches
+  // nothing when the bound passes.
+  test.each([
+    ["a clean tab", "theirs", "theirs"],
+    ["a tab that holds an edit", "helloZ", "hello"],
+  ])("%s that heard the removed within the bound takes and pushes nothing once the bound has passed, released or not", async (_what, content, saved) => {
+    const f = await waitsForRemoved(content, saved);
+    await f.socket.drain();
+    const missing = writer().fileMissing !== null;
+    await vi.advanceTimersByTimeAsync(DOC_FLUSH_TIMEOUT_MS + SETTLE_MS);
+    await micro();
+
+    expect({ missing, pushes: f.socket.pushes().length, tab: writer().content, editor: text(f.view), saved: writer().saved }).toEqual({
+      missing: true, pushes: 0, tab: content, editor: content, saved,
+    });
+  });
+});
+
 describe("an unedited CRLF file", () => {
   test("a tab read from a file with CRLF line ends attaches to the session's LF text: it reads saved, sends nothing, and its close asks nothing", async () => {
     resetLayout([fileTab({ id: "writer", mode: "source", content: "a\r\nb", saved: "a\r\nb" })]);

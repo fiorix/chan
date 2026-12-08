@@ -2243,6 +2243,15 @@ export class DocSession {
     this.clearAttachTimer();
     this.clearCursorTimer();
     this.judgment = null;
+    // A wait for `removed` is for the socket whose snapshot named no file
+    // time, and goes with it. Nothing of that snapshot was taken, so the next
+    // dial asks for one: a resume would open with an answer that continues
+    // it, and the session would attach to the text the server let go before
+    // the `removed` that follows.
+    if (this.noFileTimer !== null) {
+      this.endNoFileWait();
+      this.needsSnapshot = true;
+    }
     const w = this.ws;
     this.ws = null;
     if (!w) return;
@@ -2275,6 +2284,8 @@ export class DocSession {
   /// unsaved mark.
   private fileWent(): void {
     this.clearRemovedTimer();
+    // The `removed` a wait was for has come: the bound says nothing more.
+    this.endNoFileWait();
     this.forgetFileTokens();
     markTabFileMissing(this.tabId);
   }
@@ -2289,11 +2300,16 @@ export class DocSession {
   /// chan-server says it at once, so a session that has not said it by then
   /// let no file go: it holds one whose time no token carries. The tab's
   /// text is then judged against its snapshot as at any first attach, and a
-  /// save held meanwhile goes on from there.
+  /// save held meanwhile goes on from there. The bound is that socket's: a
+  /// socket that goes first takes the wait with it (`closeSocket`), so does
+  /// the `removed` itself (`fileWent`), and the bound judges nothing on
+  /// another socket.
   private awaitRemoved(): void {
     if (this.noFileTimer !== null) return;
+    const socket = this.ws;
     this.noFileTimer = setTimeout(() => {
       this.noFileTimer = null;
+      if (socket === null || this.ws !== socket) return;
       this.noFileWaited = true;
       this.tryAttach();
       this.mirror();
