@@ -7,7 +7,7 @@
 // wire shapes match the serde pins in
 // crates/chan-server/src/routes/scene.rs.
 
-import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi, type MockInstance } from "vitest";
 import { api, sessionWindowId } from "../api/client";
 import { ApiError } from "../api/errors";
 import { draftPath } from "../__tests__/drafts";
@@ -2655,7 +2655,7 @@ describe("a move this page asked for, whose server says removed at the path the 
   };
   const AS_IT_WAS = { path: FROM, missing: false, unsaved: false, mark: false, line: null, token: MTIME, version: 0 };
 
-  let read: ReturnType<typeof vi.spyOn>;
+  let read: MockInstance<typeof api.read>;
   beforeEach(() => {
     vi.useFakeTimers();
     vi.spyOn(console, "warn").mockImplementation(() => {});
