@@ -631,6 +631,16 @@ async function setup(initial = "hello", names = true) {
   return { authority, tab, session, socket, view, observer, observerSocket };
 }
 type Fixture = Awaited<ReturnType<typeof setup>>;
+/// Overwrite server text chosen in the writer, over a line the observer, a
+/// second tab of the file in this page, shows: the session asks first
+/// whether to take that text out of both, and the yes makes the choice.
+async function overwriteOverObserver(f: Fixture): Promise<void> {
+  expect(f.session.chooseFirstAttach("overwrite")).toBe(true);
+  await micro();
+  expect({ asked: confirmState.open, title: confirmState.title }).toEqual({ asked: true, title: "Overwrite server text?" });
+  resolveConfirm(true);
+  await micro();
+}
 /// The writer alone, its socket open and greeted, its first snapshot not yet
 /// sent: the server is still reading the file.
 async function greeted(initial = "hello") {
@@ -4133,7 +4143,7 @@ describe("a push on the wire when its session is released", () => {
     f.authority.process(pushSocket);
     await takenAgain(f);
     const judged = { choice: f.session.firstAttachChoicePending(), editor: text(f.view), pushes: f.socket.pushes().length };
-    expect(f.session.chooseFirstAttach("overwrite")).toBe(true);
+    await overwriteOverObserver(f);
     await f.authority.settle();
     expect({ judged, pushes: f.socket.pushes().length, server: f.authority.text.toString(), disk: f.authority.disk,
       writes: [...writes] }).toEqual({
@@ -4189,7 +4199,7 @@ describe("a push on the wire when its session is released", () => {
     await takenAgain(f);
     const judged = { choice: f.session.firstAttachChoicePending(), fenced: f.session.isHoldingDiscardedBatch(),
       push: writer().unresolvedLivePush === true };
-    expect(f.session.chooseFirstAttach("overwrite")).toBe(true);
+    await overwriteOverObserver(f);
     await f.authority.settle();
     expect({ judged, pushes: f.socket.pushes().length, editor: text(f.view), server: f.authority.text.toString() }).toEqual({
       judged: { choice: true, fenced: false, push: false }, pushes: 1, editor: "hello!Y", server: "hello!Y",
@@ -5189,7 +5199,7 @@ describe("an editor between mounts with no push waiting, met by another writer's
     await unmountedThenMet(f, true);
     f.view = mount(writer(), f.session); await micro();
     expect(f.session.firstAttachChoicePending()).toBe(true);
-    expect(f.session.chooseFirstAttach("overwrite")).toBe(true);
+    await overwriteOverObserver(f);
     await micro();
     await f.authority.settle();
     expect({ choice: f.session.firstAttachChoicePending(), pushes: f.socket.pushes().length }).toEqual({ choice: false, pushes: 1 });
@@ -8354,7 +8364,7 @@ describe("the save line after a push's answer and while a socket connects", () =
     f.authority.reloadUnchanged();
     await f.observerSocket.drain(); await f.socket.drain();
     expect(f.session.firstAttachChoicePending()).toBe(true);
-    expect(f.session.chooseFirstAttach("overwrite")).toBe(true);
+    await overwriteOverObserver(f);
     await saveTab(writer());
     const whileFlying = writer().saveError ?? null;
     f.authority.process(f.socket); await f.socket.drain();

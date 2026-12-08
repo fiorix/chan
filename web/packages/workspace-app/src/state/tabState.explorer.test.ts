@@ -2225,6 +2225,22 @@ const SCHEDULES: Record<string, readonly string[]> = {
     "extEdit type peer type dial wsAll overwriteServer revert srvRead wsAll revert",
     "extEdit type dial peer ws ws overwriteServer wsAll",
   ],
+  "Overwrite server text asks before it takes out text another tab of the page shows, and keeps that text unless the person says yes": [
+    // A second tab typed into while its first load reads, and so holding
+    // text over no base, meets the first tab's typed line in the session.
+    "dial wsAll type sibling srvRead siblingType http dial wsAll dlgOverwrite",
+    "dial wsAll type sibling srvRead siblingType http dial wsAll dlgOverwrite yes",
+    "dial wsAll type sibling srvRead siblingType http dial wsAll dlgOverwrite no",
+    "dial wsAll type sibling srvRead siblingType http dial wsAll dlgOverwrite no dlgReload",
+    // The same with the second tab typed into after its load, before it
+    // attaches.
+    "dial wsAll sibling http http siblingType type srvRead dial wsAll dlgOverwrite",
+    "dial wsAll sibling http http siblingType type srvRead dial wsAll dlgOverwrite yes",
+    "dial wsAll sibling http http siblingType type srvRead dial wsAll dlgOverwrite no",
+    // A yes over texts that moved while it was asked asks again.
+    "dial wsAll sibling http http siblingType type srvRead dial wsAll dlgOverwrite siblingType yes",
+    "dial wsAll sibling http http siblingType peer dial wsAll dlgOverwrite",
+  ],
   "an Overwrite chosen over text another program changed unheard and then put back takes out what the person chose over, and asks over any other text": [
     "reload peer type dial ws ws revert overwriteServer revert",
     "peer type dial ws ws revert overwriteServer revert drop t1 dial wsAll",
@@ -2241,16 +2257,35 @@ const SCHEDULES: Record<string, readonly string[]> = {
 /// event written with a leading "!" is let through where the walks would
 /// hold it back.
 const OPEN: Record<string, string> = {
-  // A second tab's first load takes typing while it reads, and its first
-  // attach's Overwrite server text replaces the session's text, which holds
-  // the first tab's typed line.
-  "a second tab typed into while it loads overwrites the first tab's line": "dial wsAll type sibling srvRead siblingType http dial wsAll dlgOverwrite",
   // A removal the watcher reports while a session that has heard nothing
   // holds the tab, then the session's socket lost: the tab reads saved over
   // no file.
   "a removal heard under a session that then drops leaves the tab reading saved": "remove dial watch drop t35",
   "a removal heard under a degraded session that then drops leaves the tab reading saved": "t35 remove watch t35 dial drop",
 };
+
+describe("Overwrite server text's question over another tab's text", () => {
+  // The second tab is asked, then the first tab's line reaches the server and
+  // the second tab hears it: the yes was given over the texts as they were,
+  // so the overwrite is not sent and the question is asked again, over the
+  // first tab's new line too.
+  test("a yes over texts that moved while it was asked sends nothing and asks again", async () => {
+    const events = "dial wsAll sibling http http siblingType type srvRead dial wsAll dlgOverwrite type srvRead wsAll".split(" ");
+    const seen: unknown[] = [];
+    await run((enabled, step) => {
+      if (step === 11) seen.push({ asked: confirmState.open && confirmState.title });
+      if (step < events.length) return enabled.includes(events[step]!) ? events[step] : undefined;
+      if (step === events.length) return "yes";
+      seen.push({ askedAgain: confirmState.open && confirmState.title, server: w.sessions.get(PATH_A)?.text,
+        pushed: w.socks.some((s) => s.outbound.some((f) => f.type === "push")) });
+      return null;
+    }, events.length + 2);
+    expect(seen).toEqual([
+      { asked: "Overwrite server text?" },
+      { askedAgain: "Overwrite server text?", server: "hello\n[T2]\n[T3]", pushed: false },
+    ]);
+  });
+});
 
 describe.each(Object.entries(SCHEDULES))("%s", (_what, schedules) => {
   test.each(schedules)("%s", async (events) => {

@@ -116,7 +116,9 @@ import {
   type ResolutionTook,
   type ResolvedText,
   noteLocalEdit,
+  tabsForPath,
 } from "./tabs.svelte";
+import { uiConfirm } from "./confirm.svelte";
 // Imported after `./tabs.svelte` so `tabs.svelte` always finishes initialising
 // before `store.svelte` registers its top-level sinks. Because `store.svelte`
 // statically imports this module, registering the discard reader here ensures
@@ -451,6 +453,20 @@ function lineChange(from: string, to: string): ChangeSet {
   return ChangeSet.of(specs, from.length);
 }
 
+/// The lines `lineChange(from, to)` takes out of `from`: each line of a run
+/// it replaces that the run's replacement does not hold. Blank lines are
+/// left out, since every text holds them.
+function linesTakenOut(from: string, to: string): string[] {
+  const a = from.split("\n");
+  const b = to.split("\n");
+  const out: string[] = [];
+  for (const run of changedLineRuns(a, b)) {
+    const kept = new Set(b.slice(run.fromB, run.toB));
+    for (const line of a.slice(run.fromA, run.toA)) if (line.trim() !== "" && !kept.has(line)) out.push(line);
+  }
+  return out;
+}
+
 type ServerFrame =
   /// The first message of an accepted upgrade, which a server sends before
   /// it attaches the session. `onFrame` has no arm for it: as a socket's
@@ -671,6 +687,12 @@ export class DocSession {
   private conflictDiskMtimeNs: string | null | undefined = undefined;
   private haveSnapshot = false;
   private firstAttachChoice = false;
+  /// The two texts the person said yes over when asked whether Overwrite
+  /// server text may take out text another tab of this page shows: the
+  /// server's as the session holds it and the editor's
+  /// (`askOverwriteOverOtherTabs`). Only an Overwrite over those same two
+  /// texts goes on without asking again.
+  private overwriteOverOthersAllowed: { authority: string; text: string } | null = null;
   /// The base remains live until collab is installed. An update between a
   /// shadow-only snapshot and view bind must re-run the same judgment.
   private firstAttachBase: string | null = null;
@@ -3158,6 +3180,7 @@ export class DocSession {
       }
       if (action === "reload") this.discardedVersion = this.batch.baseVersion;
     }
+    if (action === "overwrite" && this.overwriteTakesOthersText(authority)) return true;
     if (action === "reload") {
       this.batch = null;
       this.clearPushInFlight("settled");
@@ -3192,6 +3215,54 @@ export class DocSession {
     }
     if (!this.view) this.promoteIfChannelUp();
     return true;
+  }
+
+  /// Whether Overwrite server text, over `authority`, waits for the person's
+  /// answer to a question of its own, which this asks. The overwrite takes
+  /// out every line of the server's text the tab's text lacks, and the
+  /// choice's words call those other people's edits. Where another tab of
+  /// this page at the path shows such a line, it can be the person's own,
+  /// typed there and taken by the server and not yet written: the overwrite
+  /// takes it out of the document, and that tab's session takes it out of
+  /// that tab, so nothing keeps it. So the person is asked first, naming
+  /// that, and a yes holds only over the two texts it was asked over: one
+  /// that has moved since asks again.
+  private overwriteTakesOthersText(authority: string): boolean {
+    const text = this.view ? this.view.state.doc.toString() : lf(this.tab.content);
+    const allowed = this.overwriteOverOthersAllowed;
+    this.overwriteOverOthersAllowed = null;
+    if (allowed !== null && allowed.authority === authority && allowed.text === text) return false;
+    const taken = linesTakenOut(authority, text);
+    if (taken.length === 0) return false;
+    const shown = new Set<string>();
+    for (const { tabId } of tabsForPath(this.path)) {
+      if (tabId === this.tabId) continue;
+      const other = liveFileTabById(tabId);
+      if (other) for (const line of lf(other.content).split("\n")) shown.add(line);
+    }
+    if (!taken.some((line) => shown.has(line))) return false;
+    void this.askOverwriteOverOtherTabs(authority, text);
+    return true;
+  }
+
+  /// Ask whether Overwrite server text may take out text another tab of this
+  /// page shows, and on a yes make the choice again, over the same two texts.
+  /// A no, or a choice that ended meanwhile, sends nothing; the question the
+  /// choice asks stays open where it still stands.
+  private async askOverwriteOverOtherTabs(authority: string, text: string): Promise<void> {
+    const ok = await uiConfirm({
+      title: "Overwrite server text?",
+      message: "The live document holds text that another tab of this file shows, and Overwrite server text takes it out of both. That text may not be saved anywhere else.",
+      confirmLabel: "Overwrite server text (remove that text)",
+      destructive: true,
+    });
+    if (registry.get(this.tabId) !== this || !this.firstAttachChoice) return;
+    if (!ok) {
+      showFirstAttachConflict(this.tab);
+      return;
+    }
+    this.overwriteOverOthersAllowed = { authority, text };
+    this.chooseFirstAttach("overwrite");
   }
 
   /// Judge, at this session's first snapshot, a push the tab left in doubt at
@@ -3243,6 +3314,7 @@ export class DocSession {
   private endFirstAttachChoice(): void {
     if (!this.firstAttachChoice) return;
     this.firstAttachChoice = false;
+    this.overwriteOverOthersAllowed = null;
     this.answerTimedOut = false;
     // A write error the server reported while the choice was open stands
     // past it, and is the line from here.
