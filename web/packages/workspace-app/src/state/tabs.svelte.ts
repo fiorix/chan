@@ -1643,8 +1643,10 @@ export function shouldCloseTabAfterDragEnd(
   return stillHere && !localDrop;
 }
 
+/// Whether a closed tab can be reopened now: one is remembered, and Hybrid
+/// Nav is not up (see `reopenClosedTab`).
 export function canReopenClosedTab(): boolean {
-  return recentlyClosedTabs.length > 0;
+  return recentlyClosedTabs.length > 0 && !paneMode.active;
 }
 
 export function clearRecentlyClosedTabsForTest(): void {
@@ -1675,7 +1677,14 @@ function rememberClosedTab(
   }
 }
 
+/// Reopen the tab closed last, where it was. Refused while Hybrid Nav is up,
+/// with the closed tab still remembered for a reopen after the mode: the tab
+/// would enter the layout under a draft that does not place it, so Enter
+/// would drop it again with no close, or, where the layout has lost the
+/// closed tab's pane, it would go into the draft's own pane and vanish with
+/// the draft at Escape, its record already spent.
 export function reopenClosedTab(): boolean {
+  if (paneMode.active) return false;
   const entry = recentlyClosedTabs.pop();
   if (!entry) return false;
   const targetNode = layout.nodes[entry.paneId];

@@ -11,17 +11,18 @@
 // closes the tab the layout holds, which the draft then lets go of too. So
 // does what lets a tab go after its drag to another window. A reorder or a
 // move that names a pane only the draft has does nothing. A layout that
-// gained or lost a tab of any kind during the mode makes the draft stale.
+// gained or lost a tab of any kind during the mode makes the draft stale. A
+// closed tab is not reopened while the mode is up.
 
 import { afterEach, describe, expect, test, vi } from "vitest";
 
 import { api } from "../api/client";
 import { fileTab, readTab, resetLayout, terminalTab } from "../__tests__/tabs";
 import {
-  activeLayout, cancelPaneMode, closeFileTabAfterMove, closeTab, closeTabsInPane, commitPaneMode, enterPaneMode, layout,
-  liveFileTabById, moveActiveTabToSide, moveTab, openTerminalInPane, paneMode, paneModeOpenTerminal, paneModeSplit,
-  paneModeSwap, registerTerminalCloseSink, reorderTab, shouldCloseTabAfterDragEnd, splitPane, type FileTab, type LeafNode,
-  type Tab,
+  activeLayout, cancelPaneMode, canReopenClosedTab, clearRecentlyClosedTabsForTest, closeFileTabAfterMove, closePane,
+  closeTab, closeTabsInPane, commitPaneMode, enterPaneMode, layout, liveFileTabById, moveActiveTabToSide, moveTab,
+  openTerminalInPane, paneMode, paneModeOpenTerminal, paneModeSplit, paneModeSwap, registerTerminalCloseSink,
+  reopenClosedTab, reorderTab, shouldCloseTabAfterDragEnd, splitPane, type FileTab, type LeafNode, type Tab,
 } from "./tabs.svelte";
 
 afterEach(() => {
@@ -343,6 +344,43 @@ describe("a layout that gained or lost a tab of another kind during the mode mak
 
     expect({ active: paneMode.active, kinds: (layout.nodes[pane.id] as LeafNode).tabs.map((t) => t.kind) })
       .toEqual({ active: false, kinds: ["terminal", "file", "terminal"] });
+  });
+});
+
+describe("a closed tab is not reopened while the mode is up", () => {
+  test("a tab closed during the mode: the reopen is refused there, and reopens the tab with its text after the mode", async () => {
+    clearRecentlyClosedTabsForTest();
+    const pane = resetLayout([fileTab({ id: "other", path: "notes/b.md" }), fileTab({ id: "doc", mode: "source", content: "hello and more", saved: "hello" })]);
+    enterPaneMode();
+    await closeTab(pane.id, "doc", { force: true });
+
+    const during = { offered: canReopenClosedTab(), reopened: reopenClosedTab(), held: readTab("doc") ?? null, shown: shownObject("doc") ?? null };
+    cancelPaneMode();
+    const after = { offered: canReopenClosedTab(), reopened: reopenClosedTab(), text: readTab("doc")?.content };
+
+    expect({ during, after }).toEqual({
+      during: { offered: false, reopened: false, held: null, shown: null },
+      after: { offered: true, reopened: true, text: "hello and more" },
+    });
+  });
+
+  test("a tab closed with its pane before the mode: the reopen does not go into the draft, to be lost with it at Escape", async () => {
+    clearRecentlyClosedTabsForTest();
+    resetLayout([fileTab({ id: "other", path: "notes/b.md" })]);
+    const second = splitPane(layout.rootId, "row")!;
+    (layout.nodes[second] as LeafNode).tabs.push(fileTab({ id: "doc", mode: "source", content: "hello and more", saved: "hello" }));
+    expect(await closePane(second, { force: true })).toBe(true);
+    enterPaneMode();
+
+    const reopened = reopenClosedTab();
+    const during = { reopened, held: readTab("doc") ?? null, shown: shownObject("doc") ?? null };
+    cancelPaneMode();
+    reopenClosedTab();
+
+    expect({ during, text: readTab("doc")?.content }).toEqual({
+      during: { reopened: false, held: null, shown: null },
+      text: "hello and more",
+    });
   });
 });
 
