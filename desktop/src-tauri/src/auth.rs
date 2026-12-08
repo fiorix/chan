@@ -20,7 +20,7 @@
 //!      the process that bound the listener (no OS scheme registration,
 //!      no second-instance spawn). The listener validates the state nonce
 //!      in constant time and answers the browser -- a redirect back to
-//!      the flow origin's profile page, or the neutral page when there is
+//!      the flow origin's landing URL, or the neutral page when there is
 //!      no flow to complete, picked WITHOUT consulting that verdict (see
 //!      [`callback_landing`]) -- then swaps `{code, code_verifier}` for
 //!      the PAT (`POST /desktop/authorize/redeem` against the identity
@@ -160,15 +160,14 @@ const NEUTRAL_PAGE: &str = "<!doctype html><html><head><meta charset=\"utf-8\">\
 <title>chan</title></head><body>You can close this tab.</body></html>";
 
 /// Where a callback that could complete a flow sends the browser, hung
-/// off the flow slot's own origin. The marker is what the profile SPA
-/// reads to raise its sign-in notification before stripping it from the
-/// URL.
+/// off the flow slot's own origin. The gateway's identity service
+/// answers exactly this path and marker with a 303 to its signed-in
+/// page, which tells the person they can close the window; gateways keep
+/// answering it because released desktops send it.
 ///
-/// No trailing slash before the query: the SPA is built with a relative
-/// asset base (`web/packages/profile/vite.config.ts`), so its assets
-/// resolve against `/` from `/profile` but would resolve under
-/// `/profile/` from `/profile/`, which the gateway's SPA fallback answers
-/// 404 for (it only falls back to `index.html` for extensionless paths).
+/// No trailing slash before the query: identity routes `/profile` alone,
+/// so `/profile/` would fall through to the account SPA and never reach
+/// the signed-in page.
 const PROFILE_LANDING_PATH: &str = "/profile?desktop_authorized=1";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -875,7 +874,7 @@ fn neutral_response(status_line: &str) -> String {
 }
 
 /// The answer for a callback that could complete a flow: a 303 back to
-/// the flow origin's profile page. 303 because the browser arrived by a
+/// the flow origin's landing URL. 303 because the browser arrived by a
 /// GET navigation and is being sent to look at a different resource; the
 /// neutral body stays as the terminal page for a client that does not
 /// follow.
@@ -2474,8 +2473,8 @@ pub(crate) mod tests {
 
     #[test]
     fn the_landing_target_has_no_double_slash_before_the_path() {
-        // The SPA's assets are built with a relative base, so the path must
-        // stay a single `/profile` segment for them to resolve.
+        // identity answers the marker on the single `/profile` segment
+        // alone, so the path must not gain a second slash.
         let mut slot = pending("nonce-1");
         if let Some(p) = slot.as_mut() {
             p.identity_origin = "https://id.example/".to_string();

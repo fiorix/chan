@@ -11,7 +11,6 @@
     profileNotice,
     showProfileNotice,
   } from "./state/notice.svelte";
-  import { takeDesktopAuthorized } from "./lib/desktopAuthorized";
   import { describeRejection } from "./state/unhandledRejection.svelte";
 
   type Tab = "profile" | "tokens" | "workspaces";
@@ -19,7 +18,7 @@
   /// A refused sign-out leaves the page signed in, so it says so.
   function signOut(): void {
     meStore.logout().catch((error: unknown) => {
-      showProfileNotice(`Sign out failed: ${describeRejection(error)}`, "error");
+      showProfileNotice(`Sign out failed: ${describeRejection(error)}`);
     });
   }
   let tab = $state<Tab>(tabFromHash());
@@ -51,13 +50,6 @@
   }
 
   onMount(() => {
-    const marker = takeDesktopAuthorized(location.href);
-    if (marker.authorized) {
-      showProfileNotice("Signed in. You can return to chan-desktop.");
-      // Strip before the first setTab: its replaceState preserves the
-      // query, so the marker would otherwise outlive this page load.
-      history.replaceState(null, "", marker.href);
-    }
     void meStore.load();
   });
 </script>
@@ -66,11 +58,7 @@
 
 <main class="shell">
   {#if profileNotice.message}
-    <div
-      class="notice"
-      class:error={profileNotice.kind === "error"}
-      role={profileNotice.kind === "error" ? "alert" : "status"}
-    >
+    <div class="notice error" role="alert">
       <span>{profileNotice.message}</span>
       <button class="dismiss" onclick={dismissProfileNotice}>
         Dismiss

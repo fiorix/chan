@@ -9,7 +9,7 @@ export function describeRejection(reason: unknown): string {
 /** Install the window listener. The entry point calls this before mounting, so a rejection raised while mounting is surfaced too. */
 export function installUnhandledRejectionNotice(): () => void {
   const onRejection = (event: PromiseRejectionEvent): void => {
-    showProfileNotice(`Unhandled error: ${describeRejection(event.reason)}`, "error");
+    showProfileNotice(`Unhandled error: ${describeRejection(event.reason)}`);
   };
   window.addEventListener("unhandledrejection", onRejection);
   return () => window.removeEventListener("unhandledrejection", onRejection);

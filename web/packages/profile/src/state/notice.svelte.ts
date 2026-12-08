@@ -1,17 +1,13 @@
-export type ProfileNoticeKind = "error" | "info";
-
 interface ProfileNoticeState {
-  kind: ProfileNoticeKind;
   message: string | null;
 }
 
+/// The page's one notice: an error the person can dismiss.
 export const profileNotice = $state<ProfileNoticeState>({
-  kind: "info",
   message: null,
 });
 
-export function showProfileNotice(message: string, kind: ProfileNoticeKind = "info"): void {
-  profileNotice.kind = kind;
+export function showProfileNotice(message: string): void {
   profileNotice.message = message;
 }
 
