@@ -58,10 +58,14 @@ import {
   isClassicSaveRunning,
   leavesByOwnMove,
   markTabFileMissing,
+  allPaneTabs,
   clearUnresolvedLiveSave,
+  layout,
   noteSavedStat,
   registerLiveSessionKind,
+  scheduleAutosave,
   setTabDocState,
+  UNRESOLVED_LIVE_PUSH_REASON,
   withholdLiveSave,
   withholdUnresolvedLiveSave,
   type DocSyncStatus,
@@ -108,6 +112,12 @@ export const SCENE_FLUSH_TIMEOUT_MS = 4000;
 /// Expiry leaves that fallback withheld until the push is acknowledged
 /// or a fresh session snapshot reconciles it.
 export const SCENE_FALLBACK_SETTLE_MS = 2000;
+
+/// How long a release at once keeps the socket of this window's push on the
+/// wire for that push's answer and the flush that writes it
+/// (`awaitAnswerAfterRelease`): the push's round trip and the authority's
+/// ~800ms flush debounce plus its write, with margin.
+export const SCENE_RELEASE_ANSWER_MS = 4000;
 
 /// Outbound pointer cadence: trailing-edge throttle on pointer moves,
 /// applied inside the session so every binding inherits it.
@@ -371,6 +381,73 @@ function takeHandedOnClaim(tabId: string): WireAppState | null {
   return handed.claim;
 }
 
+/// Sessions released at once with a push of theirs on the wire, whose socket
+/// stays for that push's answer (`awaitAnswerAfterRelease`), by tab: the
+/// last such release of each tab, which alone speaks for it.
+const releasedAwaitingAnswer = new Map<string, SceneSession>();
+
+/// The buffer each drawing tab left its board with for Source, by tab, which
+/// its return compares its text with (`sceneBoardBack`).
+const boardLeftWith = new Map<string, string>();
+
+/// Drawing tabs back on their board with text typed in Source that no write
+/// has taken. None takes a session until a write of that text lands or the
+/// tab takes another text as its saved one (`acquireSceneSession`).
+const sourceTextUnwritten = new Set<string>();
+
+/// End the hold a release's wait, or a release with no wait, left on `tab`'s
+/// save for its push, with the line it left on the save line.
+function liftReleaseHold(tab: FileTab): void {
+  tab.unresolvedLivePush = false;
+  if (tab.saveError === UNRESOLVED_LIVE_PUSH_REASON) tab.saveError = null;
+}
+
+/// The pane that holds tab `tabId`, whose autosave writes it.
+function paneOfTab(tabId: string): string | null {
+  for (const [paneId, node] of Object.entries(layout.nodes)) {
+    if (node.kind === "leaf" && allPaneTabs(node).some((t) => t.id === tabId)) return paneId;
+  }
+  return null;
+}
+
+/// A drawing's board left for Source. The buffer it leaves with holds every
+/// edit the board made, and its return tells text typed in Source by it.
+export function sceneBoardLeft(tab: FileTab): void {
+  if (isExcalidraw(tab.path)) boardLeftWith.set(tab.id, tab.content);
+}
+
+/// A drawing is back on its board from Source. Text typed there keeps every
+/// element's version: a hand edit makes none. A session's first snapshot
+/// would put each element that text changed back at the same version, an
+/// equal version taking the authority's copy, and each it deleted, and the
+/// tab would read saved with nothing said. So where the buffer holds text
+/// past what the board left with and past its saved text, the tab takes no
+/// session until a write of that text through the files route lands
+/// (`acquireSceneSession`), and the write is asked for now. The server's
+/// replace takes the text, each changed element at a version past its own,
+/// and meets a write over another writer's change as the conflict, which is
+/// asked. Where a release's wait for its push still runs, its end asks for
+/// the write.
+export function sceneBoardBack(tab: FileTab): void {
+  const left = boardLeftWith.get(tab.id);
+  boardLeftWith.delete(tab.id);
+  if (!isExcalidraw(tab.path) || tab.content === tab.saved || tab.content === left) return;
+  sourceTextUnwritten.add(tab.id);
+  if (!releasedAwaitingAnswer.has(tab.id)) writeSourceText(tab.id);
+}
+
+/// Ask for the write of a drawing's text typed in Source, back on its board.
+/// A push a release left in doubt does not hold it: the write names the
+/// version the tab holds, which that push moved where it landed, so the
+/// server meets it as the write conflict, and the person is asked.
+function writeSourceText(tabId: string): void {
+  const tab = liveFileTabById(tabId);
+  const paneId = paneOfTab(tabId);
+  if (tab === null || paneId === null) return;
+  if (tab.unresolvedLivePush && !registry.has(tabId)) liftReleaseHold(tab);
+  scheduleAutosave(paneId, tabId);
+}
+
 /// Coalesced outbound state while a push is in flight: later local
 /// deltas for the same element replace earlier ones (the canvas already
 /// carries the newest version), appState replaces wholesale, files
@@ -545,6 +622,19 @@ export class SceneSession {
   private closedByServer = false;
   /// Whether this session has ended once, by a stop for good or a release.
   private ended = false;
+  /// The wait a release at once made for the answer to this window's push
+  /// on the wire (`awaitAnswerAfterRelease`): its bound, the tab's version
+  /// and file time as the release left them, which alone an answer stamps
+  /// over, whether the push is answered, whether the answer stamped the tab,
+  /// and whether another writer's frame came meanwhile. Null otherwise.
+  private answerWait: {
+    timer: ReturnType<typeof setTimeout>;
+    version: number | null | undefined;
+    mtimeNs: string | null | undefined;
+    answered: boolean;
+    stamped: boolean;
+    heardOther: boolean;
+  } | null = null;
   /// The save error this session wrote: for a flush the server could not
   /// make, or for a save it refused for want of a board. A flush that lands
   /// clears it, and only it: an error the classic save wrote stays until a
@@ -1086,14 +1176,17 @@ export class SceneSession {
   /// discard) detaches now, which also tells the server to flush
   /// promptly. A release made while the tab loads ends the appState claim.
   /// `leavingPath` says a rename is taking the tab from this session's path.
-  release(opts?: { immediate?: boolean; leavingPath?: boolean }): void {
+  /// `untilAnswered`, at a release at once of a board that leaves for
+  /// Source, keeps the socket of a push on the wire for its answer
+  /// (`awaitAnswerAfterRelease`).
+  release(opts?: { immediate?: boolean; leavingPath?: boolean; untilAnswered?: boolean }): void {
     if (opts?.leavingPath) this.leavingPath = true;
     // A tab that reads its file again puts the file in the place of the
     // buffer a claim was picked on, so the claim ends with that buffer: the
     // session its host acquires again inside the linger replays none of it.
     if (this.tab.loading) this.appStateClaim = null;
     if (opts?.immediate) {
-      this.destroy();
+      this.destroy(opts.untilAnswered === true);
       return;
     }
     if (this.releaseTimer !== null) return;
@@ -1614,6 +1707,11 @@ export class SceneSession {
   }
 
   private onSocketClosed(): void {
+    if (this.answerWait !== null) {
+      this.ws = null;
+      this.endAnswerWait();
+      return;
+    }
     this.clearAttachTimer();
     this.ws = null;
     this.releaseUnaccepted();
@@ -1675,6 +1773,10 @@ export class SceneSession {
   // ---- frames ------------------------------------------------------------
 
   private onFrame(f: ServerFrame): void {
+    if (this.answerWait !== null) {
+      this.onFrameAfterRelease(f);
+      return;
+    }
     switch (f.type) {
       case "snapshot":
         this.onSnapshot(f);
@@ -2091,7 +2193,9 @@ export class SceneSession {
 
   // ---- teardown --------------------------------------------------------
 
-  private destroy(): void {
+  private destroy(untilAnswered = false): void {
+    const awaitAnswer = untilAnswered && this.pushInFlight && this.ws !== null &&
+      this.ws.readyState === WebSocket.OPEN;
     this.settleMarkAtEnd();
     this.closedByUs = true;
     this.disposeWake?.();
@@ -2109,13 +2213,134 @@ export class SceneSession {
     }
     this.releaseUnaccepted();
     if (this.appStateClaim !== null) handOnClaim(this.tabId, this.appStateClaim);
-    this.clearPushInFlight("unresolved");
-    this.closeSocket();
+    if (awaitAnswer) {
+      this.awaitAnswerAfterRelease();
+    } else {
+      this.clearPushInFlight("unresolved");
+      this.closeSocket();
+    }
     this.binding = null;
     this.cursors.clear();
     this.retireUnboundRefusal();
     registry.delete(this.tabId);
     setTabDocState(this.tab, null);
+  }
+
+  /// A release at once whose board leaves for Source with this window's
+  /// push on the wire. The tab is let go now: it has no session in the
+  /// registry, no status, and nothing of the socket's frames reaches it but
+  /// that push's answer. The socket stays, within SCENE_RELEASE_ANSWER_MS,
+  /// for the answer and, where the push changed the scene, the flush that
+  /// writes it, so the text typed in Source is saved once it is in.
+  ///
+  /// Meanwhile the tab's save waits, with nothing on its save line: a
+  /// classic write while the push may still land after it would be undone by
+  /// it. The answer ends the wait, and the push's ack and the flush after it
+  /// stamp the tab with the version and the file time its write must name,
+  /// over what the release left only and only where no other writer's frame
+  /// came on the socket, whose change the buffer lacks. A refusal, or the
+  /// session's word that the file went, answers the push too, and stamps
+  /// nothing. With no answer within the bound, or a socket that closes
+  /// first, the push stays in doubt, as at a release with no wait, and the
+  /// save is held with its line.
+  private awaitAnswerAfterRelease(): void {
+    const tab = this.tab;
+    this.pushInFlight = false;
+    for (const w of this.pushSettleWaiters.splice(0)) {
+      clearTimeout(w.timer);
+      w.resolve("unresolved");
+    }
+    tab.unresolvedLivePush = true;
+    releasedAwaitingAnswer.get(this.tabId)?.endAnswerWait(true);
+    releasedAwaitingAnswer.set(this.tabId, this);
+    this.answerWait = {
+      timer: setTimeout(() => this.endAnswerWait(), SCENE_RELEASE_ANSWER_MS),
+      version: tab.authorityVersion,
+      mtimeNs: tab.savedMtimeNs,
+      answered: false,
+      stamped: false,
+      heardOther: false,
+    };
+  }
+
+  /// Whether this released session's wait speaks for its tab: no session
+  /// has taken the tab since, whose first snapshot judges the push, and no
+  /// later release waits for a push of its own.
+  private speaksForTab(): boolean {
+    return !registry.has(this.tabId) && releasedAwaitingAnswer.get(this.tabId) === this;
+  }
+
+  private onFrameAfterRelease(f: ServerFrame): void {
+    const wait = this.answerWait!;
+    switch (f.type) {
+      case "push-ok": {
+        if (wait.answered) return;
+        wait.answered = true;
+        const tab = liveFileTabById(this.tabId);
+        if (tab !== null && !wait.heardOther && this.speaksForTab() && tab.authorityVersion === wait.version) {
+          tab.authorityVersion = f.version;
+          wait.stamped = true;
+        }
+        if (f.changed !== true || !wait.stamped) this.endAnswerWait();
+        return;
+      }
+      case "flush": {
+        if (!wait.answered) return;
+        const tab = liveFileTabById(this.tabId);
+        if (f.error === undefined && !f.dirty && f.mtime_ns !== undefined && wait.stamped && !wait.heardOther &&
+            tab !== null && this.speaksForTab() && tab.savedMtimeNs === wait.mtimeNs) {
+          this.stampMtime(f.mtime_ns);
+          noteSavedStat(this.path, f.mtime_ns, f.size);
+        }
+        if (f.error !== undefined || !f.dirty) this.endAnswerWait();
+        return;
+      }
+      case "update":
+      case "snapshot":
+      case "conflict":
+        wait.heardOther = true;
+        return;
+      case "removed":
+        wait.answered = true;
+        this.endAnswerWait();
+        return;
+      case "error":
+        if (!wait.answered && f.reason !== undefined && PUSH_REFUSAL_REASONS.has(f.reason)) {
+          wait.answered = true;
+          this.endAnswerWait();
+        }
+        return;
+      case "closed":
+        this.endAnswerWait();
+        return;
+      default:
+        return;
+    }
+  }
+
+  /// End a release's wait for its push's answer, and let the socket go.
+  /// Where the wait speaks for its tab, an answered push lifts the hold on
+  /// the tab's save; an unanswered one leaves the push in doubt and the save
+  /// held, unless a load or an answer gave the tab another base since, of
+  /// which the push says nothing, or the tab is back on its board with text
+  /// typed in Source, whose write meets the server as `writeSourceText`
+  /// says and is asked for now. A wait a later release superseded
+  /// (`superseded`) speaks for nothing.
+  endAnswerWait(superseded = false): void {
+    const wait = this.answerWait;
+    if (wait === null) return;
+    const speaks = !superseded && this.speaksForTab();
+    this.answerWait = null;
+    clearTimeout(wait.timer);
+    this.closeSocket();
+    if (releasedAwaitingAnswer.get(this.tabId) === this) releasedAwaitingAnswer.delete(this.tabId);
+    const tab = liveFileTabById(this.tabId);
+    if (!speaks || tab === null) return;
+    const backWithText = sourceTextUnwritten.has(this.tabId);
+    const rebased = tab.authorityVersion !== wait.version || tab.savedMtimeNs !== wait.mtimeNs;
+    if (wait.answered || backWithText || rebased) liftReleaseHold(tab);
+    else withholdUnresolvedLiveSave(tab);
+    if (backWithText) writeSourceText(this.tabId);
   }
 
   private clearReconnectTimer(): void {
@@ -2144,6 +2369,12 @@ export function acquireSceneSession(tab: FileTab): SceneSession | null {
   if (!sceneSyncEnabled()) return null;
   // A tab the layout closed takes no session, whoever asks for one.
   if (draftHoldsClosedFileTab(tab.id)) return null;
+  // A drawing back on its board with text typed in Source takes none until a
+  // write of that text lands (`sceneBoardBack`).
+  if (sourceTextUnwritten.has(tab.id)) {
+    if (tab.content !== tab.saved) return null;
+    sourceTextUnwritten.delete(tab.id);
+  }
   const existing = registry.get(tab.id);
   if (existing?.path === tab.path) {
     existing.retain();
@@ -2166,7 +2397,7 @@ export function acquireSceneSession(tab: FileTab): SceneSession | null {
 /// immediate for tab close, rename rekey, and file discard.
 export function releaseSceneSession(
   tabId: string,
-  opts?: { immediate?: boolean; leavingPath?: boolean },
+  opts?: { immediate?: boolean; leavingPath?: boolean; untilAnswered?: boolean },
 ): void {
   registry.get(tabId)?.release(opts);
 }
@@ -2188,6 +2419,10 @@ export function resetSceneSyncForTests(): void {
   registry.clear();
   resolutionsOut.clear();
   for (const tabId of [...handedOnClaims.keys()]) takeHandedOnClaim(tabId);
+  for (const session of [...releasedAwaitingAnswer.values()]) session.endAnswerWait(true);
+  releasedAwaitingAnswer.clear();
+  boardLeftWith.clear();
+  sourceTextUnwritten.clear();
   serverSupportsSceneSync = null;
 }
 

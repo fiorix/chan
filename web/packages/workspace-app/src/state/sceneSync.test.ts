@@ -20,6 +20,7 @@ import {
   SCENE_ATTACH_TIMEOUT_MS,
   SCENE_FLUSH_TIMEOUT_MS,
   SCENE_FALLBACK_SETTLE_MS,
+  SCENE_RELEASE_ANSWER_MS,
   SCENE_SNAPSHOT_TIMEOUT_MS,
   sceneSessionFor,
   sceneWsPath,
@@ -54,6 +55,7 @@ import {
   saveMissingTabHere,
   saveTab,
   scheduleAutosave,
+  UNRESOLVED_LIVE_PUSH_REASON,
   type FileTab,
   type LeafNode,
 } from "./tabs.svelte";
@@ -4929,5 +4931,105 @@ describe("a drawing the layout closed while Hybrid Nav's draft still shows it", 
     const tab = closedUnderTheDraft();
 
     expect({ session: acquireSceneSession(tab), dialed: sockets.length }).toEqual({ session: null, dialed: 0 });
+  });
+});
+
+// A drawing whose board leaves for Source releases its session at once, and
+// a stroke the board's last flush pushed can still be on the wire. Its answer
+// comes on that push's socket, so the socket stays, detached from the tab,
+// until the answer and the flush that writes it, within a bound. The tab's
+// save waits on the answer meanwhile, with nothing on its save line: a
+// classic write while the push may still land after it would be undone by
+// it. The answer stamps the tab with the version and the file time the
+// write must name, over what the release left only, and only where no other
+// writer's frame came on the socket, whose change the buffer lacks.
+describe("a drawing released at once with its push on the wire", () => {
+  /// An attached board whose stroke is on the wire as its tab leaves for
+  /// Source.
+  function releasedWithPush() {
+    const [tab] = installTabs([sceneTab()]);
+    const { session, binding, sock } = attached(tab!, [elem("e1")]);
+    binding.pending.push(elem("stroke"));
+    binding.flushPendingLocal();
+    expect(sock.frames("push")).toHaveLength(1);
+    releaseSceneSession(tab!.id, { immediate: true, untilAnswered: true });
+    return { tab: tab!, session, sock };
+  }
+
+  const state = (tab: FileTab, sock: FakeSocket) => ({
+    closed: sock.closedByClient, held: tab.unresolvedLivePush === true, line: tab.saveError ?? null,
+    version: tab.authorityVersion ?? null, mtimeNs: tab.savedMtimeNs ?? null,
+  });
+
+  test("the tab is let go at once, its save waits with nothing said, and the push's answer and flush end the wait and name the push's version and the file's time", () => {
+    const { tab, sock } = releasedWithPush();
+    const released = { session: sceneSessionFor(tab.id) ?? null, attached: isDocAttached(tab), paused: isDocSavePaused(tab),
+      ...state(tab, sock) };
+    sock.frame({ type: "push-ok", version: 1, changed: true });
+    const answered = state(tab, sock);
+    sock.frame({ type: "flush", dirty: false, mtime_ns: "2000000000" });
+
+    expect({ released, answered, written: state(tab, sock) }).toEqual({
+      released: { session: null, attached: false, paused: true, closed: false, held: true, line: null, version: 0, mtimeNs: MTIME },
+      answered: { closed: false, held: true, line: null, version: 1, mtimeNs: MTIME },
+      written: { closed: true, held: false, line: null, version: 1, mtimeNs: "2000000000" },
+    });
+  });
+
+  test("with no answer within the bound, the socket goes and the push stays in doubt, as at a release with no wait", () => {
+    vi.useFakeTimers();
+    const { tab, sock } = releasedWithPush();
+    vi.advanceTimersByTime(SCENE_RELEASE_ANSWER_MS);
+
+    expect(state(tab, sock)).toEqual({
+      closed: true, held: true, line: UNRESOLVED_LIVE_PUSH_REASON, version: 0, mtimeNs: MTIME,
+    });
+  });
+
+  test("another writer's change heard before the answer: the wait ends at the answer, and the tab names nothing of it", () => {
+    const { tab, sock } = releasedWithPush();
+    sock.frame({ type: "update", version: 1, elements: [elem("peer")] });
+    sock.frame({ type: "push-ok", version: 2, changed: true });
+    sock.frame({ type: "flush", dirty: false, mtime_ns: "2000000000" });
+
+    expect(state(tab, sock)).toEqual({ closed: true, held: false, line: null, version: 0, mtimeNs: MTIME });
+  });
+
+  test("a refusal of the push answers it: the wait ends, and the tab names nothing of it", () => {
+    const { tab, sock } = releasedWithPush();
+    sock.frame({ type: "error", reason: "moving", message: "the session is moving" });
+
+    expect(state(tab, sock)).toEqual({ closed: true, held: false, line: null, version: 0, mtimeNs: MTIME });
+  });
+
+  // A session the tab takes meanwhile, back on its board, judges the push at
+  // its first snapshot, and the wait's end touches nothing of the tab.
+  test("a session the tab takes during the wait: the answer on the released socket names nothing on the tab, and the new session's snapshot ends the hold", () => {
+    const { tab, sock } = releasedWithPush();
+    const next = acquireSceneSession(tab)!;
+    const nextSock = lastSocket();
+    sock.frame({ type: "push-ok", version: 1, changed: true });
+    sock.frame({ type: "flush", dirty: false, mtime_ns: "2000000000" });
+    const answered = state(tab, sock);
+    nextSock.open();
+    nextSock.frame(snap([elem("e1"), elem("stroke")], { mtime_ns: "3000000000" }));
+
+    expect({ answered, snapshot: state(tab, nextSock), same: next === sceneSessionFor(tab.id) }).toEqual({
+      answered: { closed: true, held: true, line: null, version: 0, mtimeNs: MTIME },
+      snapshot: { closed: false, held: false, line: null, version: 0, mtimeNs: "3000000000" },
+      same: true,
+    });
+  });
+
+  // A guard: a release at once that does not wait, as a tab's close, closes
+  // the socket and leaves the push in doubt as before.
+  test("a release at once without the wait closes the socket and leaves the push in doubt", () => {
+    const [tab] = installTabs([sceneTab()]);
+    const { binding, sock } = attached(tab!, [elem("e1")]);
+    binding.pending.push(elem("stroke"));
+    binding.flushPendingLocal();
+    releaseSceneSession(tab!.id, { immediate: true });
+
+    expect(state(tab!, sock)).toEqual({ closed: true, held: true, line: UNRESOLVED_LIVE_PUSH_REASON, version: 0, mtimeNs: MTIME });
   });
 });

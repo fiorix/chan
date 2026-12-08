@@ -9,7 +9,7 @@ import FileEditorTab from "./FileEditorTab.svelte";
 import { api, sessionWindowId } from "../api/client";
 import { setSocketFactory } from "../api/transport";
 import { demoSocketFactory } from "../demo/socket";
-import { resetSceneSyncForTests, sceneSessionFor } from "../state/sceneSync.svelte";
+import { resetSceneSyncForTests, SCENE_RELEASE_ANSWER_MS, sceneSessionFor } from "../state/sceneSync.svelte";
 import { applySessionRoster } from "../state/session.svelte";
 import { ApiError } from "../api/errors";
 import { confirmState, resolveConfirm } from "../state/confirm.svelte";
@@ -26,7 +26,7 @@ import {
   clearRecentlyClosedTabsForTest, isDirty, reloadTabFromDisk, reopenClosedTab, scheduleAutosave, setTabReadMode,
   forceReloadFromDisk, refreshTabFromDisk, layout, moveTab, rekeyTabsForRename, setTabContent, splitPane,
   conflictDialog, isDocUnflushed, reloadConflictedTab, overwriteConflictedTab, overwriteDiskConflict, applyFsWritable,
-  ownMoveIsOut,
+  ownMoveIsOut, UNRESOLVED_LIVE_PUSH_REASON,
   type FileTab, type SerNode,
 } from "../state/tabs.svelte";
 import { demoFile, draftPath, writeDemoFile } from "../__tests__/drafts";
@@ -2367,6 +2367,274 @@ describe("a live drawing", () => {
 
     expect({ released, typed: typed.endsWith("\n"), kept: tab.content === typed, notApplied: reloading.notApplied() }).toEqual({
       released: { session: true, closed: true, state: null }, typed: true, kept: true, notApplied: true,
+    });
+  });
+
+  // Text typed in a drawing's Source mode keeps every element's version: a
+  // hand edit makes none. The board's release leaves Source no session, so
+  // that text is the tab's to write through the files route. It is saved
+  // there once the board's last push is answered, on the socket the release
+  // keeps for that answer, and back on the board it is written before the
+  // board takes a session, whose first snapshot would otherwise replace each
+  // element the text changed at the same version and put back each it
+  // deleted, with nothing said.
+  describe("a drawing's text typed in Source", () => {
+    type El = { id: string; type?: string; version: number; versionNonce?: number; isDeleted?: boolean; text?: string };
+    const TEXT: El = { id: "label", type: "text", version: 1, versionNonce: 5, isDeleted: false, text: "old label" };
+    const sceneOf = (elements: unknown[]) =>
+      JSON.stringify({ type: "excalidraw", version: 2, source: "chan", elements, appState: {}, files: {} });
+    /// A scene's live elements, each as its id with its label where it has one.
+    const live = (elements: unknown[]) => (elements as El[]).filter((e) => e.isDeleted !== true)
+      .map((e) => (e.text === undefined ? e.id : `${e.id}:${e.text}`)).sort();
+    const textOf = (json: string) => live((JSON.parse(json) as { elements: unknown[] }).elements);
+    const relabel = (elements: El[]) => elements.map((e) => (e.id === "label" ? { ...e, text: "new label" } : e));
+    const remove = (elements: El[]) => elements.filter((e) => e.id !== "label");
+    const add = (elements: El[]) => [...elements, { id: "typed", type: "rectangle", version: 1, versionNonce: 8, isDeleted: false }];
+
+    /// The server's replace of the scene it holds by a written text
+    /// (`apply_parsed_replace_with_limit` in chan-server): an element whose
+    /// value differs is taken one version past the stored one with a new
+    /// nonce, and a live stored element the text lacks becomes a tombstone
+    /// one version on.
+    function replaced(stored: El[], body: El[]): El[] {
+      const held = new Map(stored.map((e) => [e.id, e]));
+      const next = body.map((e) => {
+        const was = held.get(e.id);
+        if (was === undefined || JSON.stringify(was) === JSON.stringify(e)) return was ?? e;
+        return { ...e, version: Math.max(was.version + 1, e.version), versionNonce: 900 };
+      });
+      for (const was of stored) {
+        if (was.isDeleted !== true && !body.some((e) => e.id === was.id)) {
+          next.push({ ...was, version: was.version + 1, versionNonce: 901, isDeleted: true });
+        }
+      }
+      return next;
+    }
+
+    /// A board attached over the file's element and a label, on fake time.
+    /// Each write is recorded with the number of scene sockets dialed when it
+    /// went, and the elements of each the server took; `refusal` answers the
+    /// first one.
+    async function sourceDrawing(refusal?: ApiError) {
+      const realWrite = api.write.bind(api);
+      const { tab, write } = await loadedTab("notes/source.excalidraw", sceneOf([ON_DISK, TEXT]));
+      const dialsAtWrite: number[] = [];
+      const landed: El[][] = [];
+      let refuse = refusal;
+      write.mockImplementation((...args: Parameters<typeof api.write>) => {
+        dialsAtWrite.push(sceneSockets.length);
+        const answer = refuse;
+        refuse = undefined;
+        if (answer) return Promise.reject(answer);
+        landed.push((JSON.parse(String(args[1])) as { elements: El[] }).elements);
+        return realWrite(...args);
+      });
+      const { board } = await mountBoard(tab);
+      await board.start();
+      await vi.waitFor(() => expect(sceneSockets).toHaveLength(1));
+      const socket = sceneSockets[0]!;
+      socket.open();
+      socket.frame(snapshotOf(tab, { elements: [ON_DISK, TEXT], appState: {} }));
+      vi.useFakeTimers();
+      return { tab, board, socket, write, dialsAtWrite, landed };
+    }
+
+    /// Type `edit` of the scene in the Source editor, as one input.
+    async function typeInSource(edit: (elements: El[]) => El[]) {
+      const view = EditorView.findFromDOM(document.querySelector<HTMLElement>(".cm-content")!)!;
+      const scene = JSON.parse(view.state.doc.toString()) as { elements: El[] };
+      view.dispatch({
+        changes: { from: 0, to: view.state.doc.length, insert: JSON.stringify({ ...scene, elements: edit(scene.elements) }) },
+        userEvent: "input.type",
+      });
+      await vi.advanceTimersByTimeAsync(50);
+    }
+
+    /// The tab back on its board, handed to the library stand-in, and an
+    /// autosave's wait run.
+    async function backOnBoard(tab: FileTab) {
+      const renders = render.mock.calls.length;
+      setMode(tab, "canvas");
+      await vi.waitFor(() => expect(render.mock.calls.length).toBeGreaterThan(renders));
+      const board = excalidrawBoard(() => render.mock.calls.at(-1)![0]);
+      await board.start();
+      await vi.advanceTimersByTimeAsync(1000);
+      return board;
+    }
+
+    /// The session the board takes back: its socket opens on the scene the
+    /// server holds once `stored` took the `landed` writes.
+    async function sessionAnswers(tab: FileTab, stored: El[], landed: El[][]) {
+      await vi.waitFor(() => expect(sceneSockets.length).toBeGreaterThan(1));
+      const socket = sceneSockets.at(-1)!;
+      socket.open();
+      socket.frame({ ...snapshotOf(tab, { elements: landed.reduce(replaced, stored), appState: {} }), version: 1 + landed.length });
+      await vi.advanceTimersByTimeAsync(400);
+      return socket;
+    }
+
+    test("a stroke on the wire as the board leaves for Source: the board's socket stays for its answer, the text typed there is saved by the files route once it comes, and the board shows that text back", async () => {
+      const { tab, board, socket, write, landed } = await sourceDrawing();
+      board.stroke(STROKE);
+      vi.advanceTimersByTime(50);
+      setMode(tab, "source");
+      await tick();
+      const released = { pushed: pushedIdsOf(socket), open: socket.readyState !== 3, session: sceneSessionFor(tab.id) ?? null,
+        state: tab.doc?.state ?? null };
+      await typeInSource(relabel);
+      // The server answers the push on its socket, and writes the stroke.
+      socket.frame({ type: "push-ok", version: 2, changed: true });
+      socket.frame({ type: "flush", dirty: false, mtime_ns: "2000000000" });
+      await vi.advanceTimersByTimeAsync(0);
+      await saveTab(tab);
+      const saved = { writes: write.mock.calls.map((call) => ({ text: textOf(String(call[1])), mtimeNs: call[2], version: call[4] })),
+        dirty: isDirty(tab), line: tab.saveError ?? null, open: socket.readyState !== 3 };
+      const next = await backOnBoard(tab);
+      await sessionAnswers(tab, [ON_DISK, TEXT, STROKE], landed);
+      vi.useRealTimers();
+
+      const shown = ["label:new label", "on-disk", "stroke"];
+      expect({ released, saved, board: live(next.elements), buffer: textOf(tab.content), dirty: isDirty(tab) }).toEqual({
+        released: { pushed: [["stroke"]], open: true, session: null, state: null },
+        saved: { writes: [{ text: shown, mtimeNs: "2000000000", version: 2 }], dirty: false, line: null, open: false },
+        board: shown, buffer: shown, dirty: false,
+      });
+    });
+
+    // A guard: the push answered before the switch leaves no wait.
+    test("a stroke answered before the board leaves for Source: the socket goes at once, and the text typed there is saved by the files route", async () => {
+      const { tab, board, socket, write } = await sourceDrawing();
+      board.stroke(STROKE);
+      await vi.advanceTimersByTimeAsync(250);
+      socket.frame({ type: "push-ok", version: 2, changed: true });
+      socket.frame({ type: "flush", dirty: false, mtime_ns: "2000000000" });
+      setMode(tab, "source");
+      await tick();
+      const released = { open: socket.readyState !== 3, session: sceneSessionFor(tab.id) ?? null };
+      await typeInSource(relabel);
+      await saveTab(tab);
+      vi.useRealTimers();
+
+      expect({ released, writes: write.mock.calls.map((call) => ({ text: textOf(String(call[1])), mtimeNs: call[2], version: call[4] })),
+        dirty: isDirty(tab) }).toEqual({
+        released: { open: false, session: null },
+        writes: [{ text: ["label:new label", "on-disk", "stroke"], mtimeNs: "2000000000", version: 2 }],
+        dirty: false,
+      });
+    });
+
+    test.each([
+      ["a relabel", relabel, ["label:new label", "on-disk"]],
+      ["a delete", remove, ["on-disk"]],
+      ["an added element", add, ["label:old label", "on-disk", "typed"]],
+    ] as const)("%s typed in Source, the board shown again before any save of it: the text is written before the board takes a session, and the board shows it", async (_what, edit, typed) => {
+      const { tab, write, dialsAtWrite, landed } = await sourceDrawing();
+      setMode(tab, "source");
+      await tick();
+      await typeInSource(edit);
+      const next = await backOnBoard(tab);
+      const written = write.mock.calls.map((call) => textOf(String(call[1])));
+      const dials = [...dialsAtWrite];
+      const socket = await sessionAnswers(tab, [ON_DISK, TEXT], landed);
+      vi.useRealTimers();
+
+      expect({ written, dials, board: live(next.elements), buffer: textOf(tab.content), pushed: pushedIdsOf(socket),
+        dirty: isDirty(tab), line: tab.saveError ?? null }).toEqual({
+        written: [typed], dials: [1], board: typed, buffer: typed, pushed: [], dirty: false, line: null,
+      });
+    });
+
+    // Past the bound the push stays in doubt and holds Source's saves, as at
+    // a release with no wait. Back on the board the text is written all the
+    // same, naming the version the release left: a push that landed moved
+    // it, and the server meets the write as the conflict.
+    test("a stroke whose push has no answer within the bound, then text typed in Source: Source holds the save, and back on the board the text is written before the session, naming the release's version", async () => {
+      const { tab, board, socket, write, dialsAtWrite, landed } = await sourceDrawing();
+      board.stroke(STROKE);
+      vi.advanceTimersByTime(50);
+      setMode(tab, "source");
+      await tick();
+      await typeInSource(relabel);
+      await vi.advanceTimersByTimeAsync(SCENE_RELEASE_ANSWER_MS);
+      await saveTab(tab);
+      const held = { writes: write.mock.calls.length, line: tab.saveError ?? null, closed: socket.readyState === 3 };
+      const next = await backOnBoard(tab);
+      const written = write.mock.calls.map((call) => ({ text: textOf(String(call[1])), version: call[4] }));
+      const dials = [...dialsAtWrite];
+      // The push was lost: the server holds the scene of the release.
+      await sessionAnswers(tab, [ON_DISK, TEXT], landed);
+      vi.useRealTimers();
+
+      const shown = ["label:new label", "on-disk", "stroke"];
+      expect({ held, written, dials, board: live(next.elements), buffer: textOf(tab.content), dirty: isDirty(tab),
+        line: tab.saveError ?? null }).toEqual({
+        held: { writes: 0, line: UNRESOLVED_LIVE_PUSH_REASON, closed: true },
+        written: [{ text: shown, version: 1 }], dials: [1], board: shown, buffer: shown, dirty: false, line: null,
+      });
+    });
+
+    test("a stroke whose push landed with no answer heard, then text typed in Source and the board shown again: the write meets the push as the conflict, no session is taken while it is asked, and Overwrite writes the text", async () => {
+      const refusal = new ApiError(409, "file changed on disk since it was read", {
+        error: "file changed on disk since it was read", code: "write_conflict",
+        current_mtime: 2, current_mtime_ns: "2000000000", current_authority_version: 2,
+      });
+      const { tab, board, socket, write, landed } = await sourceDrawing(refusal);
+      board.stroke(STROKE);
+      vi.advanceTimersByTime(50);
+      setMode(tab, "source");
+      await tick();
+      await typeInSource(relabel);
+      await vi.advanceTimersByTimeAsync(SCENE_RELEASE_ANSWER_MS);
+      const next = await backOnBoard(tab);
+      const asked = { open: conflictDialog.open, sockets: sceneSockets.length, board: live(next.elements), buffer: textOf(tab.content),
+        closed: socket.readyState === 3 };
+      await overwriteConflictedTab();
+      await vi.advanceTimersByTimeAsync(0);
+      // The push had landed: the server held the stroke.
+      await sessionAnswers(tab, [ON_DISK, TEXT, STROKE], landed);
+      vi.useRealTimers();
+
+      const shown = ["label:new label", "on-disk", "stroke"];
+      expect({ asked, writes: write.mock.calls.map((call) => ({ text: textOf(String(call[1])), version: call[4] })),
+        board: live(next.elements), buffer: textOf(tab.content), dirty: isDirty(tab) }).toEqual({
+        asked: { open: true, sockets: 1, board: shown, buffer: shown, closed: true },
+        writes: [{ text: shown, version: 1 }, { text: shown, version: 2 }],
+        board: shown, buffer: shown, dirty: false,
+      });
+    });
+
+    // Review 7's case with a push on the wire: the socket the release keeps
+    // for that push is no session of the tab's, and a Reload answered while
+    // it waits is judged by the text typed in Source, which it keeps.
+    test("a stroke on the wire as the board leaves for Source while Reload from disk is out: the tab is let go at once, and text typed there is kept", async () => {
+      const THEIRS = { id: "theirs", type: "rectangle", version: 1, versionNonce: 9, isDeleted: false };
+      const { tab, board, socket } = await sourceDrawing();
+      socket.frame({ ...snapshotOf(tab, { elements: [ON_DISK, TEXT], appState: {} }), dirty: true, conflicted: true,
+        conflict_disk_mtime_ns: "1500000000" });
+      board.stroke(STROKE);
+      await vi.advanceTimersByTimeAsync(250);
+      const reloading = reloadAnswered(tab);
+      const reload = forceReloadFromDisk(tab.id);
+      await vi.advanceTimersByTimeAsync(0);
+      resolveConfirm(true);
+      await vi.advanceTimersByTimeAsync(0);
+      setMode(tab, "source");
+      await tick();
+      const released = { session: sceneSessionFor(tab.id) ?? null, open: socket.readyState !== 3, state: tab.doc?.state ?? null };
+      await typeInSource(relabel);
+      const typed = tab.content;
+      socket.frame({ type: "push-ok", version: 2, changed: true });
+      socket.frame({ type: "update", version: 3, elements: [{ ...ON_DISK, version: 2, isDeleted: true }, THEIRS] });
+      reloading.answer({ content: sceneOf([THEIRS]), mtime_ns: "2000000000", authority_version: 3 });
+      await reload;
+      await vi.advanceTimersByTimeAsync(0);
+      vi.useRealTimers();
+      setNotifyHandler(() => {});
+
+      expect({ released, kept: tab.content === typed, text: textOf(tab.content), notApplied: reloading.notApplied() }).toEqual({
+        released: { session: null, open: true, state: null }, kept: true,
+        text: ["label:new label", "on-disk", "stroke"], notApplied: true,
+      });
     });
   });
 

@@ -166,6 +166,8 @@
     acquireSceneSession,
     isSceneSyncEligible,
     releaseSceneSession,
+    sceneBoardBack,
+    sceneBoardLeft,
     type SceneSession,
   } from "../state/sceneSync.svelte";
   import {
@@ -656,16 +658,27 @@
   /// mode, a load, a missing file) releases at once, as a document does: a
   /// session left to linger would read the tab as attached while no board
   /// shows it, and judge a Reload answered meanwhile by the board's edits,
-  /// of which typing in Source makes none. It tracks `sessionRetakes` as the
-  /// doc effect does.
+  /// of which typing in Source makes none. A board that leaves for Source
+  /// with its last stroke's push on the wire still lets the tab go at once,
+  /// and the push's socket stays for its answer, which the text typed there
+  /// is saved after. The effect tells sceneSync when the board leaves for
+  /// Source and when it comes back, where text typed there is written before
+  /// the board takes a session. It tracks `sessionRetakes` as the doc effect
+  /// does.
   let sceneSession: SceneSession | null = $state(null);
+  /// The mode the scene effect saw last.
+  let sceneModeSeen: string | null = null;
   $effect(() => {
+    const mode = tab.mode;
     const eligible = isSceneSyncEligible(tab);
     const tabId = tab.id;
     sessionRetakes(tabId);
     untrack(() => {
+      if (sceneModeSeen === "canvas" && mode !== "canvas") sceneBoardLeft(tab);
+      else if (sceneModeSeen !== null && sceneModeSeen !== "canvas" && mode === "canvas" && eligible) sceneBoardBack(tab);
+      sceneModeSeen = mode;
       sceneSession = eligible ? acquireSceneSession(tab) : null;
-      if (!eligible) releaseSceneSession(tabId, { immediate: true });
+      if (!eligible) releaseSceneSession(tabId, { immediate: true, untilAnswered: mode !== "canvas" && !tab.loading });
     });
     return () =>
       untrack(() => {
