@@ -5,6 +5,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+import re
+
 import yaml
 
 
@@ -60,6 +62,30 @@ def secret_refs(container: dict[str, Any]) -> dict[str, tuple[str, str]]:
     return result
 
 
+def optional_secret_refs(container: dict[str, Any]) -> set[str]:
+    """The variables whose Secret key may be absent, `optional: true`."""
+    result = set()
+    for name, item in container_env(container).items():
+        ref = item.get("valueFrom", {}).get("secretKeyRef")
+        if ref and "optional" in ref:
+            assert ref["optional"] is True, f"{name}: optional must be true or left out"
+            result.add(name)
+    return result
+
+
+# A cluster signs in through GitHub, OpenID Connect, or both, so each
+# provider key is optional and the Secret carries only the ones in use.
+# Every other projected key stays required.
+SIGN_IN_KEYS = {
+    "GITHUB_CLIENT_ID",
+    "GITHUB_CLIENT_SECRET",
+    "OIDC_ISSUER",
+    "OIDC_CLIENT_ID",
+    "OIDC_CLIENT_SECRET",
+    "OIDC_LABEL",
+}
+
+
 expected = {
     "profile": {
         "DATABASE_URL",
@@ -79,8 +105,7 @@ expected = {
         "IDENTITY_ADMIN_TOKEN",
         "IDENTITY_ACCOUNT_ADMIN_TOKEN",
         "DEVSERVER_IDENTITY_ADMIN_TOKEN",
-        "GITHUB_CLIENT_ID",
-        "GITHUB_CLIENT_SECRET",
+        *SIGN_IN_KEYS,
     },
     "devserver-control": {
         "DEVSERVER_OPERATOR_ADMIN_TOKENS",
@@ -115,6 +140,9 @@ for workload, keys in expected.items():
     for variable, (secret, key) in refs.items():
         assert secret == f"chan-gateway-{workload}", f"{workload}: {variable} uses {secret}"
         assert variable == key, f"{workload}: {variable} projects key {key}"
+    optional = optional_secret_refs(deployment["spec"]["template"]["spec"]["containers"][0])
+    want_optional = SIGN_IN_KEYS if workload == "identity" else set()
+    assert optional == want_optional, f"{workload}: optional keys {optional ^ want_optional}"
 
     if workload in {"identity", "profile"}:
         pod = deployment["spec"]["template"]["spec"]
@@ -245,7 +273,13 @@ expected_secrets["chan-gateway-operator"] = {
     "CHAN_ADMIN_IDENTITY_TOKEN",
     "CHAN_ADMIN_OPERATOR_TOKEN",
 }
-assert secret_docs == expected_secrets
+# The example carries the required keys exactly. Sign-in keys may be
+# present or commented out, as the operator picks providers.
+assert secret_docs.keys() == expected_secrets.keys()
+for name, keys in secret_docs.items():
+    want = expected_secrets[name]
+    missing, unknown = want - SIGN_IN_KEYS - keys, keys - want
+    assert not missing and not unknown, f"{name}: missing {sorted(missing)}, unknown {sorted(unknown)}"
 
 secret_data = {
     doc["metadata"]["name"]: doc.get("stringData", {})
@@ -482,8 +516,21 @@ assert container_env(sdme_identity)["INTERNAL_BIND_ADDR"]["value"] == "127.0.0.1
 assert container_env(sdme_identity)["COOKIE_SECURE"]["value"] == "true"
 for name in ("BASE_URL", "DEVSERVER_PROXY_ORIGIN", "DEVSERVER_TUNNEL_ORIGIN"):
     assert container_env(sdme_identity)[name]["value"].startswith("https://")
-for name in ("IDENTITY_SESSION_INTERNAL_TOKEN", "IDENTITY_ACCOUNT_ADMIN_TOKEN"):
+for name in ("IDENTITY_SESSION_INTERNAL_TOKEN", "IDENTITY_ACCOUNT_ADMIN_TOKEN", *SIGN_IN_KEYS):
     assert secret_refs(sdme_identity)[name] == ("gateway-secrets", name)
+for name, container in sdme_containers.items():
+    optional = optional_secret_refs(container)
+    want_optional = SIGN_IN_KEYS if name == "identity" else set()
+    assert optional == want_optional, f"sdme {name}: optional keys {optional ^ want_optional}"
+# sdme reads no `optional` and fails a container whose key is absent, so
+# both bring-up commands create every key the pod reads.
+sdme_keys = {key for container in sdme["containers"] for _, key in secret_refs(container).values()}
+for doc_name, doc_path in (
+    ("sdme/gateway-pod.yaml header", KUBE / "sdme" / "gateway-pod.yaml"),
+    ("README.md sdme runbook", KUBE / "README.md"),
+):
+    literals = set(re.findall(r"--from-literal=([A-Z0-9_]+)=", doc_path.read_text(encoding="utf-8")))
+    assert literals == sdme_keys, f"{doc_name}: secret keys differ {literals ^ sdme_keys}"
 assert "CHAN_GATEWAY_MIGRATIONS=only /usr/local/bin/chan-gateway-identity" in "\n".join(
     sdme_identity["args"]
 )
@@ -609,6 +656,14 @@ for needle in (
     "chan_gateway_migrate",
     "chan_gateway_identity",
     "chan_gateway_profile",
+    # init.sh runs under set -u, so each OIDC value has a default, and all
+    # four reach identity's env file, the client secret single-quoted so
+    # Compose reads it as typed.
+    *(f'CFG_{name}=""' for name in sorted(SIGN_IN_KEYS)),
+    *(
+        f"{name}='${{CFG_{name}}}'" if name == "OIDC_CLIENT_SECRET" else f"{name}=${{CFG_{name}}}"
+        for name in sorted(SIGN_IN_KEYS)
+    ),
 ):
     assert needle in init_sh, f"compose/init.sh missing {needle!r}"
 

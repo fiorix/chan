@@ -219,7 +219,7 @@ jobs:
           python3 -c 'import yaml; print("PyYAML", yaml.__version__)'
           psql --version
 
-      # The three tests are independent, so each runs even when another one
+      # The four tests are independent, so each runs even when another one
       # failed: one red must not hide the next.
 
       # Includes the database-roles ConfigMap's embedded copies of the
@@ -228,6 +228,11 @@ jobs:
         if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
         working-directory: chan
         run: python3 packaging/kube/test-manifests.py
+
+      - name: compose init test
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
+        working-directory: chan
+        run: packaging/compose/test-init.sh
 
       - name: packaging isolation test
         if: ${{ !cancelled() && steps.deps.outcome == 'success' }}

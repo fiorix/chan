@@ -1,2 +1,4 @@
 .env
 .secrets/
+compose.override.yaml
+issuer-ca.pem

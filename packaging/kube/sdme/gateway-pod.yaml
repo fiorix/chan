@@ -14,6 +14,7 @@
 #       --from-literal=POSTGRES_PASSWORD=chan \
 #       --from-literal=PROFILE_AUTH_TOKEN=$(openssl rand -hex 32) \
 #       --from-literal=PROFILE_ADMIN_TOKEN=$(openssl rand -hex 32) \
+#       --from-literal=IDENTITY_ADMIN_TOKEN=$(openssl rand -hex 32) \
 #       --from-literal=IDENTITY_INTERNAL_TOKEN=$(openssl rand -hex 32) \
 #       --from-literal=IDENTITY_SESSION_INTERNAL_TOKEN=$(openssl rand -hex 32) \
 #       --from-literal=IDENTITY_ACCOUNT_ADMIN_TOKEN=$(openssl rand -hex 32) \
@@ -29,8 +30,16 @@
 #       --from-literal=DEVSERVER_PROXY_CREDENTIALS=p1=<token> \
 #       --from-literal=DEVSERVER_PROXY_TOKEN=<same-token> \
 #       --from-literal=GITHUB_CLIENT_ID=dev-placeholder \
-#       --from-literal=GITHUB_CLIENT_SECRET=dev-placeholder
+#       --from-literal=GITHUB_CLIENT_SECRET=dev-placeholder \
+#       --from-literal=OIDC_ISSUER= \
+#       --from-literal=OIDC_CLIENT_ID= \
+#       --from-literal=OIDC_CLIENT_SECRET= \
+#       --from-literal=OIDC_LABEL=
 #   sudo sdme kube apply -f packaging/kube/sdme/gateway-pod.yaml --base-fs <base>
+#
+# sdme ignores `optional` on a secretKeyRef and fails a container whose key
+# is absent, so the secret carries every sign-in key, empty for a provider
+# left off: identity reads an empty value as unset.
 #
 # Image resolution: the four chan-gateway-* service images must be reachable by
 # the name below (plus postgres:16 and caddy:2.11.9-alpine). Point
@@ -127,10 +136,20 @@ spec:
           valueFrom: { secretKeyRef: { name: gateway-secrets, key: IDENTITY_ACCOUNT_ADMIN_TOKEN } }
         - name: DEVSERVER_IDENTITY_ADMIN_TOKEN
           valueFrom: { secretKeyRef: { name: gateway-secrets, key: DEVSERVER_IDENTITY_ADMIN_TOKEN } }
+        # Sign-in providers, optional as in ../identity.yaml; see the
+        # header for the keys sdme needs present.
         - name: GITHUB_CLIENT_ID
-          valueFrom: { secretKeyRef: { name: gateway-secrets, key: GITHUB_CLIENT_ID } }
+          valueFrom: { secretKeyRef: { name: gateway-secrets, key: GITHUB_CLIENT_ID, optional: true } }
         - name: GITHUB_CLIENT_SECRET
-          valueFrom: { secretKeyRef: { name: gateway-secrets, key: GITHUB_CLIENT_SECRET } }
+          valueFrom: { secretKeyRef: { name: gateway-secrets, key: GITHUB_CLIENT_SECRET, optional: true } }
+        - name: OIDC_ISSUER
+          valueFrom: { secretKeyRef: { name: gateway-secrets, key: OIDC_ISSUER, optional: true } }
+        - name: OIDC_CLIENT_ID
+          valueFrom: { secretKeyRef: { name: gateway-secrets, key: OIDC_CLIENT_ID, optional: true } }
+        - name: OIDC_CLIENT_SECRET
+          valueFrom: { secretKeyRef: { name: gateway-secrets, key: OIDC_CLIENT_SECRET, optional: true } }
+        - name: OIDC_LABEL
+          valueFrom: { secretKeyRef: { name: gateway-secrets, key: OIDC_LABEL, optional: true } }
         - { name: BASE_URL, value: "https://gw.localtest.me" }
         - { name: DEVSERVER_PROXY_ORIGIN, value: "https://proxy.localtest.me" }
         - { name: DEVSERVER_TUNNEL_ORIGIN, value: "https://proxy.localtest.me" }

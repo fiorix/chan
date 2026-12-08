@@ -45,7 +45,7 @@ done
 command -v openssl >/dev/null 2>&1 || die "openssl is required"
 command -v python3 >/dev/null 2>&1 || die "python3 is required"
 [ -f "${KEYGEN_SCRIPT}" ] || die "missing ${KEYGEN_SCRIPT}"
-[ -f "${ENV_FILE}" ] || die "missing ${ENV_FILE}; copy .env.example to .env and fill in your domain, email, and OAuth credentials first"
+[ -f "${ENV_FILE}" ] || die "missing ${ENV_FILE}; copy .env.example to .env and fill in your domain, email, and sign-in provider credentials first"
 
 # Parse simple KEY=VALUE files without executing arbitrary shell syntax.
 load_kv_file() {
@@ -88,6 +88,10 @@ CFG_GOOGLE_CLIENT_ID=""
 CFG_GOOGLE_CLIENT_SECRET=""
 CFG_GITLAB_CLIENT_ID=""
 CFG_GITLAB_CLIENT_SECRET=""
+CFG_OIDC_ISSUER=""
+CFG_OIDC_CLIENT_ID=""
+CFG_OIDC_CLIENT_SECRET=""
+CFG_OIDC_LABEL=""
 CFG_MAX_DEVSERVERS_PER_USER="100"
 
 load_kv_file "${ENV_FILE}" "CFG_"
@@ -167,8 +171,65 @@ check_oauth_pair "GITHUB" "${CFG_GITHUB_CLIENT_ID}" "${CFG_GITHUB_CLIENT_SECRET}
 check_oauth_pair "GOOGLE" "${CFG_GOOGLE_CLIENT_ID}" "${CFG_GOOGLE_CLIENT_SECRET}"
 check_oauth_pair "GITLAB" "${CFG_GITLAB_CLIENT_ID}" "${CFG_GITLAB_CLIENT_SECRET}"
 
-if [ -z "${CFG_GITHUB_CLIENT_ID}" ] && [ -z "${CFG_GOOGLE_CLIENT_ID}" ] && [ -z "${CFG_GITLAB_CLIENT_ID}" ]; then
-    die "configure at least one OAuth2 provider (GITHUB, GOOGLE, or GITLAB) in .env"
+# OpenID Connect takes all four values or none, as identity does, which
+# counts a value of only whitespace as unset. The issuer, client id and
+# label go into .secrets/identity.env unquoted, where Compose reads `$` as
+# interpolation, ` #` as the start of a comment, and quotes and
+# backslashes as quoting, so a value holding one would reach identity
+# changed; none needs one. The secret is the issuer's to choose, so it is
+# written single-quoted, which Compose's env-file parser
+# (compose-go dotenv, extractVarValue) reads literally except that a
+# backslash before a quote escapes it: the secret may hold anything but a
+# single quote and a final backslash. An issuer holding '@' is refused
+# here as identity refuses it, for user info can hide the host the URL
+# names. Identity checks the rest of each value's rule at startup.
+check_oidc() {
+    local name value present=() missing=()
+    for name in OIDC_ISSUER OIDC_CLIENT_ID OIDC_CLIENT_SECRET OIDC_LABEL; do
+        value="CFG_${name}"
+        value="${!value}"
+        if [ -n "${value//[[:space:]]/}" ]; then
+            present+=("${name}")
+        else
+            missing+=("${name}")
+        fi
+    done
+    [ "${#present[@]}" -gt 0 ] || return 0
+    if [ "${#missing[@]}" -gt 0 ]; then
+        die "OIDC_ISSUER, OIDC_CLIENT_ID, OIDC_CLIENT_SECRET and OIDC_LABEL are set together or not at all; missing: ${missing[*]}"
+    fi
+    case "${CFG_OIDC_ISSUER}" in
+        https://*) ;;
+        *) die "OIDC_ISSUER must be an https URL" ;;
+    esac
+    case "${CFG_OIDC_ISSUER}" in
+        *[[:space:]\$\"\'\\]*)
+            die "OIDC_ISSUER must not contain whitespace, '\$', quotes or backslashes" ;;
+        *@*) die "OIDC_ISSUER must not contain '@'" ;;
+    esac
+    case "${CFG_OIDC_CLIENT_ID}" in
+        *[[:space:]\$#\"\'\\]*)
+            die "OIDC_CLIENT_ID must not contain whitespace, '\$', '#', quotes or backslashes" ;;
+    esac
+    case "${CFG_OIDC_LABEL}" in
+        *[\$#\"\'\\]*)
+            die "OIDC_LABEL must not contain '\$', '#', quotes or backslashes" ;;
+    esac
+    case "${CFG_OIDC_CLIENT_SECRET}" in
+        *\'*) die "OIDC_CLIENT_SECRET must not contain a single quote" ;;
+        *\\) die "OIDC_CLIENT_SECRET must not end with a backslash" ;;
+    esac
+    case "${CFG_OIDC_CLIENT_SECRET}" in
+        *'$$'*)
+            log "warning: OIDC_CLIENT_SECRET contains '\$\$'; init.sh reads .env literally without Compose dollar-escaping" ;;
+    esac
+}
+
+check_oidc
+
+if [ -z "${CFG_GITHUB_CLIENT_ID}" ] && [ -z "${CFG_GOOGLE_CLIENT_ID}" ] && [ -z "${CFG_GITLAB_CLIENT_ID}" ] \
+    && [ -z "${CFG_OIDC_ISSUER//[[:space:]]/}" ]; then
+    die "configure at least one sign-in provider (GITHUB, GOOGLE, GITLAB, or the four OIDC_ values) in .env"
 fi
 
 umask 077
@@ -332,6 +393,10 @@ GOOGLE_CLIENT_ID=${CFG_GOOGLE_CLIENT_ID}
 GOOGLE_CLIENT_SECRET=${CFG_GOOGLE_CLIENT_SECRET}
 GITLAB_CLIENT_ID=${CFG_GITLAB_CLIENT_ID}
 GITLAB_CLIENT_SECRET=${CFG_GITLAB_CLIENT_SECRET}
+OIDC_ISSUER=${CFG_OIDC_ISSUER}
+OIDC_CLIENT_ID=${CFG_OIDC_CLIENT_ID}
+OIDC_CLIENT_SECRET='${CFG_OIDC_CLIENT_SECRET}'
+OIDC_LABEL=${CFG_OIDC_LABEL}
 EOF
 
 write_secret_file "${SECRETS_DIR}/devserver-control.env" <<EOF

@@ -269,6 +269,100 @@ for valid_pool in 10.0.0.0/8 1.0.0.0/8 126.255.255.252/30 128.0.0.0/8 169.253.0.
 done
 printf 'PASS configure: pools beside the refused blocks and at the /8 bound are taken\n'
 
+# OpenID Connect answers, after an empty WireGuard list and Enter at the
+# three OAuth providers. A refusal names variables and never prints the
+# client secret, which must appear in neither stream.
+oidc_prefix="$wg_answers"$'\n\n\n\n'
+oidc_issuer=https://sso.example.test/realms/main/
+oidc_secret=oidc-secret-c0ffee
+oidc_refusal() {
+    local name=$1 issuer=$2 id=$3 secret=$4 label=$5 message=$6
+    configure_refusal "OpenID Connect, $name" \
+        "$oidc_prefix$issuer"$'\n'"$id"$'\n'"$secret"$'\n'"$label"$'\n' "$message" || return 1
+    if grep -Fq -- "$oidc_secret" "$WORK/configure.out" "$WORK/configure.err"; then
+        printf 'FAIL configure: OpenID Connect, %s printed the client secret\n' "$name" >&2
+        return 1
+    fi
+}
+configure_refusal 'no provider at all' "$oidc_prefix"$'\n' \
+    'at least one provider is required' || configure_failures=$((configure_failures + 1))
+missing='OpenID Connect takes all four of OIDC_ISSUER, OIDC_CLIENT_ID, OIDC_CLIENT_SECRET and OIDC_LABEL, or none; missing:'
+oidc_refusal 'issuer alone' "$oidc_issuer" '' '' '' \
+    "$missing OIDC_CLIENT_ID, OIDC_CLIENT_SECRET, OIDC_LABEL" || configure_failures=$((configure_failures + 1))
+oidc_refusal 'no client id' "$oidc_issuer" '' "$oidc_secret" 'Example SSO' \
+    "$missing OIDC_CLIENT_ID" || configure_failures=$((configure_failures + 1))
+oidc_refusal 'no secret' "$oidc_issuer" chan-gateway '' 'Example SSO' \
+    "$missing OIDC_CLIENT_SECRET" || configure_failures=$((configure_failures + 1))
+oidc_refusal 'a blank label' "$oidc_issuer" chan-gateway "$oidc_secret" '   ' \
+    "$missing OIDC_LABEL" || configure_failures=$((configure_failures + 1))
+# Plain http, no host, an empty or a real query and fragment, user info,
+# an empty one or an '@' in the path, a host character identity's parser
+# refuses, an IPv4 part over 255 and a fifth part, a port out of range,
+# inner whitespace, one byte over 512, a control byte, a letter outside
+# ASCII and an uppercase scheme.
+for invalid_issuer in http://sso.example.test https:// 'https://sso.example.test?' \
+    'https://sso.example.test/?realm=main' 'https://sso.example.test#' \
+    'https://sso.example.test/#main' https://admin@sso.example.test https://@sso.example.test \
+    https://sso.example.test/@chan \
+    'https://sso^example.test/' https://10.0.0.256/realms/main https://1.2.3.4.5/x \
+    https://sso.example.test:99999 'https://sso example.test' \
+    "https://sso.example.test/$(printf 'a%.0s' {1..488})" $'https://sso.example.test/\x01' \
+    $'https://sso.ex\xc3\xa4mple.test' HTTPS://sso.example.test; do
+    oidc_refusal "issuer $(printf %q "$invalid_issuer")" "$invalid_issuer" chan-gateway "$oidc_secret" 'Example SSO' \
+        'OIDC_ISSUER must be an https URL of ASCII, at most 512 bytes' \
+        || configure_failures=$((configure_failures + 1))
+done
+# systemd would read these as quoting or an escape in identity.env.
+oidc_refusal 'a quote in the issuer' 'https://sso.example.test/"main"' chan-gateway "$oidc_secret" 'Example SSO' \
+    'OIDC_ISSUER must not contain a quote or a backslash' || configure_failures=$((configure_failures + 1))
+oidc_refusal 'a backslash in the client id' "$oidc_issuer" 'chan\gateway' "$oidc_secret" 'Example SSO' \
+    'OIDC_CLIENT_ID must not contain a quote or a backslash' || configure_failures=$((configure_failures + 1))
+oidc_refusal 'a backslash in the secret' "$oidc_issuer" chan-gateway "$oidc_secret\\" 'Example SSO' \
+    'OIDC_CLIENT_SECRET must not contain a quote or a backslash' || configure_failures=$((configure_failures + 1))
+oidc_refusal 'a quote opening the secret' "$oidc_issuer" chan-gateway "'$oidc_secret" 'Example SSO' \
+    'OIDC_CLIENT_SECRET must not contain a quote or a backslash' || configure_failures=$((configure_failures + 1))
+oidc_refusal 'a quote in the label' "$oidc_issuer" chan-gateway "$oidc_secret" "Example's SSO" \
+    'OIDC_LABEL must not contain a quote or a backslash' || configure_failures=$((configure_failures + 1))
+# 65 letters, 65 two-byte letters, an escape, a C1 control, a zero-width
+# space, a byte order mark, a right-to-left override and an isolate.
+for invalid_label in "$(printf 'a%.0s' {1..65})" "$(printf '\xc3\xa9%.0s' {1..65})" \
+    $'Example\x1b[31mSSO' $'Example\xc2\x85SSO' $'Example\xe2\x80\x8bSSO' \
+    $'Example\xef\xbb\xbfSSO' $'\xe2\x80\xaeExample' $'Example\xe2\x81\xa6SSO'; do
+    oidc_refusal "label $(printf %q "$invalid_label")" "$oidc_issuer" chan-gateway "$oidc_secret" "$invalid_label" \
+        'OIDC_LABEL must be 1 to 64 characters with no control or invisible character' \
+        || configure_failures=$((configure_failures + 1))
+done
+[[ $configure_failures -eq 0 ]] || die "$configure_failures configure OpenID Connect refusals failed"
+
+# The answers the check takes, as they are written: the issuer with its
+# trailing slash, a port, 512 bytes long, and with an IPv6 or an IPv4
+# host; a label of 64 two-byte
+# letters, and one typed with spaces around it; a secret holding `$`, `#`,
+# `=` and an inner space, which systemd reads literally. The copy stops
+# after the check.
+sed '/^    check_oidc || exit 1$/a\
+printf "%s|%s|%s|%s\\n" "$OIDC_ISSUER" "$OIDC_CLIENT_ID" "$OIDC_CLIENT_SECRET" "$OIDC_LABEL"\
+exit 0' "$WORK/configure.sh" > "$WORK/configure-oidc.sh"
+grep -Fqx 'exit 0' "$WORK/configure-oidc.sh" || die "the OpenID Connect check copy does not stop after the check"
+long_issuer="https://sso.example.test/$(printf 'a%.0s' {1..487})"
+long_label=$(printf '\xc3\xa9%.0s' {1..64})
+while IFS='|' read -r issuer secret label written_label; do
+    printf '%s' "$oidc_prefix$issuer"$'\nchan-gateway\n'"$secret"$'\n'"$label"$'\n' \
+        | PATH="$WORK/postinst-bin:$PATH" bash "$WORK/configure-oidc.sh" \
+        > "$WORK/configure.out" 2> "$WORK/configure.err" \
+        || die "configure refused the OpenID Connect answers [$issuer] [$label]: $(cat "$WORK/configure.err")"
+    grep -Fqx "$issuer|chan-gateway|$secret|$written_label" "$WORK/configure.out" \
+        || die "configure took the OpenID Connect answers as [$(tail -n 1 "$WORK/configure.out")]"
+done <<EOF
+$oidc_issuer|$oidc_secret|Example SSO|Example SSO
+https://sso.example.test:8443|a\$b#c=d e|  Example SSO  |Example SSO
+$long_issuer|$oidc_secret|$long_label|$long_label
+https://[2001:db8::1]:8443/realms/main|$oidc_secret|Example SSO|Example SSO
+https://10.0.0.1:8443/realms/main|$oidc_secret|Example SSO|Example SSO
+https://sso.example.test|$oidc_secret|Soci$(printf '\xc3\xa9')t$(printf '\xc3\xa9') SSO|Soci$(printf '\xc3\xa9')t$(printf '\xc3\xa9') SSO
+EOF
+printf 'PASS configure: OpenID Connect answers at the bounds are taken as typed\n'
+
 # Whole runs, against a scratch root of their own so the refusals above keep
 # proving they wrote nothing. Database role preparation is a stand-in that
 # takes what the real script requires; every other step is configure.sh's.
@@ -411,7 +505,8 @@ require_one_agent_token() {
 }
 
 full_answers="$pg_answers"$'https://gw.example.test\nhttps://proxy.example.test:8443\n\np1\n\n'
-oauth_answers=$'github-client\ngithub-secret\n\n\n'
+# GitHub, then Enter at Google, GitLab and the OpenID Connect issuer.
+oauth_answers=$'github-client\ngithub-secret\n\n\n\n'
 # How a run announces that the files it replaces have enrollment on, that
 # the pool it writes is not the one they set, and the settings it drops.
 replaced_enrollment='The configuration this run replaces has WireGuard enrollment on'
@@ -699,6 +794,110 @@ rotated_psk_keys=$(env_value "$full_root/profile.env" WIREGUARD_PSK_KEYS)
 [[ "$rotated_psk_keys" =~ ^[0-9a-f]{64}\;"$fresh_psk_key"$ ]] \
     || die "rerun did not rotate WIREGUARD_PSK_KEYS to new;old: [$rotated_psk_keys]"
 printf 'PASS configure: one ingress and the default pool, without the agent package\n'
+
+# OpenID Connect alone configures a gateway: identity.env carries the four
+# values as typed and no other provider, and the run prints the redirect
+# URI and how identity trusts a private CA. No run prints the secret.
+oidc_answers="$full_answers"$'wg0\n\n\n\n\n'
+refute_secret_printed() {
+    if grep -Fq -- "$oidc_secret" "$WORK/configure-full.out" "$WORK/configure-full.err"; then
+        die "configure run printed the OpenID Connect client secret ($1)"
+    fi
+}
+oidc_callback='    https://gw.example.test/auth/oidc/callback'
+private_ca_hint='For an issuer under a private CA, install the CA in the system store'
+rm -rf "$WORK/full-root"
+configure_run 'OpenID Connect alone' "$WORK/postinst-bin" \
+    "$oidc_answers$oidc_issuer"$'\nchan-gateway\n'"$oidc_secret"$'\nExample SSO\n'
+require_env "$full_root/identity.env" OIDC_ISSUER "$oidc_issuer"
+require_env "$full_root/identity.env" OIDC_CLIENT_ID chan-gateway
+require_env "$full_root/identity.env" OIDC_CLIENT_SECRET "$oidc_secret"
+require_env "$full_root/identity.env" OIDC_LABEL 'Example SSO'
+for name in GITHUB GOOGLE GITLAB; do
+    require_env "$full_root/identity.env" "${name}_CLIENT_ID" ''
+done
+require_output "$oidc_callback"
+require_output "$private_ca_hint"
+refute_output '/auth/github/callback'
+refute_secret_printed 'OpenID Connect alone'
+printf 'PASS configure: OpenID Connect alone configures identity, with its redirect URI\n'
+
+# A rerun on a terminal offers the replaced values as defaults, the secret
+# unshown, and Enter keeps each of them. The planted label is quoted, as a
+# hand edit may write it, and is written back without the quotes. The CA
+# bundle the replaced file names is kept and shown, and the private CA hint
+# is not repeated.
+printf '%s\n' 'OIDC_LABEL="Planted SSO"' 'SSL_CERT_FILE=/etc/chan-gateway/issuer-ca.pem' \
+    >> "$full_root/identity.env"
+configure_tty_run "$WORK/postinst-bin" "$oidc_answers"$'\n\n\n\n' \
+    || die "configure run failed (OpenID Connect kept on Enter): $(cat "$WORK/configure-full.out" "$WORK/configure-full.err")"
+require_output "OpenID Connect issuer URL [$oidc_issuer]: "
+require_output 'OpenID Connect client ID [chan-gateway]: '
+require_output 'OpenID Connect client secret (Enter keeps the current one): '
+require_output 'Sign-in button label [Planted SSO]: '
+require_output 'identity.env sets the CA bundle identity trusts, which this run keeps:'
+grep -Fqx -- '    SSL_CERT_FILE=/etc/chan-gateway/issuer-ca.pem' "$WORK/configure-full.out" \
+    || die "configure run did not show the CA bundle it keeps"
+require_env "$full_root/identity.env" OIDC_ISSUER "$oidc_issuer"
+require_env "$full_root/identity.env" OIDC_CLIENT_ID chan-gateway
+require_env "$full_root/identity.env" OIDC_CLIENT_SECRET "$oidc_secret"
+require_env "$full_root/identity.env" OIDC_LABEL 'Planted SSO'
+require_env "$full_root/identity.env" SSL_CERT_FILE /etc/chan-gateway/issuer-ca.pem
+require_output "$oidc_callback"
+refute_output "$private_ca_hint"
+refute_secret_printed 'OpenID Connect kept on Enter'
+printf 'PASS configure: a rerun keeps the OpenID Connect values and the CA bundle on Enter\n'
+
+# A secret typed at the rerun replaces the kept one, beside GitHub; both
+# redirect URIs are printed.
+configure_run 'OpenID Connect beside GitHub' "$WORK/postinst-bin" \
+    "$full_answers"$'wg0\n\ngithub-client\ngithub-secret\n\n\n\n\nrotated-'"$oidc_secret"$'\n\n'
+require_env "$full_root/identity.env" OIDC_CLIENT_SECRET "rotated-$oidc_secret"
+require_env "$full_root/identity.env" OIDC_ISSUER "$oidc_issuer"
+require_env "$full_root/identity.env" GITHUB_CLIENT_ID github-client
+require_output "$oidc_callback"
+require_output '    https://gw.example.test/auth/github/callback'
+refute_secret_printed 'OpenID Connect beside GitHub'
+printf 'PASS configure: a typed secret replaces the kept one, beside GitHub\n'
+
+# A value the check refuses stops a run over a configured root before
+# database roles are prepared or a file changes, here a quote in the label
+# after Enter at the kept values.
+digest_before=$(root_digest)
+if printf '%s' "$oidc_answers"$'\n\n\nExample'"'"$'s SSO\n' \
+    | PATH="$WORK/postinst-bin:$PATH" bash "$WORK/configure-full/configure.sh" \
+    > "$WORK/configure-full.out" 2> "$WORK/configure-full.err"; then
+    die "configure accepted a quote in the OpenID Connect label"
+fi
+grep -Fq 'OIDC_LABEL must not contain a quote or a backslash' "$WORK/configure-full.err" \
+    || die "a quote in the label returned the wrong error: $(cat "$WORK/configure-full.err")"
+[[ $(root_digest) == "$digest_before" ]] \
+    || die "a run refused at the OpenID Connect check changed the configuration"
+refute_secret_printed 'a refused label over kept values'
+printf 'PASS configure: a refused OpenID Connect answer changes no file\n'
+
+# '-' turns OpenID Connect off. With no other provider the run is refused
+# before it changes a file; beside GitHub, identity.env carries no OIDC_
+# line and still names the CA bundle.
+digest_before=$(root_digest)
+if printf '%s' "$oidc_answers"$'-\n' \
+    | PATH="$WORK/postinst-bin:$PATH" bash "$WORK/configure-full/configure.sh" \
+    > "$WORK/configure-full.out" 2> "$WORK/configure-full.err"; then
+    die "configure accepted '-' at the issuer with no other provider"
+fi
+grep -Fq 'at least one provider is required' "$WORK/configure-full.err" \
+    || die "'-' with no other provider returned the wrong error: $(cat "$WORK/configure-full.err")"
+[[ $(root_digest) == "$digest_before" ]] \
+    || die "a run refused for want of a provider changed the configuration"
+configure_run 'OpenID Connect turned off' "$WORK/postinst-bin" \
+    "$full_answers"$'wg0\n\ngithub-client\ngithub-secret\n\n\n-\n'
+oidc_status=0
+grep -q '^[[:space:]]*OIDC_' "$full_root/identity.env" || oidc_status=$?
+[[ $oidc_status -eq 1 ]] || die "identity.env still assigns an OIDC_ variable after '-' (or grep failed)"
+require_env "$full_root/identity.env" SSL_CERT_FILE /etc/chan-gateway/issuer-ca.pem
+require_env "$full_root/identity.env" GITHUB_CLIENT_ID github-client
+refute_output "$oidc_callback"
+printf 'PASS configure: - turns OpenID Connect off, and with no other provider is refused\n'
 
 # An existing env file that cannot be read stops the run before its first
 # question, whichever file it is: identity.env and profile.env, which the

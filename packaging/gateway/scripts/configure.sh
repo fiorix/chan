@@ -7,16 +7,18 @@
 #   sudo ./configure.sh
 #
 # Prompts for the values that aren't safely defaultable (Postgres
-# password, public origins, OAuth credentials) and, to offer WireGuard
-# enrollment, for the ingress list and the address pool. Generates the
-# shared secrets (PROFILE_AUTH_TOKEN, IDENTITY_INTERNAL_TOKEN,
+# password, public origins, OAuth and OpenID Connect credentials) and, to
+# offer WireGuard enrollment, for the ingress list and the address pool.
+# Generates the shared secrets (PROFILE_AUTH_TOKEN, IDENTITY_INTERNAL_TOKEN,
 # admission/entry keypairs, the proxy credential, the WireGuard agent's
 # bearer, and distinct profile, identity, controller-operator, and
 # controller-client tokens)
 # and threads them across the files where they must
 # match. Backs up any existing env files before overwriting: every run
-# writes each file whole from that run's answers. The one value it takes
-# from a file it replaces is the default of the address pool question.
+# writes each file whole from that run's answers. The values it takes from
+# a file it replaces are the default of the address pool question, the
+# defaults of the four OpenID Connect questions, and the CA bundle
+# identity.env names (SSL_CERT_FILE, SSL_CERT_DIR), written again as set.
 
 set -euo pipefail
 
@@ -83,8 +85,9 @@ set_lines() {
 # value, as systemd and the service read it: the last line that assigns the
 # name, its value less the whitespace and one pair of quotes around it;
 # nothing for a file that does not exist, a commented line or an empty
-# value. Only the names asked for are printed, and no caller asks for a
-# secret.
+# value. Only the names asked for are printed, into the caller's command
+# substitution. The one secret asked for is OIDC_CLIENT_SECRET, which no
+# caller shows.
 env_settings() {
     python3 - "$@" <<'PYTHON'
 import sys
@@ -145,6 +148,14 @@ if [[ $AGENT_INSTALLED == true ]]; then
 fi
 REPLACED_INGRESSES=${REPLACED[WIREGUARD_INGRESSES]:-}
 REPLACED_POOL_V4=${REPLACED[WIREGUARD_POOL_V4]:-}
+# The OpenID Connect settings are the defaults of their questions: the
+# issuer must match the issuer's discovery document byte for byte, and a
+# retyped one that differs by a trailing slash fails every sign-in. The CA
+# bundle identity trusts an issuer's certificate through is written again
+# as the replaced file sets it: no question asks for it, and dropping it
+# would fail every sign-in through an issuer under a private CA.
+read_replaced /etc/chan-gateway/identity.env \
+    OIDC_ISSUER OIDC_CLIENT_ID OIDC_CLIENT_SECRET OIDC_LABEL SSL_CERT_FILE SSL_CERT_DIR
 
 # Read the primary key of an existing valid WIREGUARD_PSK_KEYS ring in
 # profile.env so a rerun rotates to new;old without orphaning encrypted peer
@@ -554,7 +565,8 @@ if [[ -n $WG_INGRESSES ]]; then
 fi
 
 echo
-echo "Configure at least one OAuth provider. Press Enter to skip any."
+echo "Configure at least one sign-in provider: GitHub, Google, GitLab or an"
+echo "OpenID Connect issuer. Press Enter to skip any."
 echo
 
 # shellcheck disable=SC2034  # namerefs: the writes land in the caller's vars
@@ -581,8 +593,147 @@ prompt_provider "GitHub"     GH_ID  GH_SECRET
 prompt_provider "Google"     GOOG_ID GOOG_SECRET
 prompt_provider "GitLab"     GL_ID  GL_SECRET
 
-if [[ -z "$GH_ID" && -z "$GOOG_ID" && -z "$GL_ID" ]]; then
-    echo "error: at least one provider is required" >&2
+# Checks the four OpenID Connect values by the rules identity applies at
+# startup, plus what identity.env can carry: systemd reads a quote in a
+# value as quoting and a backslash as an escape, so a value holding either
+# would reach identity changed. The values come in the environment, which
+# only this user can read, never as arguments. A refusal names variables
+# and never prints a value.
+check_oidc() {
+    python3 - <<'PYTHON'
+import os
+import re
+import sys
+import unicodedata
+from urllib.parse import urlsplit
+
+NAMES = ("OIDC_ISSUER", "OIDC_CLIENT_ID", "OIDC_CLIENT_SECRET", "OIDC_LABEL")
+
+
+def refuse(message):
+    print(f"error: {message}", file=sys.stderr)
+    sys.exit(1)
+
+
+values = {name: os.environ.get(name, "").strip() for name in NAMES}
+missing = [name for name in NAMES if not values[name]]
+if len(missing) == len(NAMES):
+    sys.exit(0)
+if missing:
+    refuse(
+        "OpenID Connect takes all four of OIDC_ISSUER, OIDC_CLIENT_ID,"
+        " OIDC_CLIENT_SECRET and OIDC_LABEL, or none; missing: " + ", ".join(missing)
+    )
+for name in NAMES:
+    if any(c in "\"'\\" for c in values[name]):
+        refuse(f"{name} must not contain a quote or a backslash, which identity.env cannot carry as typed")
+
+issuer = values["OIDC_ISSUER"]
+ISSUER_RULE = (
+    "OIDC_ISSUER must be an https URL of ASCII, at most 512 bytes, with a host"
+    " of letters, digits, dots and hyphens, an IPv4 address of four parts 0 to"
+    " 255, or a bracketed IPv6 address, and without whitespace, '@', query or"
+    " fragment"
+)
+if (
+    not issuer.isascii()
+    or len(issuer) > 512
+    or not issuer.startswith("https://")
+    or any(c.isspace() or ord(c) < 0x20 or ord(c) == 0x7F for c in issuer)
+    or "?" in issuer
+    or "#" in issuer
+    or "@" in issuer
+):
+    refuse(ISSUER_RULE)
+try:
+    parts = urlsplit(issuer)
+    parts.port
+except ValueError:
+    refuse(ISSUER_RULE)
+# urlsplit takes any character in a host; identity's URL parser refuses
+# most of them at startup, so only a plain name or an IPv6 literal passes.
+HOST = re.compile(r"(?:[A-Za-z0-9.-]+|\[[0-9A-Fa-f:.]+\])(?::[0-9]+)?")
+if not parts.hostname or not HOST.fullmatch(parts.netloc):
+    refuse(ISSUER_RULE)
+# A host whose last label is a number (all digits, or 0x and hex digits) is
+# an IPv4 address to identity's URL parser, which refuses it unless it reads
+# as one and rewrites octal, hex and short forms, so such a host must be
+# four decimal parts of 0 to 255, as written.
+NUMBER = re.compile(r"[0-9]+|0[xX][0-9A-Fa-f]*")
+OCTET = r"(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])"
+IPV4 = re.compile(rf"{OCTET}(?:\.{OCTET}){{3}}")
+if not parts.netloc.startswith("["):
+    labels = parts.hostname.split(".")
+    last = labels[-2] if labels[-1] == "" and len(labels) > 1 else labels[-1]
+    if NUMBER.fullmatch(last) and not IPV4.fullmatch(parts.hostname):
+        refuse(ISSUER_RULE)
+
+# Identity drops the zero-width characters and the bidi controls from names
+# it shows, for they hide or reorder text; a label holding one is refused.
+INVISIBLE = {0x200B, 0x200C, 0x200D, 0xFEFF, *range(0x202A, 0x202F), *range(0x2066, 0x206A)}
+label = values["OIDC_LABEL"]
+if not 1 <= len(label) <= 64 or any(
+    unicodedata.category(c) == "Cc" or ord(c) in INVISIBLE for c in label
+):
+    refuse("OIDC_LABEL must be 1 to 64 characters with no control or invisible character")
+PYTHON
+}
+
+# One OpenID Connect issuer per gateway. A rerun offers the replaced
+# file's values as the defaults, the secret too without showing it, so
+# Enter keeps the issuer as it is; '-' turns it off.
+REPLACED_OIDC_ISSUER=${REPLACED[OIDC_ISSUER]:-}
+REPLACED_OIDC_CLIENT_ID=${REPLACED[OIDC_CLIENT_ID]:-}
+REPLACED_OIDC_CLIENT_SECRET=${REPLACED[OIDC_CLIENT_SECRET]:-}
+REPLACED_OIDC_LABEL=${REPLACED[OIDC_LABEL]:-}
+TRUST_LINES=()
+for name in SSL_CERT_FILE SSL_CERT_DIR; do
+    [[ -z ${REPLACED[$name]:-} ]] || TRUST_LINES+=("$name=${REPLACED[$name]}")
+done
+echo
+echo "OpenID Connect signs in through one issuer you choose, such as your"
+echo "organization's single sign-on. You vouch for every email it marks verified."
+if [[ ${#TRUST_LINES[@]} -gt 0 ]]; then
+    echo "identity.env sets the CA bundle identity trusts, which this run keeps:"
+    printf '    %s\n' "${TRUST_LINES[@]}"
+fi
+OIDC_ISSUER="" OIDC_CLIENT_ID="" OIDC_CLIENT_SECRET="" OIDC_LABEL=""
+if [[ -n $REPLACED_OIDC_ISSUER ]]; then
+    echo "The configuration this run replaces signs in through the issuer offered below."
+    echo "Enter keeps each value, the secret included; '-' turns OpenID Connect off."
+    read -rp "OpenID Connect issuer URL [$REPLACED_OIDC_ISSUER]: " OIDC_ISSUER || true
+    OIDC_ISSUER=${OIDC_ISSUER:-$REPLACED_OIDC_ISSUER}
+else
+    read -rp "OpenID Connect issuer URL (empty to skip): " OIDC_ISSUER || true
+fi
+[[ $OIDC_ISSUER != - ]] || OIDC_ISSUER=""
+if [[ -n $OIDC_ISSUER ]]; then
+    if [[ -n $REPLACED_OIDC_CLIENT_ID ]]; then
+        read -rp "OpenID Connect client ID [$REPLACED_OIDC_CLIENT_ID]: " OIDC_CLIENT_ID || true
+    else
+        read -rp "OpenID Connect client ID: " OIDC_CLIENT_ID || true
+    fi
+    OIDC_CLIENT_ID=${OIDC_CLIENT_ID:-$REPLACED_OIDC_CLIENT_ID}
+    if [[ -n $REPLACED_OIDC_CLIENT_SECRET ]]; then
+        read -rsp "OpenID Connect client secret (Enter keeps the current one): " OIDC_CLIENT_SECRET || true
+    else
+        read -rsp "OpenID Connect client secret: " OIDC_CLIENT_SECRET || true
+    fi
+    echo
+    OIDC_CLIENT_SECRET=${OIDC_CLIENT_SECRET:-$REPLACED_OIDC_CLIENT_SECRET}
+    if [[ -n $REPLACED_OIDC_LABEL ]]; then
+        read -rp "Sign-in button label [$REPLACED_OIDC_LABEL]: " OIDC_LABEL || true
+    else
+        read -rp "Sign-in button label (e.g. Example SSO): " OIDC_LABEL || true
+    fi
+    OIDC_LABEL=${OIDC_LABEL:-$REPLACED_OIDC_LABEL}
+fi
+OIDC_ISSUER=$OIDC_ISSUER OIDC_CLIENT_ID=$OIDC_CLIENT_ID \
+OIDC_CLIENT_SECRET=$OIDC_CLIENT_SECRET OIDC_LABEL=$OIDC_LABEL \
+    check_oidc || exit 1
+
+if [[ -z "$GH_ID" && -z "$GOOG_ID" && -z "$GL_ID" && -z "$OIDC_ISSUER" ]]; then
+    echo "error: at least one provider is required (GitHub, Google, GitLab or OpenID Connect)" >&2
     exit 1
 fi
 
@@ -761,11 +912,28 @@ ${PROFILE_WIREGUARD_ENV}
 EOF
 )"
 
+emit_oidc_env() {
+    if [[ -n "$OIDC_ISSUER" ]]; then
+        printf 'OIDC_ISSUER=%s\nOIDC_CLIENT_ID=%s\nOIDC_CLIENT_SECRET=%s\nOIDC_LABEL=%s\n' \
+            "$OIDC_ISSUER" "$OIDC_CLIENT_ID" "$OIDC_CLIENT_SECRET" "$OIDC_LABEL"
+    fi
+}
+
+# Identity reads the system CA bundle, or the one these name in its place,
+# once at start, beside the Mozilla roots it carries.
+emit_trust_env() {
+    if [[ ${#TRUST_LINES[@]} -gt 0 ]]; then
+        printf '%s\n' "${TRUST_LINES[@]}"
+    fi
+}
+
 PROVIDER_ENV=$(
     {
         emit_provider_env GITHUB    "$GH_ID"   "$GH_SECRET"
         emit_provider_env GOOGLE    "$GOOG_ID" "$GOOG_SECRET"
         emit_provider_env GITLAB    "$GL_ID"   "$GL_SECRET"
+        emit_oidc_env
+        emit_trust_env
     }
 )
 
@@ -857,10 +1025,17 @@ EOF
 )"
 
 echo
-echo "Done. Verify each enabled OAuth app's Authorization callback URL is:"
+echo "Done. Verify each enabled OAuth app's Authorization callback URL (the"
+echo "OpenID Connect client's redirect URI) is:"
 [[ -n "$GH_ID"   ]] && echo "    ${ID_URL}/auth/github/callback"
 [[ -n "$GOOG_ID" ]] && echo "    ${ID_URL}/auth/google/callback"
 [[ -n "$GL_ID"   ]] && echo "    ${ID_URL}/auth/gitlab/callback"
+[[ -n "$OIDC_ISSUER" ]] && echo "    ${ID_URL}/auth/oidc/callback"
+if [[ -n "$OIDC_ISSUER" && ${#TRUST_LINES[@]} -eq 0 ]]; then
+    echo "For an issuer under a private CA, install the CA in the system store"
+    echo "(update-ca-certificates), or add SSL_CERT_FILE=<a PEM bundle holding it>"
+    echo "to identity.env, which a rerun keeps; then restart chan-gateway-identity."
+fi
 echo
 echo "DNS records and certificate names for these origins:"
 echo "    $(origin_host "$ID_URL") (identity public origin)"

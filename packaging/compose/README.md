@@ -19,7 +19,7 @@ Single-host self-hosted `chan-gateway` deployment backed by PostgreSQL 16 and Ca
 | `A` / `AAAA` | `p1.<domain>` | `<server-ip>` |
 | `A` / `AAAA` | `*.p1.<domain>` | `<server-ip>` |
 
-- One OAuth2 application (GitHub, Google, or GitLab) registered with callback URL `https://gw.<domain>/auth/<provider>/callback`.
+- One sign-in provider: an OAuth2 application (GitHub, Google, or GitLab) registered with callback URL `https://gw.<domain>/auth/<provider>/callback`, or a client at an OpenID Connect issuer you choose, registered with redirect URI `https://gw.<domain>/auth/oidc/callback` (see [OpenID Connect sign-in](#openid-connect-sign-in)).
 
 ## Quick start
 
@@ -28,7 +28,8 @@ From `packaging/compose/` inside a checkout of `chan`:
 ```sh
 cp .env.example .env
 # Edit .env: set CHAN_DOMAIN, ACME_EMAIL, an immutable CHAN_GATEWAY_VERSION
-# release tag, and at least one OAuth2 provider pair.
+# release tag, and at least one sign-in provider: an OAuth2 pair or the
+# four OIDC_ values.
 ./init.sh
 docker compose up -d
 ```
@@ -39,6 +40,31 @@ Watch startup progress and verify Caddy acquired certificates:
 docker compose ps
 docker compose logs -f caddy devserver-proxy
 ```
+
+## OpenID Connect sign-in
+
+Identity signs in through one OpenID Connect issuer of your choice, alone or beside the OAuth2 providers. Set the four values in `.env` together, then re-run `./init.sh`, which refuses a partial set, and apply the result to a running gateway with `docker compose up -d`:
+
+- `OIDC_ISSUER`: the issuer exactly as its discovery document states it (a trailing slash counts), an `https` URL.
+- `OIDC_CLIENT_ID` and `OIDC_CLIENT_SECRET`: the client registered at the issuer with redirect URI `https://gw.<domain>/auth/oidc/callback`. The client ID holds no whitespace, `$`, `#`, quotes, or backslashes. `init.sh` writes the secret single-quoted, which Compose reads as typed, so the secret may hold anything but a single quote and must not end with a backslash; single-quote it in `.env` too if it holds a `$`.
+- `OIDC_LABEL`: the sign-in button's text, 1 to 64 characters, without `$`, `#`, quotes, or backslashes, which Compose would read as syntax.
+
+`./test-init.sh`, beside `init.sh`, checks these rules without Docker: it runs a scratch copy of `init.sh` through each sign-in refusal and accept and needs only bash, openssl and python3. Gateway CI runs it on every run.
+
+Microsoft is not offered as a provider because its tenant admins can mint accounts whose verified email nobody outside the tenant can check. The issuer here is one you choose, so you vouch for every email it marks verified.
+
+Identity checks the issuer's certificate against the image's system CA bundle (Debian's `ca-certificates`) beside the Mozilla roots it carries, read once when the container starts. For an issuer under a private CA, mount a PEM file holding that CA into the identity container and point `SSL_CERT_FILE` at it in a `compose.override.yaml` beside `compose.yaml`, which Compose merges into every `docker compose` command run here:
+
+```yaml
+services:
+  identity:
+    volumes:
+      - ./issuer-ca.pem:/usr/local/share/ca-certificates/issuer-ca.pem:ro
+    environment:
+      SSL_CERT_FILE: /usr/local/share/ca-certificates/issuer-ca.pem
+```
+
+The file then replaces the system bundle, and public CAs still verify through the carried roots. The container runs as UID 10001, so the file must be readable by others (`chmod 0644 issuer-ca.pem`). Apply it, or a changed bundle, with `docker compose up -d --no-deps --force-recreate identity`.
 
 ## First sign-in and enrollment
 

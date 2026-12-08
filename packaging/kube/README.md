@@ -30,7 +30,7 @@ The manifests carry no WireGuard agent: it needs a proxy host's own kernel WireG
 | profile + identity -> Postgres app roles | distinct `DATABASE_URL`             | Secrets    |
 | public origins (`BASE_URL`, `DEVSERVER_*`) | (see config.yaml)                 | ConfigMap  |
 
-`secret.example.yaml` defines one Secret per workload plus a root or operator-only CLI Secret. Shared values are duplicated only across their intended endpoints: identity and profile share `PROFILE_AUTH_TOKEN`; identity and proxy share only `IDENTITY_INTERNAL_TOKEN`; the account caller receives only `IDENTITY_SESSION_INTERNAL_TOKEN` and `IDENTITY_ACCOUNT_ADMIN_TOKEN`; identity holds the private admission and entry signing keys while consumers receive only the matching public-key rings; control's three admin verifier rings are scope-specific and each caller receives only its singular current bearer; control's `DEVSERVER_PROXY_CREDENTIALS` contains the allowlisted token for each proxy id while each proxy receives only its own `DEVSERVER_PROXY_TOKEN`. Browser sessions are proxy-local opaque identifiers, so no session-signing secret crosses services. No identity or control bearer may be reused across scopes. The duplicated endpoint values must match or startup, handoff, or control authentication fails. identity refuses to start with no OAuth provider, so its Secret carries placeholder GitHub credentials for boot.
+`secret.example.yaml` defines one Secret per workload plus a root or operator-only CLI Secret. Shared values are duplicated only across their intended endpoints: identity and profile share `PROFILE_AUTH_TOKEN`; identity and proxy share only `IDENTITY_INTERNAL_TOKEN`; the account caller receives only `IDENTITY_SESSION_INTERNAL_TOKEN` and `IDENTITY_ACCOUNT_ADMIN_TOKEN`; identity holds the private admission and entry signing keys while consumers receive only the matching public-key rings; control's three admin verifier rings are scope-specific and each caller receives only its singular current bearer; control's `DEVSERVER_PROXY_CREDENTIALS` contains the allowlisted token for each proxy id while each proxy receives only its own `DEVSERVER_PROXY_TOKEN`. Browser sessions are proxy-local opaque identifiers, so no session-signing secret crosses services. No identity or control bearer may be reused across scopes. The duplicated endpoint values must match or startup, handoff, or control authentication fails. identity refuses to start with no sign-in provider. Its Secret lists the GitHub pair and the four OpenID Connect keys, which `identity.yaml` projects as optional: keep at least one provider and delete the keys of each one you do not use (see [OpenID Connect sign-in](#openid-connect-sign-in)).
 
 Admission signing-key rotation is overlap-first: set control's `DEVSERVER_ADMISSION_VERIFYING_KEYS` to `old;new`, switch identity's signer and local verifier to `new`, wait at least 330 seconds (the maximum lease TTL plus clock skew) and confirm old leases have drained, then set control to `new` only. The ring accepts at most two distinct keys; never switch the signer before the new verifier is live.
 
@@ -46,8 +46,34 @@ The services use HTTP and h2c inside the cluster. The cluster manifests are prod
 - If an in-cluster admin client is used, label its namespace and pod with `networking.chan.app/operator=true`. Only those two-sided labeled clients may reach identity internal `:7004`, profile `:7001`, and control admin `:7003` outside the application edges. Devserver-proxy also reaches identity `:7004` for token validation.
 - Confirm the cluster DNS pods use `k8s-app=kube-dns` in the `kube-system` namespace, or adapt the DNS selectors before apply.
 - Restrict who may set the edge and operator namespace/pod labels through cluster RBAC or admission policy.
+- If identity signs in through an OpenID Connect issuer on a private address, or on a port other than 443, uncomment the issuer rule at the end of the `chan-gateway-identity` policy and set the issuer's address block and port, or a namespace and pod selector for an issuer that runs in the cluster. The public HTTPS rule does not reach it.
 
-Identity (OAuth) and Caddy (ACME certificate issuance) may reach public IPv4 HTTPS (`:443`). Private, loopback, link-local, multicast, RFC 1918, and all IPv6 destinations remain denied. Use an egress gateway or CNI FQDN policy for provider-specific allowlisting where available; add a reviewed IPv6 egress rule if an OAuth provider or ACME CA cannot be reached over IPv4.
+Identity (OAuth and OpenID Connect) and Caddy (ACME certificate issuance) may reach public IPv4 HTTPS (`:443`). Private, loopback, link-local, multicast, RFC 1918, and all IPv6 destinations remain denied. Use an egress gateway or CNI FQDN policy for provider-specific allowlisting where available; add a reviewed IPv6 egress rule if an OAuth provider, the OpenID Connect issuer, or the ACME CA cannot be reached over IPv4.
+
+## OpenID Connect sign-in
+
+Identity signs in through one OpenID Connect issuer of your choice beside, or instead of, GitHub. Uncomment the four keys in the `chan-gateway-identity` Secret and set them together: `OIDC_ISSUER`, exactly as the issuer's discovery document states it (a trailing slash counts), `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET`, and `OIDC_LABEL`, the sign-in button's text of 1 to 64 characters. Register `https://<gw host>/auth/oidc/callback` as the client's redirect URI. Microsoft is not offered as a provider because its tenant admins can mint accounts whose verified email nobody outside the tenant can check; the issuer here is one you choose, so you vouch for every email it marks verified.
+
+Identity checks the issuer's certificate against the image's system CA bundle beside the Mozilla roots it carries, read once when the container starts. For an issuer under a private CA, put the CA certificate in a ConfigMap (it is not secret; a Secret works the same way), mount it into the identity container, and point `SSL_CERT_FILE` at it:
+
+```sh
+kubectl -n chan-gateway create configmap chan-gateway-issuer-ca --from-file=issuer-ca.pem=/path/to/issuer-ca.pem
+```
+
+```yaml
+# In identity.yaml, under the Deployment's pod template spec:
+      containers:
+        - name: identity
+          env:
+            - { name: SSL_CERT_FILE, value: /etc/chan-gateway/issuer-ca/issuer-ca.pem }
+          volumeMounts:
+            - { name: issuer-ca, mountPath: /etc/chan-gateway/issuer-ca, readOnly: true }
+      volumes:
+        - name: issuer-ca
+          configMap: { name: chan-gateway-issuer-ca }
+```
+
+The file then replaces the system bundle, and public CAs, GitHub's included, still verify through the carried roots. After changing the bundle, run `kubectl rollout restart deployment/chan-gateway-identity`.
 
 ## Making the images available to sdme
 
@@ -102,7 +128,11 @@ sudo sdme kube secret create gateway-secrets \
     --from-literal=DEVSERVER_PROXY_CREDENTIALS="p1=$proxy_token" \
     --from-literal=DEVSERVER_PROXY_TOKEN="$proxy_token" \
     --from-literal=GITHUB_CLIENT_ID=dev-placeholder \
-    --from-literal=GITHUB_CLIENT_SECRET=dev-placeholder
+    --from-literal=GITHUB_CLIENT_SECRET=dev-placeholder \
+    --from-literal=OIDC_ISSUER= \
+    --from-literal=OIDC_CLIENT_ID= \
+    --from-literal=OIDC_CLIENT_SECRET= \
+    --from-literal=OIDC_LABEL=
 
 sudo sdme kube apply -f packaging/kube/sdme/gateway-pod.yaml --base-fs <base>
 
@@ -140,7 +170,10 @@ The `upload-tester` container drives a real headless Chromium that POSTs a file 
 ## Apply to a real cluster
 
 ```sh
-cp packaging/kube/secret.example.yaml packaging/kube/secret.yaml   # replace every value; do not commit
+# Replace every REPLACE value, delete the keys of each sign-in provider
+# you do not use, and uncomment the OIDC_ keys to sign in through
+# OpenID Connect. Do not commit secret.yaml.
+cp packaging/kube/secret.example.yaml packaging/kube/secret.yaml
 
 # Pin the four service manifests and migration Job to the release you are deploying
 # ('latest' for the newest GA; see packaging/docker/README.md):

@@ -66,9 +66,10 @@ spec:
       ports:
         - { protocol: UDP, port: 53 }
         - { protocol: TCP, port: 53 }
-    # OAuth discovery and token endpoints use public HTTPS. Private and
-    # link-local destinations stay blocked; use an egress gateway for FQDN
-    # allowlisting when the cluster CNI supports it.
+    # Public IPv4 HTTPS, for the GitHub endpoints and an OpenID Connect
+    # issuer served from a public address on 443. Private
+    # and link-local destinations stay blocked; use an egress gateway for
+    # FQDN allowlisting when the cluster CNI supports it.
     - to:
         - ipBlock:
             cidr: 0.0.0.0/0
@@ -82,6 +83,16 @@ spec:
               - 224.0.0.0/4
       ports:
         - { protocol: TCP, port: 443 }
+    # An OpenID Connect issuer on a private address, or on a port other
+    # than 443, is outside the rule above. To allow exactly that issuer,
+    # uncomment this rule and set its address block and port. An issuer
+    # that runs in this cluster takes a namespaceSelector and podSelector
+    # in place of the ipBlock.
+    # - to:
+    #     - ipBlock:
+    #         cidr: 10.20.30.40/32
+    #   ports:
+    #     - { protocol: TCP, port: 8443 }
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy

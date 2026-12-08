@@ -1,7 +1,7 @@
 # identity-service: public OAuth2 sign-in at gw.<domain> on :7000 and a
 # internal token-validation/operator API on :7004. The public Service never exposes
 # the internal listener. Postgres-backed sessions are created by the migration
-# Job. Calls profile over HTTP. Refuses to start with no OAuth provider set.
+# Job. Calls profile over HTTP. Refuses to start with no sign-in provider set.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -74,10 +74,23 @@ spec:
               valueFrom: { secretKeyRef: { name: chan-gateway-identity, key: IDENTITY_ACCOUNT_ADMIN_TOKEN } }
             - name: DEVSERVER_IDENTITY_ADMIN_TOKEN
               valueFrom: { secretKeyRef: { name: chan-gateway-identity, key: DEVSERVER_IDENTITY_ADMIN_TOKEN } }
+            # Sign-in providers. Each key is optional, so the Secret carries
+            # only the providers in use: GitHub, OpenID Connect, or both.
+            # Identity refuses to start with neither, and with some but not
+            # all of the four OIDC_ keys. An issuer under a private CA also
+            # needs its CA mounted and SSL_CERT_FILE: see README.md.
             - name: GITHUB_CLIENT_ID
-              valueFrom: { secretKeyRef: { name: chan-gateway-identity, key: GITHUB_CLIENT_ID } }
+              valueFrom: { secretKeyRef: { name: chan-gateway-identity, key: GITHUB_CLIENT_ID, optional: true } }
             - name: GITHUB_CLIENT_SECRET
-              valueFrom: { secretKeyRef: { name: chan-gateway-identity, key: GITHUB_CLIENT_SECRET } }
+              valueFrom: { secretKeyRef: { name: chan-gateway-identity, key: GITHUB_CLIENT_SECRET, optional: true } }
+            - name: OIDC_ISSUER
+              valueFrom: { secretKeyRef: { name: chan-gateway-identity, key: OIDC_ISSUER, optional: true } }
+            - name: OIDC_CLIENT_ID
+              valueFrom: { secretKeyRef: { name: chan-gateway-identity, key: OIDC_CLIENT_ID, optional: true } }
+            - name: OIDC_CLIENT_SECRET
+              valueFrom: { secretKeyRef: { name: chan-gateway-identity, key: OIDC_CLIENT_SECRET, optional: true } }
+            - name: OIDC_LABEL
+              valueFrom: { secretKeyRef: { name: chan-gateway-identity, key: OIDC_LABEL, optional: true } }
           ports:
             - { name: public, containerPort: 7000 }
             - { name: internal, containerPort: 7004 }
