@@ -29,7 +29,7 @@ import {
   releaseDocSession, resetDocSyncForTests, type DocSession,
 } from "./docSync.svelte";
 import {
-  activeLayout, cancelPaneMode, clearRecentlyClosedTabsForTest, closeTab, commitPaneMode, conflictDialog,
+  activeLayout, cancelMissingFileCheck, cancelPaneMode, clearRecentlyClosedTabsForTest, closeTab, commitPaneMode, conflictDialog,
   dismissConflict, DOC_SAVE_SENTENCES, enterPaneMode, forceReloadFromDisk, isDirty, isDocSavePaused, isDocUnflushed,
   liveFileTabById, overwriteConflictedTab, overwriteDiskConflict, refreshTabFromDisk, registerPendingEditFlush,
   reconcileLayout, rekeyTabsForRename, reloadConflictedTab, reloadTabFromDisk, reorderTab, saveMissingTabHere, saveTab,
@@ -9778,3 +9778,204 @@ describe("a push refused by a session that let its file go", () => {
   });
 });
 
+
+describe("a file that goes while the page cannot hear the session that holds its tab", () => {
+  /// The files route's answers for the path: the file's text, or not found
+  /// once the file is gone. `loads` counts the reads that load the tab,
+  /// `probes` the ones that only ask whether the file is there.
+  function filesRoute(file: { gone: boolean }) {
+    const answer = () => {
+      if (file.gone) throw new ApiError(404, "not found: notes/a.md");
+      return { path: "notes/a.md", content: "helloY", mtime: 2, mtime_ns: "2000000000", writable: true };
+    };
+    const loads = vi.spyOn(api, "readStream").mockImplementation(async () => answer() as Awaited<ReturnType<typeof api.readStream>>);
+    const probes = vi.spyOn(api, "read").mockImplementation(async () => answer() as Awaited<ReturnType<typeof api.read>>);
+    vi.spyOn(api, "search").mockResolvedValue([]);
+    return { reads: () => loads.mock.calls.length + probes.mock.calls.length, loads: () => loads.mock.calls.length };
+  }
+  /// What a person sees: whether the tab is missing its file, its text, and
+  /// whether it reads saved.
+  const reads = () => ({ missing: writer().fileMissing !== null, tab: writer().content, unsaved: isDirty(writer()) });
+  /// Y typed, taken by the server and written, so the tab reads saved over
+  /// "helloY"; then the socket is lost.
+  async function savedThenLost(f: Fixture) {
+    await confirmed(f, "Y");
+    f.authority.flush(); await f.socket.drain(); await f.observerSocket.drain();
+    f.authority.lose(f.socket); f.socket.drop();
+    await micro();
+    expect({ state: writer().doc?.state, ...reads() }, "fixture: the tab reads saved while its session redials")
+      .toEqual({ state: "reconnecting", missing: false, tab: "helloY", unsaved: false });
+  }
+  /// The server answers the redial: it holds no session for the path and
+  /// finds no file there.
+  async function refused() {
+    const next = last();
+    next.open();
+    next.inbound.push({ type: "hello" }, { type: "error", reason: "attach-failed", message: "not found: notes/a.md" });
+    await next.drain();
+    next.drop();
+    await micro();
+  }
+
+  test("the watcher's removal heard while the session redials, then the redial refused: the removal is not dropped, and the tab is missing its file", async () => {
+    const f = await setup();
+    const file = { gone: false };
+    const route = filesRoute(file);
+    await savedThenLost(f);
+    // The server closed its session and the file was removed, neither heard.
+    file.gone = true;
+    scheduleMissingFileCheck("writer", "notes/a.md");
+    await vi.advanceTimersByTimeAsync(400);
+    const redialing = { state: writer().doc?.state, read: route.reads(), ...reads() };
+    await vi.advanceTimersByTimeAsync(200);
+    await refused();
+    await vi.advanceTimersByTimeAsync(400);
+    await micro();
+
+    expect({ redialing, ended: reads() }).toEqual({
+      redialing: { state: "reconnecting", read: 0, missing: false, tab: "helloY", unsaved: false },
+      ended: { missing: true, tab: "helloY", unsaved: false },
+    });
+  });
+
+  test("the watcher's removal heard while the session redials, and no redial answered: once the session is past its grace the files route is asked, and the tab is missing its file", async () => {
+    const f = await setup();
+    const file = { gone: false };
+    const route = filesRoute(file);
+    await savedThenLost(f);
+    file.gone = true;
+    scheduleMissingFileCheck("writer", "notes/a.md");
+    await vi.advanceTimersByTimeAsync(500);
+    const redialing = { state: writer().doc?.state, read: route.reads(), missing: writer().fileMissing !== null };
+    last().drop();
+    await vi.advanceTimersByTimeAsync(1000);
+    last().drop();
+    await vi.advanceTimersByTimeAsync(400);
+    await micro();
+
+    expect({ redialing, ended: reads() }).toEqual({
+      redialing: { state: "reconnecting", read: 0, missing: false },
+      ended: { missing: true, tab: "helloY", unsaved: false },
+    });
+  });
+
+  test("the watcher's removal heard while the session redials, and the session's own word on the redial: its removed marks the tab, and the files route is not asked", async () => {
+    const f = await setup();
+    const file = { gone: false };
+    const route = filesRoute(file);
+    await savedThenLost(f);
+    file.gone = true;
+    f.authority.deleted();
+    scheduleMissingFileCheck("writer", "notes/a.md");
+    await vi.advanceTimersByTimeAsync(500);
+    await redial(f);
+    await vi.advanceTimersByTimeAsync(400);
+    await micro();
+
+    expect({ ...reads(), read: route.reads() }).toEqual({ missing: true, tab: "helloY", unsaved: false, read: 0 });
+  });
+
+  test("the watcher's removal heard while the session redials, and a redial the server answers with the file's text: the tab is not missing, and the removal heard is forgotten", async () => {
+    const f = await setup();
+    const file = { gone: false };
+    const route = filesRoute(file);
+    await savedThenLost(f);
+    // Another program replaced the file: gone for a moment, then back.
+    scheduleMissingFileCheck("writer", "notes/a.md");
+    await vi.advanceTimersByTimeAsync(500);
+    await redial(f);
+    const answered = { state: writer().doc?.state, ...reads() };
+    // The session ends later, for another reason: nothing is read then.
+    releaseDocSession("writer", { immediate: true });
+    await vi.advanceTimersByTimeAsync(400);
+    await micro();
+
+    expect({ answered, ended: reads(), read: route.reads() }).toEqual({
+      answered: { state: "attached", missing: false, tab: "helloY", unsaved: false },
+      ended: { missing: false, tab: "helloY", unsaved: false }, read: 0,
+    });
+  });
+
+  test("the watcher's removal heard while the session redials, then its word that the file is back: nothing is asked when the redials fail", async () => {
+    const f = await setup();
+    const file = { gone: false };
+    const route = filesRoute(file);
+    await savedThenLost(f);
+    scheduleMissingFileCheck("writer", "notes/a.md");
+    cancelMissingFileCheck("writer");
+    await vi.advanceTimersByTimeAsync(500);
+    last().drop();
+    await vi.advanceTimersByTimeAsync(1000);
+    last().drop();
+    await vi.advanceTimersByTimeAsync(400);
+    await micro();
+
+    expect({ state: writer().doc?.state, ...reads(), read: route.reads() }).toEqual({
+      state: "degraded", missing: false, tab: "helloY", unsaved: false, read: 0,
+    });
+  });
+
+  test("the watcher's removal heard on an attached tab, then the server's closed frame with no removed: the tab is missing its file", async () => {
+    const f = await setup();
+    const file = { gone: false };
+    const route = filesRoute(file);
+    await confirmed(f, "Y");
+    f.authority.flush(); await f.socket.drain(); await f.observerSocket.drain();
+    file.gone = true;
+    scheduleMissingFileCheck("writer", "notes/a.md");
+    await vi.advanceTimersByTimeAsync(400);
+    const attached = { state: writer().doc?.state, read: route.reads(), missing: writer().fileMissing !== null };
+    f.authority.close("reset");
+    await f.socket.drain();
+    await vi.advanceTimersByTimeAsync(400);
+    await micro();
+
+    expect({ attached, ended: reads() }).toEqual({
+      attached: { state: "attached", read: 0, missing: false },
+      ended: { missing: true, tab: "helloY", unsaved: false },
+    });
+  });
+
+  test("a redial refused with no word from the watcher, the file gone: the files route is asked, and the tab is missing its file", async () => {
+    const f = await setup();
+    const file = { gone: false };
+    const route = filesRoute(file);
+    await savedThenLost(f);
+    file.gone = true;
+    await vi.advanceTimersByTimeAsync(500);
+    await refused();
+    await vi.advanceTimersByTimeAsync(400);
+    await micro();
+
+    expect({ ...reads(), state: writer().doc?.state ?? null, loads: route.loads() }).toEqual({
+      missing: true, tab: "helloY", unsaved: false, state: "degraded", loads: 0,
+    });
+  });
+
+  test("a redial refused with no word from the watcher, and a files route that fails another way: the tab is not marked missing", async () => {
+    const f = await setup();
+    await savedThenLost(f);
+    const probe = vi.spyOn(api, "read").mockRejectedValue(new ApiError(503, "the workspace is closing"));
+    await vi.advanceTimersByTimeAsync(500);
+    await refused();
+    await vi.advanceTimersByTimeAsync(400);
+    await micro();
+
+    expect({ ...reads(), probes: probe.mock.calls.length }).toEqual({ missing: false, tab: "helloY", unsaved: false, probes: 1 });
+  });
+
+  test("a redial refused with no word from the watcher, the file still there: the files route is asked once, nothing is loaded, and the tab keeps its text", async () => {
+    const f = await setup();
+    const file = { gone: false };
+    const route = filesRoute(file);
+    await savedThenLost(f);
+    await vi.advanceTimersByTimeAsync(500);
+    await refused();
+    await vi.advanceTimersByTimeAsync(400);
+    await micro();
+
+    expect({ ...reads(), state: writer().doc?.state ?? null, read: route.reads(), loads: route.loads() }).toEqual({
+      missing: false, tab: "helloY", unsaved: false, state: "degraded", read: 1, loads: 0,
+    });
+  });
+});

@@ -51,6 +51,7 @@ import { readStorageFlag } from "./storage";
 import { windowCaps } from "./windowCaps";
 import {
   liveFileTabById,
+  checkFileAfterRefusedAttach,
   isClassicSaveRunning,
   markTabFileMissing,
   clearUnresolvedLiveSave,
@@ -1283,6 +1284,8 @@ export class SceneSession {
         if (f.reason !== undefined && PERMANENT_ERROR_REASONS.has(f.reason)) {
           this.stopRetrying();
           this.degrade();
+          // An attach refused for good can be one that found no file.
+          if (f.reason === "attach-failed") checkFileAfterRefusedAttach(this.tabId, this.path);
         }
         // The server closes the socket after an error frame; transient
         // reasons recover through the reconnect + snapshot path.

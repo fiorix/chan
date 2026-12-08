@@ -7429,8 +7429,10 @@ export function isDocSavePaused(t: FileTab): boolean {
 /// callbacks (never effects); deduped so keystroke-scale frame traffic
 /// does not wake reactive consumers spuriously.
 export function setTabDocState(t: FileTab, doc: DocTabState | null): void {
+  const was = t.doc?.state;
   if (doc === null) {
     if (t.doc !== undefined) t.doc = undefined;
+    settleRemovalHeard(t, false);
     return;
   }
   if (t.doc && t.doc.state === doc.state && t.doc.peers === doc.peers &&
@@ -7438,6 +7440,7 @@ export function setTabDocState(t: FileTab, doc: DocTabState | null): void {
       t.doc.choiceReason === doc.choiceReason && t.doc.answerTimedOut === doc.answerTimedOut &&
       t.doc.saveUnconfirmedReason === doc.saveUnconfirmedReason) return;
   t.doc = doc;
+  settleRemovalHeard(t, was !== "attached" && doc.state === "attached");
 }
 
 /// Single source of truth for "send this tab's content to the
@@ -10130,13 +10133,42 @@ export function followPromotedDraft(source: string, destination: string): void {
 const pendingMissingChecks = new Map<string, ReturnType<typeof setTimeout>>();
 const MISSING_CHECK_DEBOUNCE_MS = 150;
 
+/// The watcher's removals heard while a live session held the tab, by tab
+/// id: the path each named. The session speaks for the path while the page
+/// can hear it, so the check waits. It is not dropped: a session that ends
+/// or loses its channel with no word of the file leaves nobody else to say
+/// the file is gone, and the tab would read saved over no file.
+const removalsHeard = new Map<string, string>();
+
+/// A tab's session changed state with a removal heard for the tab. One the
+/// server has answered since speaks for the path (its `removed`, its disk
+/// conflict, or a snapshot of the file that is there), and so does a tab
+/// already marked missing: the removal is forgotten. A session that no
+/// longer holds the tab (stopped, released, or past its reconnect grace)
+/// leaves the check to the files route, as for a tab with no session.
+function settleRemovalHeard(t: FileTab, answered: boolean): void {
+  const path = removalsHeard.get(t.id);
+  if (path === undefined) return;
+  if (answered || t.fileMissing) {
+    removalsHeard.delete(t.id);
+    return;
+  }
+  if (isDocAttached(t)) return;
+  removalsHeard.delete(t.id);
+  scheduleMissingFileCheck(t.id, path);
+}
+
 export function scheduleMissingFileCheck(tabId: string, path: string): void {
   // An attached tab's authority owns the path lifecycle: the session's
   // `removed` frame routes into the missing-file machinery directly, so
   // a watcher-driven probe would double-fire and race the reconciler's
-  // rename handling.
+  // rename handling. The removal is kept for the session's end
+  // (`settleRemovalHeard`).
   const attached = findFileTabById(tabId);
-  if (attached && isDocAttached(attached.tab)) return;
+  if (attached && isDocAttached(attached.tab)) {
+    removalsHeard.set(tabId, path);
+    return;
+  }
   const prior = pendingMissingChecks.get(tabId);
   if (prior !== undefined) clearTimeout(prior);
   const timer = setTimeout(() => {
@@ -10152,10 +10184,27 @@ export function scheduleMissingFileCheck(tabId: string, path: string): void {
 /// back; the check would resolve the same way but cancelling
 /// avoids the extra read.
 export function cancelMissingFileCheck(tabId: string): void {
+  removalsHeard.delete(tabId);
   const prior = pendingMissingChecks.get(tabId);
   if (prior === undefined) return;
   clearTimeout(prior);
   pendingMissingChecks.delete(tabId);
+}
+
+/// A live session's attach was refused for good. The refusal does not say
+/// why, and one reason is that the file is gone with no session left to say
+/// so: the files route is asked whether the file is there, and a tab whose
+/// file is not is marked missing. Nothing is loaded: a file that is there
+/// was refused for another reason, which a load would only meet again at the
+/// attach it leads to.
+export function checkFileAfterRefusedAttach(tabId: string, path: string): void {
+  const before = findFileTabById(tabId);
+  if (!before || before.tab.path !== path || before.tab.fileMissing || before.tab.loading) return;
+  void api.read(path).catch((e: unknown) => {
+    if (!isMissingFileError(e)) return;
+    const found = findFileTabById(tabId);
+    if (found && found.tab.path === path && !found.tab.fileMissing) markTabFileMissing(tabId);
+  });
 }
 
 async function resolveMissingFileCheck(

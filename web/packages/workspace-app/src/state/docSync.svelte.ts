@@ -87,6 +87,7 @@ import { readStorageFlag } from "./storage";
 import { windowCaps } from "./windowCaps";
 import {
   liveFileTabById,
+  checkFileAfterRefusedAttach,
   conflictDialog,
   dismissConflict,
   DOC_SAVE_SENTENCES,
@@ -2428,6 +2429,8 @@ export class DocSession {
         }
         if (permanent) {
           this.stop("degraded");
+          // An attach refused for good can be one that found no file.
+          if (f.reason === "attach-failed") checkFileAfterRefusedAttach(this.tabId, this.path);
         } else if (refused) {
           this.onSocketClosed();
         }

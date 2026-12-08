@@ -9,6 +9,7 @@
 
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { api, sessionWindowId } from "../api/client";
+import { ApiError } from "../api/errors";
 import { draftPath } from "../__tests__/drafts";
 import { setSocketFactory } from "../api/transport";
 import {
@@ -755,6 +756,36 @@ describe("the server's hello, the first frame of a scene socket", () => {
       warned: [["[chan] scene session error", "boards/b.excalidraw", "attach-failed", "no such file"]],
     });
     expect(acquireSceneSession(sceneTab())).not.toBeNull();
+  });
+
+  // The refusal does not say why, and one reason is that the file is gone
+  // with no session left to say so: the files route is asked.
+  test.each([[true, "gone"], [false, "still there"]] as const)("an attach refused for good with the file %s: the files route is asked once, and the tab is missing its file only where it is gone", async (gone, _what) => {
+    silence();
+    vi.useFakeTimers();
+    const seed = sceneTab();
+    resetLayout([seed]);
+    const tab = readTab(seed.id)!;
+    const session = acquireSceneSession(tab)!;
+    const sock = lastSocket();
+    const binding = new FakeBinding();
+    binding.session = session;
+    session.bindCanvas(binding);
+    sock.open();
+    hello(sock);
+    const probe = vi.spyOn(api, "read").mockImplementation(async () => {
+      if (gone) throw new ApiError(404, "not found: boards/b.excalidraw");
+      return { path: tab.path, content: SCENE_BUFFER, mtime: 1, mtime_ns: "1000000000", writable: true } as Awaited<ReturnType<typeof api.read>>;
+    });
+    const load = vi.spyOn(api, "readStream");
+    vi.spyOn(api, "search").mockResolvedValue([]);
+    sock.frame({ type: "error", message: "not found: boards/b.excalidraw", reason: "attach-failed" });
+    sock.drop();
+    await flushMicro();
+
+    expect({ missing: tab.fileMissing !== null, probes: probe.mock.calls.length, loads: load.mock.calls.length, scene: tab.content }).toEqual({
+      missing: gone, probes: 1, loads: 0, scene: SCENE_BUFFER,
+    });
   });
 });
 

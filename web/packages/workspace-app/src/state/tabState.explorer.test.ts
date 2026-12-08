@@ -18,7 +18,7 @@
 //   doubled    no text is in the server's document or the file twice by the
 //              page's hand;
 //   saved      a tab that reads saved, once every channel has gone quiet,
-//              shows text the file has held.
+//              shows text the file has held, and its file is there.
 //
 // The model server delivers nothing by itself. Its socket frames, its HTTP
 // answers and its watcher frames each wait in a queue of their own, and a
@@ -954,8 +954,8 @@ async function quiesce(): Promise<void> {
   await settle();
 }
 
-/// A tab that reads saved shows text the file has held, and its editor
-/// shows that text.
+/// A tab that reads saved shows text the file has held, its editor shows
+/// that text, and its file is there: a tab whose file is gone says so.
 function checkSaved(): void {
   const t = live();
   if (!t || paneMode.active) return;
@@ -968,6 +968,9 @@ function checkSaved(): void {
   // next save meets that file as the write conflict. What it must not do is
   // read saved over text the file never held.
   const editor = view()?.state.doc.toString();
+  if (!w.files.has(t.path)) {
+    return violate("saved", `the tab reads saved holding ${JSON.stringify(t.content)} over a file that is gone`);
+  }
   if (!w.history.some((text) => lf(text) === lf(t.content))) {
     return violate("saved", `the tab reads saved holding ${JSON.stringify(t.content)}, which the file never held; the file holds ${JSON.stringify(w.files.get(t.path)?.text ?? null)}`);
   }
@@ -1377,6 +1380,22 @@ const SCHEDULES: Record<string, readonly string[]> = {
     "dial wsAll type remove srvRead wsAll recreate watch",
     "dial wsAll type rename http srvRead dial revert revert",
   ],
+  "a file that goes while the page cannot hear the session that holds its tab leaves the tab missing it": [
+    "dial wsAll srvClosed remove drop",
+    "dial wsAll srvClosed remove watch drop",
+    "dial wsAll srvClosed remove watch wsAll",
+    "dial wsAll srvClosed remove wsAll watch",
+    "dial wsAll type srvRead wsAll flush wsAll srvClosed remove drop",
+    "dial wsAll drop remove watch t1 dial wsAll",
+    "dial wsAll drop remove t1 dial wsAll watch",
+    "dial wsAll drop reap remove watch t1 dial wsAll",
+    "dial wsAll remove watch wsAll",
+    "dial wsAll remove wsAll watch",
+    // The file renamed while the server held a peer's text it had not
+    // written, then removed at its new path before the tab's session there
+    // attached: the attach is refused, and the tab is missing its file.
+    "dial peer wsAll !rename http remove watch",
+  ],
   "a line typed above another while a push waited, sent as the difference of two texts, is not mapped under another writer's change to the line beside it": [
     "dial wsAll type remount typeAbove srvRead wsAll flush revert srvRead wsAll",
     "dial wsAll type remount typeAbove srvRead wsAll flush wsAll revert srvRead wsAll srvRead wsAll",
@@ -1413,15 +1432,8 @@ const SCHEDULES: Record<string, readonly string[]> = {
 
 /// Schedules that break a rule, each pinned as the open defect it is. An
 /// event written with a leading "!" is let through where the walks would
-/// hold it back.
-const OPEN: Record<string, string> = {
-  // The server took a peer's edit and had not written it when the file was
-  // renamed: the edit stays with the session at the old path, the file at
-  // the new one never holds it, and the tab that went with the file reads
-  // saved over it.
-  "a tab renamed while the server holds text its file lacks does not read saved over text the file never held":
-    "dial peer wsAll !rename http remove watch",
-};
+/// hold it back. None is pinned at present.
+const OPEN: Record<string, string> = {};
 
 describe.each(Object.entries(SCHEDULES))("%s", (_what, schedules) => {
   test.each(schedules)("%s", async (events) => {
@@ -1430,12 +1442,16 @@ describe.each(Object.entries(SCHEDULES))("%s", (_what, schedules) => {
   });
 });
 
-describe("open: schedules that break a rule", () => {
-  test.fails.each(Object.entries(OPEN))("%s: %s", async (_what, events) => {
-    const o = await replay(events.split(" "));
-    expect(o.violation).toBeNull();
+// A suite with no test in it is an error, so the suite is there only while
+// a schedule is pinned.
+if (Object.keys(OPEN).length > 0) {
+  describe("open: schedules that break a rule", () => {
+    test.fails.each(Object.entries(OPEN))("%s: %s", async (_what, events) => {
+      const o = await replay(events.split(" "));
+      expect(o.violation).toBeNull();
+    });
   });
-});
+}
 
 describe("bounded exploration breaks no rule", () => {
   test.each(SEEDS)("random walks, seed %i", async (seed) => {
