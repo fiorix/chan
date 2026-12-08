@@ -1460,6 +1460,50 @@ describe("an authority that holds no file, met at a socket's first snapshot", ()
   const EDITED = SCENE_BUFFER.replace('"elements":[]', '"elements":[{"id":"mine"}]');
   const edited = () => sceneTab({ content: EDITED });
 
+  // chan-server says removed at once after such a snapshot. An authority that
+  // has not said it within the bound let no file go: it holds a file whose
+  // time no token carries, and its snapshot is the socket's first.
+  test("a snapshot that names no file time and no removed within the bound: the board is handed nothing while the session waits, and that scene once the bound has passed", async () => {
+    vi.useFakeTimers();
+    const [tab] = installTabs([sceneTab()]);
+    const { sock, binding } = greeted(tab);
+    sock.frame(letGo());
+    await vi.advanceTimersByTimeAsync(SCENE_FLUSH_TIMEOUT_MS - 1);
+    const waiting = { handed: handed(binding), state: tab.doc?.state, missing: tab.fileMissing !== null };
+    await vi.advanceTimersByTimeAsync(2);
+
+    expect({ waiting, handed: handed(binding), state: tab.doc?.state, missing: tab.fileMissing !== null }).toEqual({
+      waiting: { handed: [], state: "connecting", missing: false }, handed: [["let-go"]], state: "attached", missing: false,
+    });
+  });
+
+  test("a board that holds an element of its own, a snapshot that names no file time and no removed within the bound: the element is pushed once the bound has passed", async () => {
+    vi.useFakeTimers();
+    const [tab] = installTabs([edited()]);
+    const { sock, binding } = greeted(tab, [elem("mine", 2)]);
+    sock.frame(letGo());
+    await vi.advanceTimersByTimeAsync(SCENE_FLUSH_TIMEOUT_MS - 1);
+    const waiting = { handed: handed(binding), pushes: sock.frames("push").length };
+    await vi.advanceTimersByTimeAsync(2);
+
+    expect({ waiting, pushes: sock.frames("push").length, state: tab.doc?.state }).toEqual({
+      waiting: { handed: [], pushes: 0 }, pushes: 1, state: "attached",
+    });
+  });
+
+  // A guard: the removed that comes within the bound ends the wait, and the
+  // snapshot kept for it is handed to nobody afterwards.
+  test("a snapshot that names no file time, then removed: nothing is handed to the board once the bound has passed", async () => {
+    vi.useFakeTimers();
+    const [tab] = installTabs([sceneTab()]);
+    const { sock, binding } = greeted(tab);
+    sock.frame(letGo());
+    sock.frame({ type: "removed" });
+    await vi.advanceTimersByTimeAsync(SCENE_FLUSH_TIMEOUT_MS + 1);
+
+    expect({ handed: handed(binding), missing: tab.fileMissing !== null }).toEqual({ handed: [], missing: true });
+  });
+
   test("a drawing that holds an element of its own: the board is handed nothing of the scene the session let go and pushes nothing, a stroke made meanwhile is not taken, and the removed that follows leaves the tab missing its file and unsaved, the element still the board's, with no push in doubt", () => {
     const [tab] = installTabs([edited()]);
     const { session, sock, binding } = greeted(tab, [elem("mine", 2)]);

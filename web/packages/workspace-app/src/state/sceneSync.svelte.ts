@@ -423,6 +423,11 @@ export class SceneSession {
   /// as never accepted, and a replay could hand the canvas a push a drop
   /// discarded. Both wait for it.
   private snapshotSocket: WebSocket | null = null;
+  /// A socket's first snapshot from an authority that names no file time,
+  /// kept while the session waits for the `removed` that follows such a
+  /// snapshot, and the bound on that wait (`onSnapshot`).
+  private noFileSnapshot: Extract<ServerFrame, { type: "snapshot" }> | null = null;
+  private noFileTimer: ReturnType<typeof setTimeout> | null = null;
   private get haveSnapshot(): boolean {
     return this.ws !== null && this.snapshotSocket === this.ws;
   }
@@ -1090,6 +1095,7 @@ export class SceneSession {
   /// the person's way to write it again. A push whose socket was lost before
   /// this one is answered by nothing heard here, and stays in doubt.
   private fileWent(): void {
+    this.endNoFileWait();
     if (this.pushInFlight) this.clearPushInFlight("settled");
     this.tab.savedMtimeNs = null;
     this.tab.savedMtime = null;
@@ -1199,7 +1205,16 @@ export class SceneSession {
     this.reconnectTimer = setTimeout(() => this.dial(), delay);
   }
 
+  /// End the wait for the `removed` of an authority whose snapshot names no
+  /// file time, with the snapshot kept for it.
+  private endNoFileWait(): void {
+    if (this.noFileTimer !== null) clearTimeout(this.noFileTimer);
+    this.noFileTimer = null;
+    this.noFileSnapshot = null;
+  }
+
   private closeSocket(): void {
+    this.endNoFileWait();
     const w = this.ws;
     this.ws = null;
     if (!w) return;
@@ -1334,8 +1349,25 @@ export class SceneSession {
     // is replayed to a board and nothing is pushed, a stroke made meanwhile
     // included. The `removed` that follows marks the tab missing, where Save
     // here is the person's choice to write the file again, and a later
-    // snapshot is taken as the socket's first.
-    if (!later && holdsNoFile(f)) return;
+    // snapshot is taken as the socket's first. chan-server says `removed` at
+    // once, so the wait for it is bounded as a dead channel's is: an
+    // authority that has not said it by then let no file go (it holds one
+    // whose time no token carries), and this snapshot is taken as the
+    // socket's first then.
+    if (!later && holdsNoFile(f) && this.noFileSnapshot !== f) {
+      // Kept for the bound below: an authority that has said no `removed` by
+      // then let no file go, and its snapshot is the socket's first.
+      this.endNoFileWait();
+      this.noFileSnapshot = f;
+      const socket = this.ws;
+      this.noFileTimer = setTimeout(() => {
+        this.noFileTimer = null;
+        if (this.ws === socket && this.noFileSnapshot === f) this.onSnapshot(f);
+        this.noFileSnapshot = null;
+      }, SCENE_FLUSH_TIMEOUT_MS);
+      return;
+    }
+    this.endNoFileWait();
     this.shadowElements = new Map();
     for (const el of f.elements) this.foldIntoShadow(el);
     this.shadowAppState = f.appState;

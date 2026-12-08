@@ -9597,6 +9597,70 @@ describe("a session that let its file go, met by a tab that holds an edit of its
     });
   });
 
+  // chan-server says removed at once. A session that names no file time and
+  // has not said it within the bound let no file go: it holds a file whose
+  // time no token carries.
+  test("the text with no file time and no removed after it: nothing is pushed within the bound and a save asked for meanwhile is held; past the bound the edit is pushed as the tab's own, and the save is answered", async () => {
+    const f = await editMeetsLetGoText();
+    f.socket.deliver(); await micro();
+    f.socket.deliver(); await micro();
+    f.socket.inbound.length = 0;
+    f.authority.gone = false;
+    const saving = saveTab(writer());
+    await vi.advanceTimersByTimeAsync(DOC_FLUSH_TIMEOUT_MS - 1);
+    const waiting = { pushes: f.socket.pushes().length, line: writer().saveError ?? null, held: isDocSavePaused(writer()),
+      state: writer().doc?.state, missing: writer().fileMissing !== null };
+    await vi.advanceTimersByTimeAsync(2);
+    await micro();
+    const judged = f.socket.pushes().length;
+    await f.authority.settle();
+    await vi.advanceTimersByTimeAsync(DOC_FLUSH_TIMEOUT_MS + SETTLE_MS);
+    await saving;
+
+    expect({ waiting, judged, server: f.authority.text.toString(), disk: f.authority.disk, tab: writer().content,
+      unsaved: isDirty(writer()), line: writer().saveError ?? null, state: writer().doc?.state }).toEqual({
+      waiting: { pushes: 0, line: SENTENCES.waitingForEditor, held: true, state: "connecting", missing: false },
+      judged: 1, server: "helloZ", disk: "helloZ", tab: "helloZ", unsaved: false, line: null, state: "attached",
+    });
+  });
+
+  // A guard: the removed that comes within the bound still marks the tab,
+  // and nothing is pushed once the bound has passed.
+  test("the text with no file time, then removed within the bound: nothing is pushed once the bound has passed", async () => {
+    const f = await editMeetsLetGoText();
+    await f.socket.drain();
+    if (writer().fileMissing !== null) releaseDocSession("writer", { immediate: true });
+    await vi.advanceTimersByTimeAsync(DOC_FLUSH_TIMEOUT_MS + SETTLE_MS);
+
+    expect({ pushes: f.socket.pushes().length, missing: writer().fileMissing !== null, tab: writer().content }).toEqual({
+      pushes: 0, missing: true, tab: "helloZ",
+    });
+  });
+
+  test("a clean tab whose text is not the text with no file time, and no removed after it: past the bound it takes the server's text, as a clean tab does", async () => {
+    resetLayout([fileTab({ id: "writer", mode: "source", content: "older", saved: "older", savedMtimeNs: "1000000000" })]);
+    const authority = new Authority("hello");
+    server = authority;
+    authority.deleted();
+    const session = acquireDocSession(writer())!;
+    const socket = last();
+    const view = mount(writer(), session);
+    await micro();
+    authority.attach(socket);
+    socket.deliver(); await micro();
+    socket.deliver(); await micro();
+    socket.inbound.length = 0;
+    authority.gone = false;
+    await vi.advanceTimersByTimeAsync(DOC_FLUSH_TIMEOUT_MS - 1);
+    const waiting = { tab: writer().content, editor: text(view) };
+    await vi.advanceTimersByTimeAsync(2);
+    await micro();
+
+    expect({ waiting, tab: writer().content, editor: text(view), pushes: socket.pushes().length, unsaved: isDirty(writer()) }).toEqual({
+      waiting: { tab: "older", editor: "older" }, tab: "hello", editor: "hello", pushes: 0, unsaved: false,
+    });
+  });
+
   test("the let-go text with no file time, then a snapshot that names the file: the edit is judged against that snapshot and pushed as the tab's own", async () => {
     const f = await editMeetsLetGoText();
     f.socket.deliver(); await micro();

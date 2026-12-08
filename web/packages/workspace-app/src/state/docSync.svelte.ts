@@ -750,6 +750,13 @@ export class DocSession {
   /// either: the end marks the tab unsaved (`settleMarkAtEnd`), and the
   /// session at the tab's next path judges its first snapshot from that.
   private leavingPath = false;
+  /// The bound on the wait a first attach keeps for the `removed` of a server
+  /// object that names no file time (`rejudgeFirstAttach`), and whether that
+  /// bound has passed for the snapshot the session holds. A session that
+  /// names no file time and never says `removed` holds a file all the same:
+  /// past the bound its snapshot is judged as any other.
+  private noFileTimer: ReturnType<typeof setTimeout> | null = null;
+  private noFileWaited = false;
 
   private cursors = new Map<number, PeerCursor>();
   private cursorTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1191,6 +1198,7 @@ export class DocSession {
     const standing = this.standingReason();
     if (!this.ended) this.settleMarkAtEnd();
     this.ended = true;
+    this.endNoFileWait();
     this.endFirstAttachChoice();
     this.closeSocket();
     // An editor still bound takes nothing more from this session: a change
@@ -1497,7 +1505,10 @@ export class DocSession {
   /// and a server of the previous release takes it and writes the file
   /// again, which nobody chose over the deletion. So either tab
   /// keeps its text, saved text and tokens and the session attaches nothing
-  /// and sends nothing; the `removed` that follows marks the tab missing,
+  /// and sends nothing, for the bound `awaitRemoved` keeps: a server object
+  /// that has said no `removed` by then let no file go, and the tab's text is
+  /// judged against its snapshot as against any other. Within the bound
+  /// the `removed` that follows marks the tab missing,
   /// where Save here is the person's choice to write the file again, and a
   /// later snapshot is judged afresh.
   private rejudgeFirstAttach(discardViewInput = false): "adopt" | "pending" | "hold" | "wait" {
@@ -1527,7 +1538,10 @@ export class DocSession {
       if (enteringHold) showFirstAttachConflict(this.tab);
       return "hold";
     }
-    if (buffer !== authority && this.holdsNoFile()) return "wait";
+    if (buffer !== authority && this.holdsNoFile() && !this.noFileWaited) {
+      this.awaitRemoved();
+      return "wait";
+    }
     this.firstAttachUnknownPush = false;
     this.savedTextInDoubt = false;
     this.endFirstAttachChoice();
@@ -2239,6 +2253,31 @@ export class DocSession {
     this.removedTimer = null;
   }
 
+  /// Wait for the `removed` a server object that names no file time says
+  /// after its answer, for the bound a dead channel is given and no longer.
+  /// chan-server says it at once, so a session that has not said it by then
+  /// let no file go: it holds one whose time no token carries. The tab's
+  /// text is then judged against its snapshot as at any first attach, and a
+  /// save held meanwhile goes on from there.
+  private awaitRemoved(): void {
+    if (this.noFileTimer !== null) return;
+    this.noFileTimer = setTimeout(() => {
+      this.noFileTimer = null;
+      this.noFileWaited = true;
+      this.tryAttach();
+      this.mirror();
+      this.checkFlushWaiters();
+    }, DOC_FLUSH_TIMEOUT_MS);
+  }
+
+  /// The wait above ends with the snapshot it was for: a later snapshot is
+  /// judged afresh, and a session that ends waits for nothing.
+  private endNoFileWait(): void {
+    if (this.noFileTimer !== null) clearTimeout(this.noFileTimer);
+    this.noFileTimer = null;
+    this.noFileWaited = false;
+  }
+
   /// A `removed` heard while a push is in doubt on its socket. chan-server
   /// answers frames in order, so that push reached the session after it let
   /// its file go, and the server's next word on this socket is the push's
@@ -2479,6 +2518,7 @@ export class DocSession {
     const sameSocket = this.ws !== null && this.snapshotSocket === this.ws;
     const pushOwnedByThisSocket = this.ws !== null && this.pushSocket === this.ws;
     const epoch = typeof f.epoch === "string" ? f.epoch : null;
+    this.endNoFileWait();
     // Whether this snapshot comes from another server session object than
     // the versions it is about to be compared with: the shadow's on a
     // redial, the tab's on a session's first snapshot. Every number kept
