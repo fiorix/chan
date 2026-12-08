@@ -1189,7 +1189,6 @@ impl DocSession {
                 disk_version: disk_hash,
                 authority_version: version,
                 disk_mtime_ns,
-                disk_content: disk_text.clone(),
                 pending: None,
             }),
             RecoveryState::Conflicted { conflict } => {
@@ -1224,7 +1223,6 @@ impl DocSession {
                         disk_version: disk_hash,
                         authority_version: version,
                         disk_mtime_ns,
-                        disk_content: disk_text.clone(),
                         pending: None,
                     })
                 }
@@ -2145,17 +2143,12 @@ impl DocSession {
                 st.clear_flush_failures();
             }
             None => {
-                DocSession::enter_conflict_locked(st, disk_hash, stat.mtime_ns, disk_text);
+                DocSession::enter_conflict_locked(st, disk_hash, stat.mtime_ns);
             }
         }
     }
 
-    fn enter_conflict_locked(
-        st: &mut DocState,
-        disk_version: u64,
-        disk_mtime_ns: Option<i64>,
-        disk_content: String,
-    ) {
+    fn enter_conflict_locked(st: &mut DocState, disk_version: u64, disk_mtime_ns: Option<i64>) {
         let baseline_version = st.baseline.content_hash;
         // The time of the disk side held where this enters the conflict the
         // session holds again, over the same side.
@@ -2180,7 +2173,6 @@ impl DocSession {
             disk_version,
             authority_version,
             disk_mtime_ns,
-            disk_content,
             pending: None,
         }));
         st.flush_now = false;
@@ -2339,12 +2331,7 @@ impl DocSession {
     fn mark_removed(&self) {
         let mut st = self.lock_state();
         if st.session_state.is_dirty() {
-            Self::enter_conflict_locked(
-                &mut st,
-                content_hash(REMOVED_DISK_MARKER),
-                None,
-                String::new(),
-            );
+            Self::enter_conflict_locked(&mut st, content_hash(REMOVED_DISK_MARKER), None);
             return;
         }
         Self::removed_locked(&mut st);
@@ -4622,7 +4609,6 @@ async fn reconcile_session_locked(
                     &mut st,
                     unreadable_disk_hash(&stat, &e),
                     stat.mtime_ns,
-                    String::new(),
                 );
                 return io;
             }
@@ -4837,7 +4823,7 @@ fn reconcile_conflicted_locked(
     // side so a resolve adopts what is really there. Fans the conflict
     // frame itself (the disk hash changed, so this is never a silent
     // re-entry).
-    DocSession::enter_conflict_locked(st, hash, disk_stat.mtime_ns, disk_text);
+    DocSession::enter_conflict_locked(st, hash, disk_stat.mtime_ns);
 }
 
 /// What a session task found in the workspace cell without waiting for it.
@@ -5747,7 +5733,7 @@ mod tests {
             assert_eq!(conflict.disk_version, content_hash(&disk));
             assert_eq!(conflict.authority_version, st.version);
             assert_eq!(conflict.disk_mtime_ns, stat.mtime_ns);
-            assert_eq!(conflict.disk_content, disk);
+            assert_eq!(conflict.disk_version, content_hash(&disk));
             assert_eq!(st.baseline.content, "base");
             assert_eq!(st.baseline.mtime_ns, st.flushed_mtime_ns);
             assert_eq!(st.baseline.authority_version, 0);
@@ -6644,7 +6630,10 @@ mod tests {
             panic!("a merge past the budget must ask, not merge");
         };
         assert!(st.text == local, "the authority is not kept");
-        assert!(conflict.disk_content == disk, "the disk text is not kept");
+        assert!(
+            conflict.disk_version == content_hash(&disk),
+            "the disk text is not kept"
+        );
     }
 
     #[tokio::test]
@@ -6783,7 +6772,7 @@ mod tests {
             assert_eq!(conflict.baseline_version, content_hash(baseline));
             assert_eq!(conflict.disk_version, content_hash(disk));
             assert_eq!(conflict.authority_version, st.version);
-            assert_eq!(conflict.disk_content, disk);
+            assert_eq!(conflict.disk_version, content_hash(disk));
         }
         // No silent winner, but a loud announcement: every attachment
         // hears the conflict the moment it latches.
@@ -6851,7 +6840,8 @@ mod tests {
                 panic!("still conflicted while parked");
             };
             assert_eq!(
-                conflict.disk_content, disk_one,
+                conflict.disk_version,
+                content_hash(disk_one),
                 "an uncorroborated observation must not swap the retained side"
             );
         }
@@ -6862,7 +6852,7 @@ mod tests {
             let SessionState::Conflicted(conflict) = &st.session_state else {
                 panic!("still divergent, still conflicted");
             };
-            assert_eq!(conflict.disk_content, disk_two);
+            assert_eq!(conflict.disk_version, content_hash(disk_two));
             assert_eq!(st.text, local);
             assert_eq!(st.baseline.content, baseline);
         }
@@ -7032,7 +7022,11 @@ mod tests {
             let SessionState::Conflicted(conflict) = &st.session_state else {
                 panic!("uncorroborated absence keeps the conflict");
             };
-            assert_eq!(conflict.disk_content, disk, "retained side not yet swapped");
+            assert_eq!(
+                conflict.disk_version,
+                content_hash(disk),
+                "retained side not yet swapped"
+            );
         }
         backdate_conflict_observation(ha.session());
         fx.registry.reconcile_pending(&fx.workspace).await;
@@ -7042,7 +7036,6 @@ mod tests {
                 panic!("delete versus edit stays a retained conflict");
             };
             assert_eq!(conflict.disk_version, content_hash(REMOVED_DISK_MARKER));
-            assert!(conflict.disk_content.is_empty());
             assert_eq!(st.text, local, "authority untouched");
         }
     }
@@ -7265,7 +7258,6 @@ mod tests {
             assert_eq!(conflict.baseline_version, content_hash("base"));
             assert_eq!(conflict.authority_version, st.version);
             assert_eq!(conflict.disk_mtime_ns, None);
-            assert!(conflict.disk_content.is_empty());
         }
         let frames = drain(&mut rx);
         assert_eq!(
@@ -7314,7 +7306,6 @@ mod tests {
             assert_eq!(st.text, "authority");
             assert_eq!(st.baseline.content, "authority");
             assert_ne!(conflict.disk_version, content_hash(""));
-            assert!(conflict.disk_content.is_empty());
         }
         let frames = drain(&mut rx);
         assert_eq!(frames.len(), 1);
@@ -8182,7 +8173,7 @@ mod tests {
             assert_eq!(conflict.baseline_version, content_hash(&intermediate));
             assert_eq!(conflict.disk_version, content_hash(disk));
             assert_eq!(conflict.authority_version, st.version);
-            assert_eq!(conflict.disk_content, disk);
+            assert_eq!(conflict.disk_version, content_hash(disk));
         }
         let frames = drain(&mut rxa);
         assert_eq!(frames.len(), 1, "the conflict transition fans once");
@@ -9608,7 +9599,7 @@ mod tests {
         let SessionState::Conflicted(conflict) = &st.session_state else {
             panic!("corroborated divergence must enter Conflicted");
         };
-        assert_eq!(conflict.disk_content, "external");
+        assert_eq!(conflict.disk_version, content_hash("external"));
         drop(st);
         let frames = drain(&mut rxa);
         assert_eq!(frames.len(), 1, "no actor silently wins; the conflict fans");

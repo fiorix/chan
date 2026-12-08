@@ -158,7 +158,6 @@ pub(crate) struct SessionConflict {
     pub(crate) disk_version: u64,
     pub(crate) authority_version: u64,
     pub(crate) disk_mtime_ns: Option<i64>,
-    pub(crate) disk_content: String,
     /// An uncorroborated disk observation diverging from the retained
     /// disk side. The retained side refreshes only after the
     /// observation holds unchanged for the corroboration window,
@@ -826,7 +825,6 @@ pub(crate) mod characterization {
         pub disk_version: u64,
         pub authority_version: u64,
         pub disk_mtime_ns: Option<i64>,
-        pub disk_content: String,
     }
 
     #[derive(Debug, PartialEq, Eq)]
@@ -875,7 +873,6 @@ pub(crate) mod characterization {
             disk_version: 22,
             authority_version: 33,
             disk_mtime_ns: Some(55),
-            disk_content: "disk".into(),
             pending: None,
         });
         state.mark_dirty(44);
@@ -890,7 +887,6 @@ pub(crate) mod characterization {
             disk_version: conflict.disk_version,
             authority_version: conflict.authority_version,
             disk_mtime_ns: conflict.disk_mtime_ns,
-            disk_content: conflict.disk_content,
         };
 
         let mut removed = SessionState::Removed;
@@ -1013,7 +1009,6 @@ mod tests {
                     disk_version: 22,
                     authority_version: 44,
                     disk_mtime_ns: Some(55),
-                    disk_content: "disk".into(),
                 },
                 removed_survives_flush_clear: true,
             }

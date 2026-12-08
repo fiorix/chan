@@ -747,7 +747,6 @@ impl SceneSession {
                 disk_version: disk_hash,
                 authority_version: version,
                 disk_mtime_ns,
-                disk_content: disk_text.clone(),
                 pending: None,
             }),
             RecoveryState::Conflicted { conflict } => {
@@ -782,7 +781,6 @@ impl SceneSession {
                         disk_version: disk_hash,
                         authority_version: version,
                         disk_mtime_ns,
-                        disk_content: disk_text.clone(),
                         pending: None,
                     })
                 }
@@ -1403,23 +1401,18 @@ impl SceneSession {
                 st.clear_flush_failures();
             }
             MergeOutcome::Conflict => {
-                Self::enter_conflict_locked(st, disk_hash, stat.mtime_ns, disk_text);
+                Self::enter_conflict_locked(st, disk_hash, stat.mtime_ns);
             }
         }
     }
 
-    /// Hold a conflict over the disk side `disk_content` (its hash
-    /// `disk_version`, its file time `disk_mtime_ns`). A session that
+    /// Hold a conflict over the disk side whose hash is `disk_version` and
+    /// whose file time is `disk_mtime_ns`. A session that
     /// already held a conflict tells every page the side it holds now when
     /// that side changes, its bytes or its time: an overwrite names the time
     /// its page was told. A conflict's start is told by the snapshot's
     /// `conflicted`, not here.
-    fn enter_conflict_locked(
-        st: &mut SceneState,
-        disk_version: u64,
-        disk_mtime_ns: Option<i64>,
-        disk_content: String,
-    ) {
+    fn enter_conflict_locked(st: &mut SceneState, disk_version: u64, disk_mtime_ns: Option<i64>) {
         let baseline_version = st.baseline.content_hash;
         let (id, tells_pages) = match &st.session_state {
             SessionState::Conflicted(conflict)
@@ -1440,7 +1433,6 @@ impl SceneSession {
             disk_version,
             authority_version,
             disk_mtime_ns,
-            disk_content,
             pending: None,
         }));
         st.flush_now = false;
@@ -1521,12 +1513,7 @@ impl SceneSession {
     fn mark_removed(&self) {
         let mut st = self.lock_state();
         if st.session_state.is_dirty() {
-            Self::enter_conflict_locked(
-                &mut st,
-                content_hash(REMOVED_DISK_MARKER),
-                None,
-                String::new(),
-            );
+            Self::enter_conflict_locked(&mut st, content_hash(REMOVED_DISK_MARKER), None);
             return;
         }
         Self::removed_locked(&mut st);
@@ -3280,7 +3267,6 @@ async fn reconcile_session_locked(session: &Arc<SceneSession>, workspace: &Arc<W
                     &mut st,
                     unreadable_disk_hash(&stat, &e),
                     stat.mtime_ns,
-                    String::new(),
                 );
                 return;
             }
@@ -3293,7 +3279,7 @@ async fn reconcile_session_locked(session: &Arc<SceneSession>, workspace: &Arc<W
         // its token predates the conflict, and the disk side it holds must
         // track the file.
         if matches!(st.session_state, SessionState::Conflicted(_)) {
-            reconcile_conflicted_locked(&mut st, disk_text, &disk_stat, hash);
+            reconcile_conflicted_locked(&mut st, &disk_stat, hash);
             return;
         }
         // A matching token settles the event as our own flush echo,
@@ -3418,12 +3404,7 @@ async fn reconcile_session_locked(session: &Arc<SceneSession>, workspace: &Arc<W
 /// resolve to. Every change of the side tells the pages. Unlike a document's,
 /// a drawing's conflict does not end when the file comes to hold one of its
 /// sides: only a resolution or a close ends it.
-fn reconcile_conflicted_locked(
-    st: &mut SceneState,
-    disk_text: String,
-    disk_stat: &FileStat,
-    hash: u64,
-) {
+fn reconcile_conflicted_locked(st: &mut SceneState, disk_stat: &FileStat, hash: u64) {
     let held = match &st.session_state {
         SessionState::Conflicted(conflict) => conflict.disk_version,
         _ => return,
@@ -3460,7 +3441,7 @@ fn reconcile_conflicted_locked(
         }
         return;
     }
-    SceneSession::enter_conflict_locked(st, hash, disk_stat.mtime_ns, disk_text);
+    SceneSession::enter_conflict_locked(st, hash, disk_stat.mtime_ns);
 }
 
 /// The background flusher: debounced dirty-session writes, detach
@@ -4164,7 +4145,7 @@ mod tests {
             assert_eq!(conflict.disk_version, content_hash(&disk));
             assert_eq!(conflict.authority_version, st.version);
             assert_eq!(conflict.disk_mtime_ns, stat.mtime_ns);
-            assert_eq!(conflict.disk_content, disk);
+            assert_eq!(conflict.disk_version, content_hash(&disk));
             assert_eq!(
                 st.baseline.content,
                 Scene::parse(&seed).unwrap().serialize_file()
@@ -4279,7 +4260,7 @@ mod tests {
             assert_eq!(conflict.baseline_version, st.baseline.content_hash);
             assert_eq!(conflict.disk_version, content_hash(&disk));
             assert_eq!(conflict.authority_version, st.version);
-            assert_eq!(conflict.disk_content, disk);
+            assert_eq!(conflict.disk_version, content_hash(&disk));
         }
         assert!(drain(&mut rx).is_empty(), "conflict has no silent winner");
 
@@ -4594,7 +4575,6 @@ mod tests {
             assert_eq!(conflict.baseline_version, st.baseline.content_hash);
             assert_eq!(conflict.authority_version, st.version);
             assert_eq!(conflict.disk_mtime_ns, None);
-            assert!(conflict.disk_content.is_empty());
         }
         assert_eq!(drain(&mut rx).len(), 0, "neither side wins");
         drop(ha);
@@ -4642,7 +4622,7 @@ mod tests {
                 Scene::parse(&seed).unwrap().serialize_file()
             );
             assert_eq!(conflict.disk_version, content_hash("{oops"));
-            assert_eq!(conflict.disk_content, "{oops");
+            assert_eq!(conflict.disk_version, content_hash("{oops"));
         }
         assert!(drain(&mut rx).is_empty());
         drop(ha);
@@ -6374,7 +6354,10 @@ mod tests {
         let SessionState::Conflicted(conflict) = &st.session_state else {
             panic!("corroborated divergence must enter Conflicted");
         };
-        assert!(conflict.disk_content.contains("\"x\":30"));
+        assert_eq!(
+            conflict.disk_version,
+            content_hash(&fx.workspace.read_text("b.excalidraw").unwrap())
+        );
         drop(st);
         let (text, _) = ha.session().authority_view();
         let on_session: Value = serde_json::from_str(&text).unwrap();
