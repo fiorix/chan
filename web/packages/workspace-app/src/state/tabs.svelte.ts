@@ -7391,23 +7391,17 @@ function adoptConflictResolution(tab: FileTab, response: FileResponse, took: Res
 /// too, as it must: a Reload that changes the scene reaches the session as
 /// an update, which says nothing of the conflict.
 ///
-/// An answer set aside only for another writer's change past it, the
-/// person having made no edit since, replaces nothing of theirs either: a
-/// session that keeps the scene it heard drops what the person gave up and
-/// says nothing (`keptPastReload`); without one, the Reload is not applied.
+/// With no edit of the person's since the choice, an answer older than
+/// another writer's change its session heard since (`heardPastAnswer`)
+/// leaves the tab on that writer's newer text or scene, never on the
+/// answer's: what the person gave up goes, and nothing is said. A
+/// drawing's session keeps the scene it heard (`keptPastReload`), and the
+/// tab takes only the conflict's end from the answer; a document's session
+/// lets go of its text, and the snapshot it then takes brings the newer
+/// text to the tab (`editedSince`).
 function adoptDiskResolution(tab: FileTab, response: FileResponse, over: string, editsAt: number): void {
   const asked = liveFileTabById(tab.id) ?? tab;
   if (!resolutionMetNoFile(response) && editedSince(asked, over, response, editsAt)) {
-    // With no edit of the person's since the choice, the answer was set aside
-    // for another writer's change past it, which the session heard. A session
-    // that keeps the scene it heard drops what the person gave up; the
-    // conflict's end is the answer's word, as a Reload that changes the scene
-    // sends no snapshot.
-    if (localEditsOf(asked.id) === editsAt && keptPastReloadHooks.some((kept) => kept(asked.id))) {
-      asked.diskConflicted = response.disk_conflicted ?? false;
-      asked.diskConflictMtimeNs = response.disk_conflicted ? response.conflict_disk_mtime_ns : undefined;
-      return;
-    }
     if (!docSavePausedQueries.some((q) => q(asked.id))) {
       asked.diskConflicted = response.disk_conflicted ?? false;
       if (response.content !== asked.saved) asked.externalChange = true;
@@ -7432,11 +7426,26 @@ function adoptDiskResolution(tab: FileTab, response: FileResponse, over: string,
       if (isExcalidraw(tab.path)) for (const hook of docTookDiskHooks) hook(tab.id);
       releaseDocSessionForTab(tab.id, true);
       noteSessionRetake(tab.id);
+    } else if (heardPastAnswer(asked, response) && keptPastReloadHooks.some((kept) => kept(asked.id, response.content))) {
+      // The conflict's end is the answer's word, as a Reload that changes the
+      // scene sends no snapshot.
+      asked.diskConflicted = response.disk_conflicted ?? false;
+      asked.diskConflictMtimeNs = response.disk_conflicted ? response.conflict_disk_mtime_ns : undefined;
+      return;
     } else {
       for (const hook of docTookDiskHooks) hook(tab.id);
     }
   }
   adoptConflictResolution(tab, response, "disk");
+}
+
+/// Whether `t` names a version of the answer's server object past the one
+/// the `answer` was made at: another writer's change after it, which the
+/// tab's session heard before the answer reached the page.
+function heardPastAnswer(t: FileTab, answer: FileResponse): boolean {
+  const version = answer.authority_version ?? null;
+  if (t.authorityVersion == null || version === null) return false;
+  return (t.authorityEpoch ?? null) === (answer.authority_epoch ?? null) && t.authorityVersion > version;
 }
 
 /// The person's own edits of each tab, counted: a document editor's input
@@ -7468,9 +7477,11 @@ export function localEditsForTests(tabId: string): number {
 /// and none of that is the person's edit since. Such a tab takes the answer
 /// with what the session held for the text given up going with it
 /// (`tookDisk`), and the snapshot the session then takes brings another
-/// writer's change after the answer, newer than it, to the tab. A tab no
-/// session holds changes only by the person's hand, so its text decides:
-/// changed from `over` to other text than the answer's.
+/// writer's change after the answer, newer than it, to the tab; a drawing's
+/// session that heard such a change keeps its scene instead
+/// (`keptPastReload`). A tab no session holds changes only by the person's
+/// hand, so its text decides: changed from `over` to other text than the
+/// answer's.
 function editedSince(t: FileTab, over: string, answer: FileResponse, editsAt: number): boolean {
   flushTabEdits([t]);
   if (isDocAttached(t) || docSavePausedQueries.some((q) => q(t.id))) return localEditsOf(t.id) !== editsAt;
@@ -7983,9 +7994,12 @@ export type LiveSessionKind = {
   /// since the choice. A session that can keep the scene it heard drops what
   /// of this window's it held for the scene the person gave up, as at
   /// `tookDisk`, puts the scene it heard on the tab, and answers true; the
-  /// answer then replaces nothing and says nothing. An answer of false
-  /// leaves the Reload not applied.
-  keptPastReload?: (tabId: string) => boolean;
+  /// tab then takes nothing of the answer but its conflict's end. Where no
+  /// board shows the session's scene, the buffer, which the next board is
+  /// seeded from, takes the `answer`'s text in place of what was given up,
+  /// and that board's bind lays the scene the session heard over it. An
+  /// answer of false leaves the tab to take the answer as at any Reload.
+  keptPastReload?: (tabId: string, answer: string) => boolean;
   /// `tabId` takes the answer of a disk conflict's resolution, which kept the
   /// text `took` names. A session that holds the tab's saves takes what the
   /// tab takes of it, its text and the base it names, through its own gate,
@@ -8006,7 +8020,7 @@ const docSavePausedQueries: ((tabId: string) => boolean)[] = [];
 const docUnflushedQueries: ((tabId: string) => boolean)[] = [];
 const docFallbackSavedHooks: ((tabId: string) => void)[] = [];
 const docTookDiskHooks: ((tabId: string) => void)[] = [];
-const keptPastReloadHooks: ((tabId: string) => boolean)[] = [];
+const keptPastReloadHooks: ((tabId: string, answer: string) => boolean)[] = [];
 const docResolvingHooks: ((path: string, out: boolean) => void)[] = [];
 const ownMoveEndedHooks: ((source: string) => void)[] = [];
 const sessionHeardQueries: ((tabId: string) => ChosenOver | null)[] = [];

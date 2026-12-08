@@ -2163,6 +2163,55 @@ describe("a live drawing", () => {
     });
   });
 
+  // With no board bound as the answer comes, as across a remount inside the
+  // session's linger, the buffer the next board is seeded from takes the
+  // answer's scene in place of what was given up, and that board's bind
+  // lays the session's scene, the peer's edit in it, over it. The tab keeps
+  // the session's version, and nothing given up is sent.
+  test("a stroke drawn while Reload from disk asked, then the Reload's update and a peer's edit heard, and the board remounted across its answer: the next board keeps the peer's edit, sends nothing it gave up, and nothing says the Reload was not applied", async () => {
+    const THEIRS = { id: "theirs", type: "rectangle", version: 1, versionNonce: 9, isDeleted: false };
+    const PEER_AFTER = { id: "peer-after", type: "rectangle", version: 1, versionNonce: 5, isDeleted: false };
+    const { tab, board, socket } = await attachedDrawing();
+    socket.frame(conflictedOf(tab));
+    const reloading = reloadAnswered(tab);
+    vi.useFakeTimers();
+    const reload = forceReloadFromDisk(tab.id);
+    await vi.advanceTimersByTimeAsync(0);
+    board.stroke({ id: "given-up", type: "rectangle", version: 1, versionNonce: 4, isDeleted: false });
+    resolveConfirm(true);
+    await vi.advanceTimersByTimeAsync(250);
+    socket.frame({ type: "update", version: 2, elements: [{ ...ON_DISK, version: 2, isDeleted: true }, THEIRS] });
+    socket.frame({ type: "update", version: 3, elements: [PEER_AFTER] });
+    await vi.advanceTimersByTimeAsync(250);
+    vi.useRealTimers();
+    // A move between panes mounts the tab's editor again, and the session's
+    // linger carries the session over to the new one.
+    await unmount(mounted.pop()!);
+    reloading.answer({
+      content: JSON.stringify({ type: "excalidraw", version: 2, source: "chan", elements: [THEIRS], appState: {}, files: {} }),
+      mtime_ns: "2000000000", authority_version: 2,
+    });
+    await reload;
+    const { board: next } = await mountBoard(readTab(tab.id)!);
+    vi.useFakeTimers();
+    await next.start();
+    await vi.advanceTimersByTimeAsync(400);
+    // The server writes the peer's edit.
+    socket.frame({ type: "flush", dirty: false, mtime_ns: "3000000000" });
+    await vi.advanceTimersByTimeAsync(250);
+    vi.useRealTimers();
+    setNotifyHandler(() => {});
+    const live = readTab(tab.id)!;
+
+    expect({ pushed: pushedIdsOf(socket), board: liveIds(next.elements), notApplied: reloading.notApplied(),
+      buffer: liveIds((JSON.parse(live.content) as { elements: unknown[] }).elements), version: live.authorityVersion ?? null,
+      conflicted: live.diskConflicted ?? false, dirty: isDirty(live), unflushed: isDocUnflushed(live.id),
+      sockets: sceneSockets.length }).toEqual({
+      pushed: [], board: ["peer-after", "theirs"], notApplied: false, buffer: ["peer-after", "theirs"], version: 3,
+      conflicted: false, dirty: false, unflushed: false, sockets: 1,
+    });
+  });
+
   // A Reload's answer seeds the board again from the file's scene. That can
   // put back an element at a lower version than the board offered before it,
   // and a background other than the one it offered. An edit of that element

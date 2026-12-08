@@ -1426,10 +1426,10 @@ export class SceneSession {
   /// unwritten of the disk's scene, whatever an update of the Reload said
   /// before its answer. With `keepsScene` the session has heard another
   /// writer's change past the answer, and the tab keeps the scene the session
-  /// heard instead of the answer's older one: the board takes that scene in
-  /// place of its own, without the queued push's parts, and the server's
-  /// dirty state stays as the frames said it, the later change unwritten
-  /// until its flush.
+  /// heard instead of the answer's older one: the shadow gives up the queued
+  /// push's parts, a bound board takes that scene in place of its own, and
+  /// the server's dirty state stays as the frames said it, the later change
+  /// unwritten until its flush.
   tookDisk(keepsScene = false): void {
     this.endAppStateClaim();
     this.heldForResolution = false;
@@ -1450,14 +1450,25 @@ export class SceneSession {
 
   /// A Reload this tab asked for was answered with a scene older than a
   /// later writer's change this session heard, and the person made no edit
-  /// since the choice (`keptPastReload`). Where a bound board holds this
-  /// session's scene from this socket's snapshot on, the tab keeps the scene
-  /// the session heard: what the person gave up goes as at any Reload, and
-  /// the board takes that scene in place of its own (`tookDisk`). Elsewhere
-  /// no board can take the authority's scene from here, and it answers false.
-  keepsHeardScene(): boolean {
-    if (this.status !== "attached" || this.binding === null || !this.haveSnapshot || !this.canvasAdopted) return false;
+  /// since the choice (`keptPastReload`). Where this session holds this
+  /// socket's snapshot, the tab keeps the scene the session heard and its
+  /// version: what the person gave up goes as at any Reload (`tookDisk`),
+  /// and a bound board, which holds this session's scene, takes that scene
+  /// in place of its own. With no board bound, the buffer is what the next
+  /// board is seeded from, and it holds what the person gave up: it takes
+  /// the `answer`'s scene, which the person chose, and that board's bind
+  /// replays the scene the session heard over it, an older copy losing to
+  /// the session's. A session that is not attached, or has no snapshot on
+  /// its socket yet, answers false, and the tab takes the answer as at any
+  /// Reload: the snapshot still to come brings the later change.
+  keepsHeardScene(answer: string): boolean {
+    if (this.status !== "attached" || !this.haveSnapshot) return false;
+    if (this.binding !== null && !this.canvasAdopted) return false;
     this.tookDisk(true);
+    if (this.binding === null) {
+      this.tab.content = answer;
+      this.tab.saved = answer;
+    }
     return true;
   }
 
@@ -2221,8 +2232,8 @@ registerLiveSessionKind({
   diskConflictAt(tabId: string) {
     return registry.get(tabId)?.diskConflictAt();
   },
-  keptPastReload(tabId: string) {
-    return registry.get(tabId)?.keepsHeardScene() ?? false;
+  keptPastReload(tabId: string, answer: string) {
+    return registry.get(tabId)?.keepsHeardScene(answer) ?? false;
   },
   // A session whose board holds its scene takes an Overwrite's answer: the
   // board's scene and the conflict with the disk are the session's word.

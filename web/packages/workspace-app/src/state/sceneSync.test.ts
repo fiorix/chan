@@ -2904,7 +2904,6 @@ describe("a drawing's pushes while a resolution of its path is out", () => {
   // person's since the choice, the tab keeps the scene the session heard,
   // and what was given up goes.
   describe("a Reload answered after another writer's later change", () => {
-    const NOT_APPLIED = "Reload of boards/b.excalidraw was not applied: the tab was edited while it read. The tab keeps its text.";
     const held = (el: WireElement) => `${String(el.id)}@${String(el.version)}${el.isDeleted === true ? " deleted" : ""}`;
 
     /// A board whose stroke `a` is on the wire and whose stroke `b` and edit
@@ -2939,15 +2938,29 @@ describe("a drawing's pushes while a resolution of its path is out", () => {
       });
     });
 
-    // A guard: with no board bound, the session has no board to put the
-    // scene it heard on, and the Reload is not applied.
-    test("with no board bound: the Reload is not applied", async () => {
-      const { f, said, chosen } = await queuedThenPassed();
+    // With no board bound, the buffer is what the next board is seeded from:
+    // it takes the answer's scene in place of what was given up, the tab
+    // keeps the version the session heard, and that board's bind replays the
+    // session's scene, without the queued push's parts, over it. Nothing is
+    // said, and nothing given up is sent then or after.
+    test("with no board bound: the buffer takes the answer's scene, the tab the session's version, and the next board the session's scene without the queued push; nothing is said or sent", async () => {
+      const { f, said, chosen, from } = await queuedThenPassed();
       f.session.unbindCanvas(f.binding);
       chosen.answer(answered(DISK, 3));
       await chosen.done;
+      const at = { content: f.tab.content === DISK, saved: f.tab.saved === DISK, version: f.tab.authorityVersion ?? null,
+        unflushed: isDocUnflushed(f.tab.id) };
+      const next = new FakeBinding();
+      next.session = f.session;
+      f.session.bindCanvas(next);
+      next.flushPendingLocal();
+      await flushMicro();
 
-      expect({ said, replaced: f.binding.replaced.length }).toEqual({ said: [NOT_APPLIED], replaced: 0 });
+      expect({ said, at, replaced: f.binding.replaced.length, replayed: next.snapshots.map((s) => s.elements.map(held).sort()),
+        sent: f.sock.frames("push").slice(from).length }).toEqual({
+        said: [], at: { content: true, saved: true, version: 4, unflushed: true }, replaced: 0,
+        replayed: [["a@3 deleted", "e1@2", "on-disk@2", "peer@1"]], sent: 0,
+      });
     });
   });
 });
