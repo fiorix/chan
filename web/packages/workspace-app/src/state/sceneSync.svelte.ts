@@ -114,9 +114,10 @@ export const SCENE_FLUSH_TIMEOUT_MS = 4000;
 export const SCENE_FALLBACK_SETTLE_MS = 2000;
 
 /// How long a release at once keeps the socket of this window's push on the
-/// wire for that push's answer and the flush that writes it
-/// (`awaitAnswerAfterRelease`): the push's round trip and the authority's
-/// ~800ms flush debounce plus its write, with margin.
+/// wire for that push's answer and the flush that writes it, or of a push
+/// acked and not yet written for that flush (`awaitAnswerAfterRelease`): the
+/// push's round trip and the authority's ~800ms flush debounce plus its
+/// write, with margin.
 export const SCENE_RELEASE_ANSWER_MS = 4000;
 
 /// Outbound pointer cadence: trailing-edge throttle on pointer moves,
@@ -381,9 +382,10 @@ function takeHandedOnClaim(tabId: string): WireAppState | null {
   return handed.claim;
 }
 
-/// Sessions released at once with a push of theirs on the wire, whose socket
-/// stays for that push's answer (`awaitAnswerAfterRelease`), by tab: the
-/// last such release of each tab, which alone speaks for it.
+/// Sessions released at once with a push of theirs on the wire, or acked and
+/// not yet written, whose socket stays for that push's answer or its flush
+/// (`awaitAnswerAfterRelease`), by tab: the last such release of each tab,
+/// which alone speaks for it.
 const releasedAwaitingAnswer = new Map<string, SceneSession>();
 
 /// The buffer each drawing tab left its board with for Source, by tab, which
@@ -591,6 +593,14 @@ export class SceneSession {
   /// scene, so `flush()` can resolve immediately when there is nothing
   /// unflushed.
   private serverDirty = false;
+  /// Whether what the authority has not written holds a change the board was
+  /// handed rather than made: another writer's update, or a snapshot that
+  /// holds changes. The board reports a handed change at the render it
+  /// schedules for a later task, and only then mirrors it into the buffer, so
+  /// a board that leaves in between leaves a buffer without it, and a save
+  /// naming the flush's file time would write over it (`destroy`). A clean
+  /// flush or snapshot ends it.
+  private handedUnwritten = false;
   /// The highest version of each element the board has offered, the last
   /// appState it offered since it last took the authority's, and the file
   /// ids it has offered (`noteOffer`).
@@ -623,10 +633,12 @@ export class SceneSession {
   /// Whether this session has ended once, by a stop for good or a release.
   private ended = false;
   /// The wait a release at once made for the answer to this window's push
-  /// on the wire (`awaitAnswerAfterRelease`): its bound, the tab's version
-  /// and file time as the release left them, which alone an answer stamps
-  /// over, whether the push is answered, whether the answer stamped the tab,
-  /// and whether another writer's frame came meanwhile. Null otherwise.
+  /// on the wire, or for the flush of one acked before it
+  /// (`awaitAnswerAfterRelease`): its bound, the tab's version and file time
+  /// as the release left them, which alone an answer stamps over, whether the
+  /// push is answered, whether the tab names the version its ack gave (by
+  /// the answer, or by the session before the release), and whether another
+  /// writer's frame came meanwhile. Null otherwise.
   private answerWait: {
     timer: ReturnType<typeof setTimeout>;
     version: number | null | undefined;
@@ -1177,8 +1189,8 @@ export class SceneSession {
   /// promptly. A release made while the tab loads ends the appState claim.
   /// `leavingPath` says a rename is taking the tab from this session's path.
   /// `untilAnswered`, at a release at once of a board that leaves for
-  /// Source, keeps the socket of a push on the wire for its answer
-  /// (`awaitAnswerAfterRelease`).
+  /// Source, keeps the socket of a push on the wire for its answer, or of a
+  /// push acked and not yet written for its flush (`awaitAnswerAfterRelease`).
   release(opts?: { immediate?: boolean; leavingPath?: boolean; untilAnswered?: boolean }): void {
     if (opts?.leavingPath) this.leavingPath = true;
     // A tab that reads its file again puts the file in the place of the
@@ -1545,7 +1557,7 @@ export class SceneSession {
     this.shadowConflicted = false;
     this.conflictDisk = undefined;
     this.unshadowQueued();
-    if (!keepsScene) this.serverDirty = false;
+    if (!keepsScene) this.serverDirty = this.handedUnwritten = false;
     if (this.queued !== null) {
       this.queued = null;
       if (!this.pushInFlight) this.clearPushInFlight("settled");
@@ -1985,6 +1997,7 @@ export class SceneSession {
       this.queued = null;
     }
     this.serverDirty = f.dirty;
+    this.handedUnwritten = f.dirty;
     if (!f.dirty) this.retireUnboundRefusal();
     this.stampMtime(f.mtime_ns ?? null);
     // A conflicted authority's token and size are those of its last flush,
@@ -2063,6 +2076,7 @@ export class SceneSession {
     }
     if (f.files !== undefined) this.shadowFiles = { ...this.shadowFiles, ...f.files };
     this.serverDirty = true;
+    this.handedUnwritten = true;
     this.binding?.applyUpdate({
       elements: f.elements,
       appState: taken ? this.sceneAppState() : undefined,
@@ -2102,6 +2116,7 @@ export class SceneSession {
     }
     this.flushError = null;
     this.serverDirty = f.dirty;
+    if (!f.dirty) this.handedUnwritten = false;
     if (f.mtime_ns !== undefined) {
       this.stampMtime(f.mtime_ns);
       noteSavedStat(this.path, f.mtime_ns, f.size);
@@ -2201,8 +2216,18 @@ export class SceneSession {
   // ---- teardown --------------------------------------------------------
 
   private destroy(untilAnswered = false): void {
-    const awaitAnswer = untilAnswered && this.pushInFlight && this.ws !== null &&
-      this.ws.readyState === WebSocket.OPEN;
+    // A board that leaves for Source keeps this socket for its push on the
+    // wire, and for the flush that writes a push already acked where the
+    // authority has not written it yet: a flush the page does not hear leaves
+    // the tab naming the file's time from before it, which a save from Source
+    // names and the server meets as another program's change. The latter only
+    // where what the flush writes is in the buffer: the board adopted this
+    // session's scene and made each change the authority has not written
+    // (`handedUnwritten`). A buffer that lacks one would be written over it by
+    // a save naming the flush's time, and the save is asked instead.
+    const flushOfOwnPush = this.serverDirty && this.boardAdopted && !this.handedUnwritten;
+    const awaitAnswer = untilAnswered && (this.pushInFlight || flushOfOwnPush) &&
+      this.ws !== null && this.ws.readyState === WebSocket.OPEN;
     this.settleMarkAtEnd();
     this.closedByUs = true;
     this.disposeWake?.();
@@ -2250,8 +2275,15 @@ export class SceneSession {
   /// nothing. With no answer within the bound, or a socket that closes
   /// first, the push stays in doubt, as at a release with no wait, and the
   /// save is held with its line.
+  ///
+  /// A push acked before the release has its answer, and the tab names the
+  /// version that ack gave: the wait is for the flush alone, which stamps the
+  /// file time under the same guards. With no flush within the bound the save
+  /// goes naming the time the tab had, which the server meets as the write
+  /// conflict, and the person is asked.
   private awaitAnswerAfterRelease(): void {
     const tab = this.tab;
+    const acked = !this.pushInFlight;
     this.pushInFlight = false;
     for (const w of this.pushSettleWaiters.splice(0)) {
       clearTimeout(w.timer);
@@ -2264,8 +2296,8 @@ export class SceneSession {
       timer: setTimeout(() => this.endAnswerWait(), SCENE_RELEASE_ANSWER_MS),
       version: tab.authorityVersion,
       mtimeNs: tab.savedMtimeNs,
-      answered: false,
-      stamped: false,
+      answered: acked,
+      stamped: acked,
       heardOther: false,
     };
   }

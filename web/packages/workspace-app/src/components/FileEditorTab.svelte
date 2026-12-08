@@ -659,12 +659,13 @@
   /// session left to linger would read the tab as attached while no board
   /// shows it, and judge a Reload answered meanwhile by the board's edits,
   /// of which typing in Source makes none. A board that leaves for Source
-  /// with its last stroke's push on the wire still lets the tab go at once,
-  /// and the push's socket stays for its answer, which the text typed there
-  /// is saved after. The effect tells sceneSync when the board leaves for
-  /// Source and when it comes back, where text typed there is written before
-  /// the board takes a session. It tracks `sessionRetakes` as the doc effect
-  /// does.
+  /// with its last stroke's push on the wire, or acked and not yet written,
+  /// still lets the tab go at once, and the push's socket stays for its
+  /// answer or that flush, which the text typed there is saved after
+  /// (`awaitAnswerAfterRelease`). The effect tells sceneSync when the board
+  /// leaves for Source and when it comes back, where text typed there is
+  /// written before the board takes a session. It tracks `sessionRetakes` as
+  /// the doc effect does.
   let sceneSession: SceneSession | null = $state(null);
   /// The mode the scene effect saw last.
   let sceneModeSeen: string | null = null;

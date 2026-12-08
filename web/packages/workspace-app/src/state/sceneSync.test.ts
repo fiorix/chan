@@ -5042,6 +5042,147 @@ describe("a drawing released at once with its push on the wire", () => {
   });
 });
 
+// A board whose push the server acked before it left for Source, with the
+// flush that writes it still to come, would leave the tab naming the file's
+// time from before that flush, which a save from Source names and the server
+// meets as another program's change. Where the buffer holds what that flush
+// writes, a board adopted the session's scene and made each change the server
+// has not written, the release keeps that socket for the flush, within the
+// same bound and under the same guards as for a push on the wire, and the
+// flush's file time is stamped on the tab.
+describe("a drawing released at once with its push acked and the flush that writes it to come", () => {
+  /// An attached board whose stroke the server acked and has not written as
+  /// its tab leaves for Source.
+  function releasedBeforeFlush() {
+    const [tab] = installTabs([sceneTab()]);
+    const { binding, sock } = attached(tab!, [elem("e1")]);
+    binding.pending.push(elem("stroke"));
+    binding.flushPendingLocal();
+    sock.frame({ type: "push-ok", version: 1, changed: true });
+    releaseSceneSession(tab!.id, { immediate: true, untilAnswered: true });
+    return { tab: tab!, sock };
+  }
+
+  const state = (tab: FileTab, sock: FakeSocket) => ({
+    closed: sock.closedByClient, held: tab.unresolvedLivePush === true, line: tab.saveError ?? null,
+    version: tab.authorityVersion ?? null, mtimeNs: tab.savedMtimeNs ?? null,
+  });
+
+  test("the socket stays for the flush, the tab's save waits with nothing said, and the flush names the file's time", () => {
+    const { tab, sock } = releasedBeforeFlush();
+    const released = { session: sceneSessionFor(tab.id) ?? null, attached: isDocAttached(tab), paused: isDocSavePaused(tab),
+      ...state(tab, sock) };
+    sock.frame({ type: "flush", dirty: false, mtime_ns: "2000000000" });
+
+    expect({ released, written: state(tab, sock) }).toEqual({
+      released: { session: null, attached: false, paused: true, closed: false, held: true, line: null, version: 1, mtimeNs: MTIME },
+      written: { closed: true, held: false, line: null, version: 1, mtimeNs: "2000000000" },
+    });
+  });
+
+  test("with no flush within the bound, the socket goes and the save is let go naming the time the tab had", () => {
+    vi.useFakeTimers();
+    const { tab, sock } = releasedBeforeFlush();
+    vi.advanceTimersByTime(SCENE_RELEASE_ANSWER_MS);
+
+    expect(state(tab, sock)).toEqual({ closed: true, held: false, line: null, version: 1, mtimeNs: MTIME });
+  });
+
+  test("another writer's change heard before the flush: the flush names nothing on the tab", () => {
+    const { tab, sock } = releasedBeforeFlush();
+    sock.frame({ type: "update", version: 2, elements: [elem("peer")] });
+    sock.frame({ type: "flush", dirty: false, mtime_ns: "2000000000" });
+
+    expect(state(tab, sock)).toEqual({ closed: true, held: false, line: null, version: 1, mtimeNs: MTIME });
+  });
+
+  // Guards: a session whose server has written everything it took lets the
+  // socket go at once, and so does one whose tab's buffer may lack what the
+  // flush writes: no board adopted its scene, or the board was handed a
+  // change the server has not written, which it mirrors into the buffer only
+  // at the library's next render.
+  test("a session whose server has written everything lets the socket go at once", () => {
+    const [tab] = installTabs([sceneTab()]);
+    const { binding, sock } = attached(tab!, [elem("e1")]);
+    binding.pending.push(elem("stroke"));
+    binding.flushPendingLocal();
+    sock.frame({ type: "push-ok", version: 1, changed: true });
+    sock.frame({ type: "flush", dirty: false, mtime_ns: "2000000000" });
+    releaseSceneSession(tab!.id, { immediate: true, untilAnswered: true });
+
+    expect(state(tab!, sock)).toEqual({ closed: true, held: false, line: null, version: 1, mtimeNs: "2000000000" });
+  });
+
+  test("a session no board adopted, its server holding another writer's change unwritten, lets the socket go at once", () => {
+    const [tab] = installTabs([sceneTab()]);
+    expect(acquireSceneSession(tab!)).not.toBeNull();
+    const sock = lastSocket();
+    sock.open();
+    sock.frame(snap([elem("peer")], { dirty: true }));
+    releaseSceneSession(tab!.id, { immediate: true, untilAnswered: true });
+
+    expect(state(tab!, sock)).toEqual({ closed: true, held: false, line: null, version: 0, mtimeNs: MTIME });
+  });
+
+  // A session offers its tab's appState claim at its snapshot, board or not:
+  // here one a board picked before its session's first snapshot, handed on
+  // when that session was released at once. Its ack leaves the server dirty
+  // with nothing handed, and no board adopted the scene the flush writes.
+  test("a session no board adopted, whose ack of a claim handed on from the tab's last session left its server dirty, lets the socket go at once", () => {
+    const [tab] = installTabs([sceneTab()]);
+    const first = acquireSceneSession(tab!)!;
+    const binding = new FakeBinding();
+    binding.session = first;
+    first.bindCanvas(binding);
+    binding.pendingAppState = { viewBackgroundColor: "#123456" };
+    binding.flushPendingLocal();
+    releaseSceneSession(tab!.id, { immediate: true });
+    expect(acquireSceneSession(tab!)).not.toBeNull();
+    const sock = lastSocket();
+    sock.open();
+    sock.frame(snap([elem("e1")]));
+    const offered = sock.frames("push").map((push) => (push.appState as WireAppState | undefined)?.viewBackgroundColor ?? null);
+    sock.frame({ type: "push-ok", version: 1, changed: true });
+    releaseSceneSession(tab!.id, { immediate: true, untilAnswered: true });
+
+    expect({ offered, ...state(tab!, sock) }).toEqual({
+      offered: ["#123456"], closed: true, held: false, line: null, version: 1, mtimeNs: MTIME,
+    });
+  });
+
+  test("a stroke acked, then another writer's change the server has not written: the socket goes at once", () => {
+    const [tab] = installTabs([sceneTab()]);
+    const { binding, sock } = attached(tab!, [elem("e1")]);
+    binding.pending.push(elem("stroke"));
+    binding.flushPendingLocal();
+    sock.frame({ type: "push-ok", version: 1, changed: true });
+    sock.frame({ type: "update", version: 2, elements: [elem("peer")] });
+    releaseSceneSession(tab!.id, { immediate: true, untilAnswered: true });
+
+    expect(state(tab!, sock)).toEqual({ closed: true, held: false, line: null, version: 2, mtimeNs: MTIME });
+  });
+
+  // A flush ends it: what the server took before that flush is written, and
+  // the board mirrored it long before.
+  test("another writer's change the server wrote, then a stroke acked: the socket stays for the stroke's flush", () => {
+    const [tab] = installTabs([sceneTab()]);
+    const { binding, sock } = attached(tab!, [elem("e1")]);
+    sock.frame({ type: "update", version: 1, elements: [elem("peer")] });
+    sock.frame({ type: "flush", dirty: false, mtime_ns: "1500000000" });
+    binding.pending.push(elem("stroke"));
+    binding.flushPendingLocal();
+    sock.frame({ type: "push-ok", version: 2, changed: true });
+    releaseSceneSession(tab!.id, { immediate: true, untilAnswered: true });
+    const released = state(tab!, sock);
+    sock.frame({ type: "flush", dirty: false, mtime_ns: "2000000000" });
+
+    expect({ released, written: state(tab!, sock) }).toEqual({
+      released: { closed: false, held: true, line: null, version: 2, mtimeNs: "1500000000" },
+      written: { closed: true, held: false, line: null, version: 2, mtimeNs: "2000000000" },
+    });
+  });
+});
+
 // A push the page lost with its socket is in doubt until the next socket's
 // first snapshot, which says what the authority holds: from there the push
 // has a known outcome, and the board offers again what the snapshot lacks.

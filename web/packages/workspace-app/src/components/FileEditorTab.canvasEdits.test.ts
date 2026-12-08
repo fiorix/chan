@@ -25,7 +25,7 @@ import {
   closeTab, closeTabsInPane, draftCloseState, resolveDraftClose, setMode, reconcileLayout, saveTab,
   clearRecentlyClosedTabsForTest, isDirty, reloadTabFromDisk, reopenClosedTab, scheduleAutosave, setTabReadMode,
   forceReloadFromDisk, refreshTabFromDisk, layout, moveTab, rekeyTabsForRename, setTabContent, splitPane,
-  conflictDialog, isDocUnflushed, reloadConflictedTab, overwriteConflictedTab, overwriteDiskConflict, applyFsWritable,
+  conflictDialog, dismissConflict, isDocUnflushed, reloadConflictedTab, overwriteConflictedTab, overwriteDiskConflict, applyFsWritable,
   ownMoveIsOut, UNRESOLVED_LIVE_PUSH_REASON,
   type FileTab, type SerNode,
 } from "../state/tabs.svelte";
@@ -2520,6 +2520,102 @@ describe("a live drawing", () => {
         released: { open: false, session: null },
         writes: [{ text: ["label:new label", "on-disk", "stroke"], mtimeNs: "2000000000", version: 2 }],
         dirty: false,
+      });
+    });
+
+    // A stroke the server acked before the board left, with the flush that
+    // writes it still to come: the board's socket stays for that flush, and
+    // the text typed in Source is saved naming the file's time the flush
+    // gave, not the one the tab had, which the server would meet as another
+    // program's change.
+    test("a stroke acked with its flush to come as the board leaves for Source: the socket stays for the flush, and the text typed there is saved naming the flushed file's time", async () => {
+      const { tab, board, socket, write } = await sourceDrawing();
+      board.stroke(STROKE);
+      await vi.advanceTimersByTimeAsync(250);
+      socket.frame({ type: "push-ok", version: 2, changed: true });
+      setMode(tab, "source");
+      await tick();
+      const released = { open: socket.readyState !== 3, session: sceneSessionFor(tab.id) ?? null };
+      await typeInSource(relabel);
+      // The server's debounce ends, and it writes the stroke.
+      socket.frame({ type: "flush", dirty: false, mtime_ns: "2000000000" });
+      await vi.advanceTimersByTimeAsync(0);
+      await saveTab(tab);
+      vi.useRealTimers();
+
+      expect({ released, writes: write.mock.calls.map((call) => ({ text: textOf(String(call[1])), mtimeNs: call[2], version: call[4] })),
+        dirty: isDirty(tab), open: socket.readyState !== 3 }).toEqual({
+        released: { open: true, session: null },
+        writes: [{ text: ["label:new label", "on-disk", "stroke"], mtimeNs: "2000000000", version: 2 }],
+        dirty: false, open: false,
+      });
+    });
+
+    // With no flush within the bound the save goes naming the time the tab
+    // had, and the server meets it as another program's change, which is
+    // asked.
+    test("a stroke acked with its flush to come as the board leaves for Source, and no flush within the bound: the save names the time the tab had, and the server's refusal is asked", async () => {
+      const refusal = new ApiError(409, "file changed on disk since it was read", {
+        error: "file changed on disk since it was read", code: "write_conflict",
+        current_mtime: 2, current_mtime_ns: "2000000000", current_authority_version: 2,
+      });
+      const { tab, board, socket, write } = await sourceDrawing(refusal);
+      board.stroke(STROKE);
+      await vi.advanceTimersByTimeAsync(250);
+      socket.frame({ type: "push-ok", version: 2, changed: true });
+      setMode(tab, "source");
+      await tick();
+      await typeInSource(relabel);
+      await vi.advanceTimersByTimeAsync(SCENE_RELEASE_ANSWER_MS);
+      await saveTab(tab).catch(() => {});
+      const asked = conflictDialog.open;
+      dismissConflict();
+      vi.useRealTimers();
+
+      expect({ writes: write.mock.calls.map((call) => ({ text: textOf(String(call[1])), mtimeNs: call[2], version: call[4] })),
+        asked, closed: socket.readyState === 3 }).toEqual({
+        writes: [{ text: ["label:new label", "on-disk", "stroke"], mtimeNs: "1000000000", version: 2 }],
+        asked: true, closed: true,
+      });
+    });
+
+    // A peer's change the board was handed a task before it left: the library
+    // shows it at once and reports it at the render it schedules for a later
+    // task, so the buffer the board leaves with lacks it, while the flush
+    // writes it. Nothing waits to stamp that flush's time: the save names the
+    // time the tab had and the server's refusal is asked, where a save naming
+    // the flush's time would put the peer's element out with nothing said.
+    test("a stroke acked, then a peer's change the board was handed a task before it leaves for Source: the save names the time the tab had, and the refusal is asked", async () => {
+      const refusal = new ApiError(409, "file changed on disk since it was read", {
+        error: "file changed on disk since it was read", code: "write_conflict",
+        current_mtime: 2, current_mtime_ns: "2000000000", current_authority_version: 3,
+      });
+      const { tab, board, socket, write } = await sourceDrawing(refusal);
+      board.stroke(STROKE);
+      await vi.advanceTimersByTimeAsync(250);
+      // A board change the real clock lands inside that advance (the board
+      // started before the fake one) can leave the buffer's serialize due
+      // after it, and the switch would run it over the peer's change: run
+      // it out here, where no real task can land before the switch.
+      vi.advanceTimersByTime(250);
+      socket.frame({ type: "push-ok", version: 2, changed: true });
+      socket.frame({ type: "update", version: 3, elements: [PEER] });
+      setMode(tab, "source");
+      await tick();
+      const left = { buffer: textOf(tab.content), open: socket.readyState !== 3 };
+      await typeInSource(relabel);
+      socket.frame({ type: "flush", dirty: false, mtime_ns: "2000000000" });
+      await vi.advanceTimersByTimeAsync(0);
+      await saveTab(tab).catch(() => {});
+      const asked = conflictDialog.open;
+      dismissConflict();
+      vi.useRealTimers();
+
+      expect({ left, writes: write.mock.calls.map((call) => ({ text: textOf(String(call[1])), mtimeNs: call[2], version: call[4] })),
+        asked }).toEqual({
+        left: { buffer: ["label:old label", "on-disk", "stroke"], open: false },
+        writes: [{ text: ["label:new label", "on-disk", "stroke"], mtimeNs: "1000000000", version: 3 }],
+        asked: true,
       });
     });
 
