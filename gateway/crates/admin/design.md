@@ -16,7 +16,7 @@ A user-facing `<ident>` resolves by uuid, then `oidc:<sub>`, then email, then ex
 
 ### Composite mutations
 
-`user block` first persists the profile block, PAT revocation, audit and durable subject revocation, then calls identity's access-revoke composite for OAuth sessions, tenant sessions and owner tunnels. `user delete`, a policy decrease or suspend, and fleet pause also run through identity's composites. When a downstream cut is partial, the durable state is still reported on stdout, the diagnostic goes to stderr and the command exits non-zero; retrying repeats the required drain. Policy resume reads the current policy first and refuses to invent a limit when none exists. Fleet pause requires the explicit `--drain` acknowledgement because it always drains.
+`user block` first persists the profile block, PAT revocation, audit and durable subject revocation, then calls identity's access-revoke composite for OAuth sessions, tenant sessions and owner tunnels. `user revoke-access` calls the same composite alone: identity's composite performs profile's PAT revocation, audit and durable subject revocation itself, so the command cuts the same live access without the block, and the user can sign in again. `user delete`, a policy decrease or suspend, and fleet pause also run through identity's composites. When a downstream cut is partial, the durable state is still reported on stdout, the diagnostic goes to stderr and the command exits non-zero; retrying repeats the required drain. Policy resume reads the current policy first and refuses to invent a limit when none exists. Fleet pause requires the explicit `--drain` acknowledgement because it always drains.
 
 ### Reads
 

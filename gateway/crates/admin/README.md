@@ -51,6 +51,7 @@ chan-gateway-admin user rename <ident> <username>
 chan-gateway-admin user delete <ident> [--yes]
 chan-gateway-admin user block  <ident> [--reason <text>]
 chan-gateway-admin user unblock <ident>
+chan-gateway-admin user revoke-access <ident>
 chan-gateway-admin user audit  <ident> [--limit <n>]
 chan-gateway-admin user tokens <ident>
 
@@ -98,6 +99,8 @@ chan-gateway-admin overview [--since <duration>]
 ```
 
 `<ident>` resolves in this order: a uuid (exact); `oidc:<sub>`, the user linked to that subject at the gateway's OpenID Connect issuer; an email (exact, case-insensitive); a username (exact). A username is lowercase letters, digits and hyphens only, so it never holds the `:` of the prefix. Identity resolves `oidc:<sub>` (`GET /admin/v1/users/by-oidc-subject`), composing the stored subject from its configured issuer, so any command given one needs `CHAN_ADMIN_IDENTITY_TOKEN` too. A gateway without an issuer refuses it with exit code 2, and no linked user exits 3.
+
+`user revoke-access` ends a user's live access and leaves them unblocked: identity's access-revoke composite (`POST /admin/v1/users/{id}/access/revoke`) revokes their tokens through profile, then their OAuth and tenant sessions, and evicts their tunnels. It needs both `CHAN_ADMIN_PROFILE_TOKEN` and `CHAN_ADMIN_IDENTITY_TOKEN`, like `user block`, and prints the same report; a partial drain exits 1 after printing what was cut. The user can sign in again, so to remove a member who signs in through an OpenID Connect issuer, remove them at the issuer, then run `user revoke-access oidc:<sub>`; `user block` is for keeping an account out.
 
 `token create` is the only token command that talks to identity-service (`POST /admin/v1/tokens`); every other token command goes through profile-service. `--scope` defaults to `tunnel`; repeat it for several scopes. The minted secret prints exactly once and is never retrievable again.
 

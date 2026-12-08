@@ -11,6 +11,7 @@
         <tr><td><code>tunnel kill alice &lt;devserver-id&gt;</code></td><td>Force one devserver offline. It may dial again.</td></tr>
         <tr><td><code>policy set alice --enabled --max-connected-devservers 3</code></td><td>Limit one account's connected devservers.</td></tr>
         <tr><td><code>policy suspend alice</code>, <code>policy resume alice</code></td><td>Disconnect an account's devservers and refuse new ones, keeping its tokens and its limit; then lift that.</td></tr>
+        <tr><td><code>user revoke-access alice@example.com</code></td><td>Revoke every token of the account and end its sessions, without blocking it.</td></tr>
         <tr><td><code>user block alice@example.com --reason "..."</code></td><td>Revoke every token of the account and refuse its sign-ins.</td></tr>
         <tr><td><code>user audit alice@example.com</code></td><td>The account's sign-ins, refusals and blocks.</td></tr>
         <tr><td><code>token list alice@example.com</code>, <code>token revoke &lt;token-uuid&gt;</code></td><td>An account's access tokens.</td></tr>

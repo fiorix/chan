@@ -39,6 +39,7 @@ chan-gateway-admin flag grant share_workspaces you@example.com</b></code>
         <tr><td>Keep one person out while the default is on</td><td><code>flag grant oauth_login bob@example.com --disabled</code></td></tr>
         <tr><td>See whose access differs from the default</td><td><code>flag overrides oauth_login</code></td></tr>
         <tr><td>Return a person to the default</td><td><code>flag revoke oauth_login bob@example.com</code></td></tr>
+        <tr><td>End an account's current access without blocking it</td><td><code>user revoke-access bob@example.com</code></td></tr>
         <tr><td>Block an account</td><td><code>user block bob@example.com --reason "..."</code></td></tr>
       </tbody>
     </table>
@@ -51,6 +52,7 @@ chan-gateway-admin flag grant share_workspaces you@example.com</b></code>
       <li>identity enforces only <code>oauth_login</code>. <code>share_workspaces</code> shows or hides the Devservers tab and nothing more.</li>
       <li>A block revokes every token of the account and refuses its sign-ins. <code>user unblock</code> lets it sign in again; its tokens stay revoked.</li>
       <li>An account is found by its uuid, its email, or its username, tried in that order. With an OpenID Connect issuer, <code>oidc:&lt;sub&gt;</code> also finds the account that signs in as that subject at the issuer, as in <code>user get oidc:248289761001</code>.</li>
+      <li><code>user revoke-access</code> revokes the account's tokens, ends its OAuth2 sign-in sessions and disconnects its devservers, without blocking it. To remove a member of your OpenID Connect issuer, remove them at the issuer first, then run <code>user revoke-access oidc:&lt;sub&gt;</code>.</li>
       <li>More commands, with <code>--json</code> and the exit codes, are on <a href="/gateway/operate/">Operate</a>.</li>
     </ul>
   </details>

@@ -286,7 +286,7 @@ Admin (internal listener; `IDENTITY_ADMIN_TOKEN` may call every route, `IDENTITY
 | POST    | `/admin/v1/users/{id}/access/revoke`       | PAT, OAuth, tenant, tunnel cut|
 | DELETE  | `/admin/v1/users/{id}`                     | convergent account deletion   |
 
-The OIDC subject lookup takes the issuer's raw `sub` and composes the stored subject from the configured `OIDC_ISSUER`, as the sign-in does. It answers the user, a 404 when no user is linked to that subject, a 409 when no OIDC issuer is configured, and a 400 without a `sub`. To end that user's access, call access revoke with the user's id; it does not block the user.
+The OIDC subject lookup takes the issuer's raw `sub` and composes the stored subject from the configured `OIDC_ISSUER`, as the sign-in does. It answers the user, a 404 when no user is linked to that subject, a 409 when no OIDC issuer is configured, and a 400 without a `sub`. To end that user's access, call access revoke with the user's id, or run `chan-gateway-admin user revoke-access oidc:<sub>`, which does both; neither blocks the user.
 
 Composite mutations persist denial before issuing controller commands; an unconfirmed downstream cut answers an upstream error carrying the durable state and confirmed counts.
 

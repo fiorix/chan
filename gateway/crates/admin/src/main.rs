@@ -379,6 +379,11 @@ enum UserCmd {
     },
     /// Unblock. Existing tokens stay revoked; reissue if needed.
     Unblock { ident: String },
+    /// End a user's live access without blocking them: revokes their
+    /// tokens and their OAuth and tenant sessions, and evicts their
+    /// tunnels. They can sign in again. `<ident>` is a uuid,
+    /// `oidc:<sub>`, email, or username.
+    RevokeAccess { ident: String },
     /// Show login / logout / block events for a user.
     Audit {
         ident: String,
@@ -513,6 +518,25 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                     );
                 }
             };
+            render_report(&report, json);
+            finish_report(status)
+        }
+        Cmd::User {
+            cmd: UserCmd::RevokeAccess { ident },
+        } => {
+            let profile_token = required_token(
+                profile_token.as_deref(),
+                "CHAN_ADMIN_PROFILE_TOKEN",
+                "--profile-token",
+            )?;
+            let identity_token = required_token(
+                identity_token.as_deref(),
+                "CHAN_ADMIN_IDENTITY_TOKEN",
+                "--identity-token",
+            )?;
+            let profile = build_profile_client(cli.profile_url.as_deref(), profile_token, &oidc)?;
+            let identity = build_identity_client(cli.identity_url.as_deref(), identity_token)?;
+            let (status, report) = revoke_user_access(&profile, &identity, &ident).await?;
             render_report(&report, json);
             finish_report(status)
         }
@@ -822,6 +846,11 @@ async fn user(c: &AdminClient, json: bool, cmd: UserCmd) -> anyhow::Result<()> {
             // its live access and reports the drain). Reaching this arm
             // means the dispatch forgot to intercept; fail loudly.
             unreachable!("UserCmd::Block must be intercepted in run()");
+        }
+        UserCmd::RevokeAccess { .. } => {
+            // Handled in `run`: the revoke is identity's, after profile
+            // resolves the ident.
+            unreachable!("UserCmd::RevokeAccess must be intercepted in run()");
         }
         UserCmd::Unblock { ident } => {
             let u = c.resolve_user(&ident).await?;
@@ -1197,6 +1226,20 @@ fn parse_duration(raw: &str) -> anyhow::Result<std::time::Duration> {
         .checked_mul(multiplier)
         .ok_or_else(|| anyhow!("duration is out of range"))?;
     Ok(std::time::Duration::from_secs(seconds))
+}
+
+/// `user revoke-access`: resolve the ident, then ask identity to end the
+/// user's live access. Identity's composite revokes the user's tokens
+/// through profile, then their OAuth and tenant sessions and tunnels, and
+/// reports each count; nothing here blocks the user, so they can sign in
+/// again.
+async fn revoke_user_access(
+    profile: &AdminClient,
+    identity: &IdentityClient,
+    ident: &str,
+) -> anyhow::Result<(StatusCode, serde_json::Value)> {
+    let user = profile.resolve_user(ident).await?;
+    identity.revoke_access(user.id).await
 }
 
 fn finish_report(status: StatusCode) -> anyhow::Result<()> {
@@ -2688,6 +2731,11 @@ fn render_report(report: &serde_json::Value, json: bool) {
         print_json(report);
         return;
     }
+    println!("{}", report_table(report));
+}
+
+/// One FIELD and VALUE row per top-level field of a report.
+fn report_table(report: &serde_json::Value) -> Table {
     let mut table = make_table();
     table.set_header(["FIELD", "VALUE"]);
     if let Some(fields) = report.as_object() {
@@ -2701,7 +2749,7 @@ fn render_report(report: &serde_json::Value, json: bool) {
     } else {
         table.add_row([Cell::new("result"), Cell::new(report.to_string())]);
     }
-    println!("{table}");
+    table
 }
 
 fn render_gateway_overview(report: &GatewayOverview, json: bool) {
@@ -3118,6 +3166,191 @@ mod tests {
                 .contains("authorization: bearer identity-secret\r\n"),
             "{request}"
         );
+    }
+
+    type Seen = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
+
+    /// Answers each request from the first route whose prefix starts its
+    /// request line, and records every request line. A request no route
+    /// names is recorded and answered 500.
+    async fn route_stub(
+        routes: Vec<(String, StatusCode, &'static str)>,
+    ) -> (String, Seen, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let seen = Seen::default();
+        let recorded = seen.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    request.push(stream.read_u8().await.unwrap());
+                    assert!(request.len() < 8192);
+                }
+                let head = String::from_utf8(request).unwrap();
+                let line = head.lines().next().unwrap_or_default().to_owned();
+                let (status, body) = routes
+                    .iter()
+                    .find(|(prefix, _, _)| line.starts_with(prefix.as_str()))
+                    .map(|(_, status, body)| (*status, *body))
+                    .unwrap_or((StatusCode::INTERNAL_SERVER_ERROR, r#"{"error":"unrouted"}"#));
+                recorded.lock().unwrap().push(line);
+                let response = format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        (format!("http://{address}"), seen, server)
+    }
+
+    const LOOKUP_ID: &str = "6f9619ff-8b86-d011-b42d-00cf4fc964ff";
+    const REVOKE_REPORT: &str = r#"{"user_id":"6f9619ff-8b86-d011-b42d-00cf4fc964ff","username":"member","pats_revoked":2,"oauth_sessions_revoked":1,"tenant_sessions_revoked":3,"tunnels_evicted":4}"#;
+
+    fn revoke_route(status: StatusCode, body: &'static str) -> (String, StatusCode, &'static str) {
+        (
+            format!("POST /admin/v1/users/{LOOKUP_ID}/access/revoke "),
+            status,
+            body,
+        )
+    }
+
+    /// `user revoke-access <ident>` against the two stubs.
+    fn revoke_access_cli(profile_url: String, identity_url: &str, ident: &str) -> Cli {
+        let mut cli = Cli::try_parse_from([
+            "chan-gateway-admin",
+            "--profile-token",
+            "profile-secret",
+            "--identity-url",
+            identity_url,
+            "--identity-token",
+            "identity-secret",
+            "user",
+            "revoke-access",
+            ident,
+        ])
+        .unwrap();
+        // clap's `env` feature may have filled it from the shell.
+        cli.profile_url = Some(profile_url);
+        cli
+    }
+
+    /// A rendered report's rows, FIELD to VALUE.
+    fn report_rows(report: &serde_json::Value) -> std::collections::HashMap<String, String> {
+        report_table(report)
+            .to_string()
+            .lines()
+            .filter_map(|line| {
+                let mut words = line.split_whitespace();
+                Some((
+                    words.next()?.to_owned(),
+                    words.collect::<Vec<_>>().join(" "),
+                ))
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn revoke_access_through_an_oidc_ident_revokes_and_never_blocks() {
+        let (identity_url, identity_seen, identity_server) = route_stub(vec![
+            (
+                "GET /admin/v1/users/by-oidc-subject?sub=member-1 ".into(),
+                StatusCode::OK,
+                LOOKUP_USER,
+            ),
+            revoke_route(StatusCode::OK, REVOKE_REPORT),
+        ])
+        .await;
+        // Identity resolves an oidc ident, so profile sees nothing; a block
+        // would land here.
+        let (profile_url, profile_seen, profile_server) = route_stub(Vec::new()).await;
+        let profile = AdminClient::new(profile_url, "profile-token".into())
+            .unwrap()
+            .with_oidc_lookup(OidcLookup {
+                url: Some(identity_url.clone()),
+                token: Some("identity-token".into()),
+            });
+        let identity = IdentityClient::new(identity_url, "identity-token".into()).unwrap();
+        let (status, report) = revoke_user_access(&profile, &identity, "oidc:member-1")
+            .await
+            .unwrap();
+        identity_server.abort();
+        profile_server.abort();
+        assert_eq!(
+            *identity_seen.lock().unwrap(),
+            [
+                "GET /admin/v1/users/by-oidc-subject?sub=member-1 HTTP/1.1".to_owned(),
+                format!("POST /admin/v1/users/{LOOKUP_ID}/access/revoke HTTP/1.1"),
+            ]
+        );
+        assert!(profile_seen.lock().unwrap().is_empty());
+        let rows = report_rows(&report);
+        assert_eq!(rows["username"], "member");
+        assert_eq!(rows["pats_revoked"], "2");
+        assert_eq!(rows["oauth_sessions_revoked"], "1");
+        assert_eq!(rows["tenant_sessions_revoked"], "3");
+        assert_eq!(rows["tunnels_evicted"], "4");
+        finish_report(status).unwrap();
+    }
+
+    #[tokio::test]
+    async fn user_revoke_access_takes_a_uuid_and_never_blocks() {
+        let (profile_url, profile_seen, profile_server) = route_stub(vec![(
+            format!("GET /v1/users/{LOOKUP_ID} "),
+            StatusCode::OK,
+            LOOKUP_USER,
+        )])
+        .await;
+        let (identity_url, identity_seen, identity_server) =
+            route_stub(vec![revoke_route(StatusCode::OK, REVOKE_REPORT)]).await;
+        run(revoke_access_cli(profile_url, &identity_url, LOOKUP_ID))
+            .await
+            .unwrap();
+        identity_server.abort();
+        profile_server.abort();
+        assert_eq!(
+            *profile_seen.lock().unwrap(),
+            [format!("GET /v1/users/{LOOKUP_ID} HTTP/1.1")]
+        );
+        assert_eq!(
+            *identity_seen.lock().unwrap(),
+            [format!(
+                "POST /admin/v1/users/{LOOKUP_ID}/access/revoke HTTP/1.1"
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_partial_revoke_reports_what_it_cut_and_exits_non_zero() {
+        const PARTIAL: &str = r#"{"error":"partial control-plane drain","durable":{"pats_revoked":2},"oauth_sessions_revoked":1,"tenant_sessions_revoked":0,"tunnels_evicted":0}"#;
+        let (profile_url, _, profile_server) = route_stub(vec![(
+            format!("GET /v1/users/{LOOKUP_ID} "),
+            StatusCode::OK,
+            LOOKUP_USER,
+        )])
+        .await;
+        let (identity_url, _, identity_server) =
+            route_stub(vec![revoke_route(StatusCode::BAD_GATEWAY, PARTIAL)]).await;
+        let profile = AdminClient::new(profile_url.clone(), "profile-token".into()).unwrap();
+        let identity = IdentityClient::new(identity_url.clone(), "identity-token".into()).unwrap();
+        let (status, report) = revoke_user_access(&profile, &identity, LOOKUP_ID)
+            .await
+            .unwrap();
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        let rows = report_rows(&report);
+        assert_eq!(rows["error"], "partial control-plane drain");
+        assert_eq!(rows["oauth_sessions_revoked"], "1");
+        // The command prints that report, then exits as an upstream error.
+        let error = run(revoke_access_cli(profile_url, &identity_url, LOOKUP_ID))
+            .await
+            .unwrap_err();
+        identity_server.abort();
+        profile_server.abort();
+        assert_eq!(exit_code_for(&error), 1);
     }
 
     #[tokio::test]
