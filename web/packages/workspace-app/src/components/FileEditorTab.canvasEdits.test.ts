@@ -1953,7 +1953,10 @@ describe("a live drawing", () => {
         pushed: next.pushes() }).toEqual({
         picked: { session: "attached", offered: [PICKED], background: PICKED, buffer: true, held: true },
         asked: [[tab.path, "reload"]],
-        reloaded: { ...GONE, missing: false, mtime: "3000000000", sockets: 2 },
+        // The session the tab took has not said what its authority holds, and
+        // what the board noted of the one before is not that: until the
+        // snapshot the board's whole scene counts as its own.
+        reloaded: { ...GONE, held: true, missing: false, mtime: "3000000000", sockets: 2 },
         reattached: { ...GONE, session: "attached" },
         pushed: [],
       });

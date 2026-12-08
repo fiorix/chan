@@ -1094,6 +1094,103 @@ describe("a dropped push is not recorded as sent", () => {
   });
 });
 
+// A board notes what its session's authority holds, and offers only what
+// differs. A rename gives the tab a session at its new path, whose authority
+// is built from the file the move brought, and the host keeps the board
+// mounted: a note taken from the first session says nothing of what the second
+// one's authority holds.
+describe("what a board has noted as its session's is of that session alone", () => {
+  /// A class instance, as a session is: reactive props hand back the object
+  /// they were given, where a plain object comes back wrapped anew at each
+  /// assignment.
+  class StubSession implements SessionStub {
+    bindCanvas = vi.fn();
+    unbindCanvas = vi.fn();
+    pushScene = vi.fn(() => true);
+    keepsAppStateClaim = () => true;
+    sendCursor = vi.fn();
+    bufferMirrored = vi.fn();
+    peerCursorSnapshot = () => new Map<number, { w: string; x: number; y: number }>();
+  }
+  const stubSession = (): SessionStub => new StubSession();
+  const boundTo = (session: SessionStub) => session.bindCanvas.mock.calls.at(-1)![0] as SceneCanvasBinding;
+  const offered = (session: SessionStub) =>
+    session.pushScene.mock.calls.map((call) => (call[0] as WireElement[]).map((el) => el.id));
+  const PASTED = { "file-a": { dataURL: "data:image/png;base64,AAA" } };
+
+  /// A board over e1 bound to `first`, whose authority holds e1. The board
+  /// then draws e2 over a pasted file, and `first` takes both.
+  async function drewForItsFirstSession(first: SessionStub) {
+    const props = proxy({
+      content: JSON.stringify({ elements: [wireEl("e1", 1)] }),
+      dark: false,
+      onSceneChange: () => {},
+      session: first as unknown as SceneSession | null,
+    });
+    const target = document.createElement("div");
+    document.body.append(target);
+    mounted.push(mount(ExcalidrawCanvas, { target, props: props as ComponentProps<typeof ExcalidrawCanvas> }));
+    await vi.waitFor(() => expect(renderMock).toHaveBeenCalled());
+    const rendered = renderedBoard();
+    const api = fakeApi([wireEl("e1", 1)], () => rendered.onChange());
+    rendered.excalidrawAPI(api);
+    await vi.waitFor(() => expect(first.bindCanvas).toHaveBeenCalled());
+    const binding = boundTo(first);
+    binding.applySnapshot([wireEl("e1", 1)], undefined, {});
+    api.setFiles(PASTED);
+    api.setElements([wireEl("e1", 1), wireEl("e2", 1)]);
+    binding.flushPendingLocal();
+    // Taken, so noted: nothing is offered a second time.
+    binding.flushPendingLocal();
+    expect({ offered: offered(first), files: first.pushScene.mock.calls[0]![2] }).toEqual({ offered: [["e2"]], files: PASTED });
+    const give = async (session: SessionStub | null) => {
+      props.session = session as unknown as SceneSession | null;
+      flushSync();
+      await tick();
+    };
+    return { api, binding, give };
+  }
+
+  test("a stroke and a file the first session took are offered to the session that takes its place, whose authority lacks them", async () => {
+    const first = stubSession();
+    const next = stubSession();
+    const board = await drewForItsFirstSession(first);
+    await board.give(next);
+    // The file the move brought was written before e2: the snapshot of the
+    // session at the new path holds e1 alone.
+    boundTo(next).applySnapshot([wireEl("e1", 1)], undefined, {});
+    boundTo(next).flushPendingLocal();
+
+    expect({ unbound: first.unbindCanvas.mock.calls.length, offered: offered(next), files: next.pushScene.mock.calls[0]?.[2] }).toEqual({
+      unbound: 1, offered: [["e2"]], files: PASTED,
+    });
+  });
+
+  test("what the next session's snapshot holds is noted as its own and offered to nobody", async () => {
+    const first = stubSession();
+    const next = stubSession();
+    const board = await drewForItsFirstSession(first);
+    await board.give(next);
+    boundTo(next).applySnapshot([wireEl("e1", 1), wireEl("e2", 1)], undefined, PASTED);
+    boundTo(next).flushPendingLocal();
+
+    expect(offered(next)).toEqual([]);
+  });
+
+  // A guard: the prop goes through null and back to the same session at a
+  // reload and at a remount inside the release linger, and that session's
+  // authority still holds what it took.
+  test("the same session bound again is offered nothing it took", async () => {
+    const first = stubSession();
+    const board = await drewForItsFirstSession(first);
+    await board.give(null);
+    await board.give(first);
+    board.binding.flushPendingLocal();
+
+    expect({ bound: first.bindCanvas.mock.calls.length, offered: offered(first) }).toEqual({ bound: 2, offered: [["e2"]] });
+  });
+});
+
 describe("the buffer the classic PUT would carry", () => {
   test("flushes the last stroke before unmounting the React root", async () => {
     vi.useFakeTimers();

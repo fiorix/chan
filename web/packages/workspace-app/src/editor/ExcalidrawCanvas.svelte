@@ -217,6 +217,25 @@
   const unmarkedAtAuthority = new Set<string>();
   /// File ids the authority already knows (pushed by us or fanned in).
   const knownFiles = new Set<string>();
+  /// The session whose authority the notes above are of. A rename gives the
+  /// tab a session at its new path while this board stays mounted, and that
+  /// session's authority is built from the file the move brought: it lacks
+  /// what the first session took and had not written. A note kept from the
+  /// first session would keep that stroke, or that file, out of every push to
+  /// the second, and the tab would read saved over a file without it. So the
+  /// versions and the files are dropped where another session binds, and its
+  /// snapshot notes what its authority holds: the board offers the rest.
+  /// Until that snapshot the board has noted nothing, so its whole scene
+  /// counts as its own, as on a board bound for the first time. The images'
+  /// entries go with their versions, beside which alone they are read.
+  let notedFor: SceneSession | null = null;
+
+  function noteFor(s: SceneSession): void {
+    if (notedFor === s) return;
+    notedFor = s;
+    lastBroadcast.clear();
+    knownFiles.clear();
+  }
   /// The board's appState as the serializer keeps it, from the latest seed,
   /// serialize or adopt, and the appState this window's changes are counted
   /// from: what the board took at its last seed or adopt, or held at its last
@@ -524,10 +543,15 @@
   // library's task and this effect in the microtask after it; one the content
   // effect makes, when a load ends after the init, is followed by this effect
   // in a later pass of the same flush. No socket frame lands between the two.
+  // What the board noted as the authority's goes before another session binds
+  // (`noteFor`); the same session bound again keeps it.
   $effect(() => {
     const s = session;
     if (!s || !seededOnce) return;
-    untrack(() => s.bindCanvas(binding));
+    untrack(() => {
+      noteFor(s);
+      s.bindCanvas(binding);
+    });
     return () => s.unbindCanvas(binding);
   });
 
