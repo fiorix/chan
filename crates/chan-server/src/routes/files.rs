@@ -18457,6 +18457,19 @@ mod text_safety_tests {
         for (name, bytes, control) in paths {
             std::fs::write(root.path().join(name), bytes).unwrap();
             std::fs::write(root.path().join(control), bytes).unwrap();
+            // The reads below compare whole answers, the file's time among
+            // them, and two writes need not land on one time: the control
+            // takes the time of the file back at the removed path.
+            let modified = std::fs::metadata(root.path().join(name))
+                .unwrap()
+                .modified()
+                .unwrap();
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(root.path().join(control))
+                .unwrap()
+                .set_times(std::fs::FileTimes::new().set_modified(modified))
+                .unwrap();
         }
         crate::doc_sessions::reconcile_session(page.session(), &workspace).await;
         for (canvas, _) in &canvases {
