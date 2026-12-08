@@ -79,6 +79,8 @@ import {
   hasAnyTab,
   hasBrowserTab,
   hasGraphTab,
+  holdsGoneDraftText,
+  holdsOnlyCopyText,
   holdsUnsavedText,
   layout,
   layoutHasDurableContent,
@@ -1778,13 +1780,21 @@ function paneTabTitle(tab: Tab): string {
 }
 
 /// The close-blocker for a tab, or null when it closes freely. A non-null
-/// reason means `cs pane close*` needs `--force`: an unsaved file or a live
-/// terminal. Mirrors the query's `dirty` / `live` flags from public fields.
-/// For a tab attached to a live doc session, `content !== saved` means
-/// "local edits the authority has not confirmed yet" (tab.saved tracks the
-/// confirmed shadow), which is exactly what should block an unforced close.
+/// reason means `cs pane close*` needs `--force`: a file tab that holds text
+/// that may be its only copy, or a live terminal. Mirrors the query's
+/// `dirty` / `live` flags from public fields. For a tab attached to a live
+/// doc session, `content !== saved` means "local edits the authority has not
+/// confirmed yet" (tab.saved tracks the confirmed shadow), which is exactly
+/// what should block an unforced close. A tab whose file went, or whose
+/// draft is gone, may hold the only copy of its text however it reads
+/// (`holdsOnlyCopyText`): the UI close asks before it drops that text, and
+/// an unforced close from the CLI is refused, saying so.
 function paneCloseBlock(tab: Tab): string | null {
-  if (tab.kind === "file" && holdsUnsavedText(tab)) return "unsaved changes";
+  if (tab.kind === "file") {
+    if (holdsUnsavedText(tab)) return "unsaved changes";
+    if (holdsGoneDraftText(tab)) return "may hold the only copy of a draft that is gone";
+    if (holdsOnlyCopyText(tab)) return "may hold the only copy of a missing file";
+  }
   if (tab.kind === "terminal" && tab.terminalSessionId) return "live terminal";
   return null;
 }
@@ -1811,8 +1821,9 @@ function paneQueryTab(
   };
   // For attached tabs `saved` is the doc session's confirmed shadow, so
   // `dirty` reads as "unconfirmed local edits" (sub-second transient);
-  // for classic tabs it stays "unsaved against disk".
-  if (tab.kind === "file") snap.dirty = holdsUnsavedText(tab);
+  // for classic tabs it stays "unsaved against disk". A missing file's or a
+  // gone draft's text reads dirty too: it may be the only copy.
+  if (tab.kind === "file") snap.dirty = holdsOnlyCopyText(tab);
   if (tab.kind === "terminal") snap.live = !!tab.terminalSessionId;
   return snap;
 }

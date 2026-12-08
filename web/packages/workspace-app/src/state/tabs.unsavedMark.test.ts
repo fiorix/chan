@@ -9,6 +9,7 @@
 
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { api, sessionWindowId } from "../api/client";
+import { draftClientPath } from "../api/fileIdentity";
 import { fileTab, readTab, resetLayout } from "../__tests__/tabs";
 import { confirmState, resolveConfirm } from "./confirm.svelte";
 import { onWatchEvent } from "./store.svelte";
@@ -84,6 +85,38 @@ describe("a tab left unsaved by a session that ended, its buffer equal to its sa
       dirty: queried.panes[0]!.sides.a.tabs.find(t => t.id === "left")?.dirty }).toEqual({
       ok: false, blocked: [{ tab: "a.md", reason: "unsaved changes" }], open: true, dirty: true,
     });
+  });
+
+  // A tab whose file went, or whose draft is gone, may hold the only copy of
+  // its text however it reads: an unforced close from the CLI, of the tab,
+  // its pane or every pane, is refused for it as for an unsaved one, and the
+  // reason says why.
+  test.each([
+    ["a missing file's tab that reads saved", PATH, "may hold the only copy of a missing file"],
+    ["a gone draft's tab that reads saved", draftClientPath({ path: "untitled/draft.md", draft_id: "v1:gone" }),
+      "may hold the only copy of a draft that is gone"],
+  ] as const)("%s: an unforced pane close is blocked for it, and a pane query reports it dirty", async (_what, path, reason) => {
+    resetLayout([fileTab({ id: "left", path, mode: "source", content: "mine", saved: "mine", savedMtime: 1,
+      savedMtimeNs: "1000000000", fileMissing: { path, fragment: null } })]);
+    const closes = [];
+    for (const op of [{ kind: "close_tab", pane_id: "pane-test", tab_id: "left" }, { kind: "close_pane", pane_id: "pane-test" },
+      { kind: "close_all" }]) {
+      const closed = await windowCommand("pane_exec", op);
+      closes.push({ ok: closed.ok, reasons: (closed.blocked as { reason: string }[]).map(b => b.reason) });
+    }
+    const queried = await windowCommand("pane_query") as { panes: { sides: { a: { tabs: { id: string; dirty?: boolean }[] } } }[] };
+    expect({ closes, open: readTab("left")?.content, asked: confirmState.open,
+      dirty: queried.panes[0]!.sides.a.tabs.find(t => t.id === "left")?.dirty }).toEqual({
+      closes: [{ ok: false, reasons: [reason] }, { ok: false, reasons: [reason] }, { ok: false, reasons: [reason] }],
+      open: "mine", asked: false, dirty: true,
+    });
+  });
+
+  // A guard: a missing file's tab that holds no text has nothing to lose.
+  test("an unforced pane close of a missing file's tab that holds no text closes it", async () => {
+    resetLayout([fileTab({ id: "left", path: PATH, mode: "source", content: "", saved: "", fileMissing: { path: PATH, fragment: null } })]);
+    const closed = await windowCommand("pane_exec", { kind: "close_tab", pane_id: "pane-test", tab_id: "left" });
+    expect({ ok: closed.ok, blocked: closed.blocked, open: readTab("left") !== undefined }).toEqual({ ok: true, blocked: [], open: false });
   });
 
   test("a layout from another window that no longer holds it does not drop it", () => {
