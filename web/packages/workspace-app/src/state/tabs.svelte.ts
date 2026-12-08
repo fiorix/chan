@@ -5513,7 +5513,7 @@ export function enterPaneMode(): void {
   if (paneMode.active) return;
   flushLayoutEdits(layout);
   paneMode.draft = cloneLayoutState(layout, draftTab);
-  paneModeEntryFileTabs = layoutFileTabIds();
+  paneModeEntryTabs = layoutTabIds();
   paneMode.active = true;
   paneMode.spawnIntent = null;
   paneMode.stale = false;
@@ -5597,34 +5597,36 @@ function draftLetsGoOfClosedFileTab(tabId: string): void {
   }
 }
 
-/// The ids of the file tabs the layout held when the mode was entered. The
-/// draft places exactly these, so a layout that has since gained or lost one
-/// (a close, a move to another window, a file opened from outside the mode)
-/// is not the layout the draft arranged: the commit would put back a tab
-/// that was closed or drop one that was opened, so the draft is stale and
-/// only Escape ends the mode.
-let paneModeEntryFileTabs = new Set<string>();
+/// The ids of the tabs the layout held when the mode was entered, of every
+/// kind. The draft places exactly these and what it stages, so a layout that
+/// has since gained or lost one (a close, a terminal that ended, a move to
+/// another window, a tab opened from outside the mode) is not the layout the
+/// draft arranged: the commit would put back a tab that was closed, a
+/// terminal with its session gone, or drop one that was opened, so the
+/// draft is stale and only Escape ends the mode. A tab the draft staged is
+/// in no pane of the layout before the commit, so it is never counted here.
+let paneModeEntryTabs = new Set<string>();
 
-function layoutFileTabIds(): Set<string> {
+function layoutTabIds(): Set<string> {
   const ids = new Set<string>();
   for (const node of Object.values(layout.nodes)) {
     if (node.kind !== "leaf") continue;
-    for (const t of allPaneTabs(node)) if (t.kind === "file") ids.add(t.id);
+    for (const t of allPaneTabs(node)) ids.add(t.id);
   }
   return ids;
 }
 
-function layoutFileTabsMoved(): boolean {
-  const now = layoutFileTabIds();
-  if (now.size !== paneModeEntryFileTabs.size) return true;
-  for (const id of now) if (!paneModeEntryFileTabs.has(id)) return true;
+function layoutTabsMoved(): boolean {
+  const now = layoutTabIds();
+  if (now.size !== paneModeEntryTabs.size) return true;
+  for (const id of now) if (!paneModeEntryTabs.has(id)) return true;
   return false;
 }
 
 /// Seal the draft. In a tmux window the live tree stays tmux's: the caller
 /// sends what the draft staged (`paneMode.tmux`, read before this call) and
 /// tmux's next layout shows it, so only the focus moves, to the draft's pane
-/// when tmux still shows it. A draft whose layout gained or lost a file tab
+/// when tmux still shows it. A draft whose layout gained or lost a tab
 /// during the mode is stale and is not sealed.
 ///
 /// A draft that is not sealed stays up, stale, until Escape, so the mode
@@ -5638,7 +5640,7 @@ export function commitPaneMode(): void {
       layout.activePaneId = paneMode.draft.activePaneId;
     }
   } else {
-    if (layoutFileTabsMoved()) {
+    if (layoutTabsMoved()) {
       markPaneModeStale();
       return;
     }

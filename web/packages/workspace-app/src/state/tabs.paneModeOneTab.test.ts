@@ -10,7 +10,8 @@
 // close names the pane that draws its tab, the draft's during the mode, and
 // closes the tab the layout holds, which the draft then lets go of too. So
 // does what lets a tab go after its drag to another window. A reorder or a
-// move that names a pane only the draft has does nothing.
+// move that names a pane only the draft has does nothing. A layout that
+// gained or lost a tab of any kind during the mode makes the draft stale.
 
 import { afterEach, describe, expect, test, vi } from "vitest";
 
@@ -18,8 +19,9 @@ import { api } from "../api/client";
 import { fileTab, readTab, resetLayout, terminalTab } from "../__tests__/tabs";
 import {
   activeLayout, cancelPaneMode, closeFileTabAfterMove, closeTab, closeTabsInPane, commitPaneMode, enterPaneMode, layout,
-  liveFileTabById, moveActiveTabToSide, moveTab, paneMode, paneModeOpenTerminal, paneModeSplit, paneModeSwap,
-  registerTerminalCloseSink, reorderTab, shouldCloseTabAfterDragEnd, splitPane, type FileTab, type LeafNode, type Tab,
+  liveFileTabById, moveActiveTabToSide, moveTab, openTerminalInPane, paneMode, paneModeOpenTerminal, paneModeSplit,
+  paneModeSwap, registerTerminalCloseSink, reorderTab, shouldCloseTabAfterDragEnd, splitPane, type FileTab, type LeafNode,
+  type Tab,
 } from "./tabs.svelte";
 
 afterEach(() => {
@@ -268,6 +270,79 @@ describe("a close that names the pane the draft shows a tab in closes the layout
     await closeTab(second, staged.id).finally(unregister);
 
     expect({ asked, shown: shownIn(staged.id) }).toEqual({ asked: 0, shown: second });
+  });
+});
+
+describe("a layout that gained or lost a tab of another kind during the mode makes the draft stale", () => {
+  /// A terminal and the doc in one pane. Answers the pane and a count of the
+  /// times the terminal was asked to end.
+  function terminalAndDoc(): { pane: LeafNode; ended: () => number; forget: () => void } {
+    const pane = resetLayout([terminalTab({ id: "term" }), fileTab({ id: "doc", mode: "source", content: "hello", saved: "hello" })]);
+    let ended = 0;
+    const forget = registerTerminalCloseSink("term", () => void (ended += 1));
+    return { pane, ended: () => ended, forget };
+  }
+
+  /// What Enter leaves, and then Escape.
+  function endOfMode(pane: LeafNode): unknown {
+    commitPaneMode();
+    const afterEnter = { active: paneMode.active, stale: paneMode.stale, held: pane.tabs.map((t) => t.id) };
+    cancelPaneMode();
+    return { afterEnter, active: paneMode.active, held: (layout.nodes[layout.rootId] as LeafNode).tabs.map((t) => t.id) };
+  }
+
+  test("a terminal closed during the mode is not put back by Enter, which does nothing, and Escape ends the mode", async () => {
+    const { pane, ended, forget } = terminalAndDoc();
+    enterPaneMode();
+
+    await closeTab(pane.id, "term", { force: true }).finally(forget);
+
+    expect({ ended: ended(), ...(endOfMode(pane) as object) }).toEqual({
+      ended: 1,
+      afterEnter: { active: true, stale: true, held: ["doc"] },
+      active: false,
+      held: ["doc"],
+    });
+  });
+
+  test("a terminal the layout gained from outside the mode is not dropped by Enter, which does nothing, and Escape ends the mode", () => {
+    const { pane, forget } = terminalAndDoc();
+    enterPaneMode();
+
+    const opened = openTerminalInPane(pane.id)!;
+    forget();
+
+    expect(endOfMode(pane)).toEqual({
+      afterEnter: { active: true, stale: true, held: ["term", "doc", opened.id] },
+      active: false,
+      held: ["term", "doc", opened.id],
+    });
+  });
+
+  test("a terminal closed and another opened, the count as it was: Enter does nothing", async () => {
+    const { pane, forget } = terminalAndDoc();
+    enterPaneMode();
+
+    await closeTab(pane.id, "term", { force: true }).finally(forget);
+    const opened = openTerminalInPane(pane.id)!;
+
+    expect(endOfMode(pane)).toEqual({
+      afterEnter: { active: true, stale: true, held: ["doc", opened.id] },
+      active: false,
+      held: ["doc", opened.id],
+    });
+  });
+
+  test("a terminal the draft staged is not the layout's gain: Enter commits it", () => {
+    const { pane, forget } = terminalAndDoc();
+    enterPaneMode();
+    paneModeOpenTerminal();
+    forget();
+
+    commitPaneMode();
+
+    expect({ active: paneMode.active, kinds: (layout.nodes[pane.id] as LeafNode).tabs.map((t) => t.kind) })
+      .toEqual({ active: false, kinds: ["terminal", "file", "terminal"] });
   });
 });
 
