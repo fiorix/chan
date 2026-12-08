@@ -2358,6 +2358,9 @@ export class DocSession {
     const heldVersion = this.haveSnapshot ? this.shadowVersion : this.tab.authorityVersion ?? null;
     const otherObject = heldVersion !== null &&
       versionLineage(this.haveSnapshot ? this.shadowEpoch : this.tab.authorityEpoch, epoch) === "other";
+    // A push the tab left in doubt at this path can still land in the object
+    // this snapshot is from (`judgePushLeftHere`).
+    let leftCanLand = false;
     if (f.doc.indexOf("\r") !== -1) {
       // CodeMirror normalizes CR/CRLF on input, so client-side UTF-16
       // offsets would desync from the authority's exact text. Degrade to
@@ -2408,6 +2411,7 @@ export class DocSession {
         // differs from the server's is kept and the person chooses.
         this.firstAttachUnknownPush = true;
       }
+      leftCanLand = this.judgePushLeftHere(f.version, epoch);
     }
     const batch = this.batch;
     let keepState = false;
@@ -2531,7 +2535,9 @@ export class DocSession {
     this.needsSnapshot = false;
     this.clearAttachTimer();
     this.onChannelUp();
-    if (this.discardedVersion !== null && (otherObject || f.version !== this.discardedVersion)) {
+    // A fence set for a push left at this path is this object's own, whatever
+    // object the tab names as its base.
+    if (this.discardedVersion !== null && ((otherObject && !leftCanLand) || f.version !== this.discardedVersion)) {
       this.discardedVersion = null;
       if (!this.batch && !this.pushInFlight) this.pushOutcomeUnresolved = false;
     }
@@ -2804,6 +2810,38 @@ export class DocSession {
     }
     if (!this.view) this.promoteIfChannelUp();
     return true;
+  }
+
+  /// Judge, at this session's first snapshot, a push the tab left in doubt at
+  /// this path before a rename took it away (`pushesLeftBehind`), and say
+  /// whether it can still land. The session the tab had at the path it went
+  /// to met another server object and ended the tab's own mark of the push,
+  /// which could not land there. The object it was sent to stayed here. Where
+  /// this snapshot is from that object, still at the version the push can
+  /// land at, the push may arrive yet, so a tab that holds text past its base
+  /// attaches none of it: its text holds the edit the push carries, and sent
+  /// again beside a push that then lands the edit would be in the document
+  /// twice. The tab keeps its text and asks, with the wait on that version a
+  /// push in doubt at its own version has (`discardedVersion`), and names the
+  /// push's text again for whichever session meets it next. Any other answer
+  /// ends the record: an object past that version answers the push stale if
+  /// it arrives, another object means the first is gone, and a tab that holds
+  /// nothing past its base takes the server's text and has nothing of the
+  /// push's to send.
+  private judgePushLeftHere(version: number, epoch: string | null): boolean {
+    const left = this.tab.pushesLeftBehind?.find((p) => p.path === this.path);
+    if (left === undefined) return false;
+    if (versionLineage(left.epoch, epoch) !== "other" && version === left.version &&
+        lf(this.tab.content) !== this.firstAttachBase) {
+      this.firstAttachMustHold = true;
+      if (this.choiceReason !== "commit") this.choiceReason = "unconfirmed";
+      this.discardedVersion = left.version;
+      this.tab.lastLivePushText = left.sent;
+      return true;
+    }
+    const others = this.tab.pushesLeftBehind!.filter((p) => p !== left);
+    this.tab.pushesLeftBehind = others.length > 0 ? others : undefined;
+    return false;
   }
 
   private endFirstAttachChoice(): void {

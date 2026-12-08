@@ -1677,6 +1677,43 @@ describe("a Reload's install over a push an ended session left in doubt", () => 
   });
 });
 
+describe("a push left in doubt at a path a rename takes the tab from", () => {
+  const DOUBT = { unresolvedLivePush: true, lastLivePushText: "importantY", authorityVersion: 3, authorityEpoch: "object-1" };
+  const left = () => readTab(TAB)!.pushesLeftBehind ?? null;
+
+  test("is recorded for that path with the object and version it can land at, and once: a second rename before any session judged it records it for no other path", () => {
+    resetLayout([heldTab(DOUBT)]);
+    rekeyTabsForRename(PATH, "notes/b.md");
+    const once = left();
+    rekeyTabsForRename("notes/b.md", "notes/c.md");
+
+    const record = [{ path: PATH, epoch: "object-1", version: 3, sent: "importantY" }];
+    expect({ once, twice: left() }).toEqual({ once: record, twice: record });
+  });
+
+  // A guard: a tab with no push in doubt, or none whose text it knows, leaves
+  // nothing behind.
+  test.each([
+    ["no push in doubt", { ...DOUBT, unresolvedLivePush: false }],
+    ["a push given up for the server's text, whose text the tab does not hold", { ...DOUBT, lastLivePushText: undefined }],
+  ])("%s records nothing", (_what, over) => {
+    resetLayout([heldTab(over)]);
+    rekeyTabsForRename(PATH, "notes/b.md");
+
+    expect(left()).toBeNull();
+  });
+
+  test("ends at a Reload's install, with the buffer the push's edit was in", async () => {
+    resetLayout([heldTab(DOUBT)]);
+    rekeyTabsForRename(PATH, "notes/b.md");
+    rekeyTabsForRename("notes/b.md", PATH);
+    const recorded = left()?.length ?? 0;
+    await reloadTabFromDisk(TAB);
+
+    expect({ recorded, after: left() }).toEqual({ recorded: 1, after: null });
+  });
+});
+
 describe("an Overwrite chosen while a Reload reads", () => {
   test("and a rename that ends that Reload: the next save names the base the text descends from and meets the file as the write conflict, not replaced", async () => {
     vi.stubGlobal("crypto", webcrypto);

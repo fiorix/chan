@@ -27,7 +27,7 @@ import {
 } from "./docSync.svelte";
 import {
   activeLayout, cancelPaneMode, conflictDialog, DOC_SAVE_SENTENCES, isDirty, liveFileTabById,
-  overwriteConflictedTab, reloadConflictedTab, saveTab, type FileTab,
+  overwriteConflictedTab, rekeyTabsForRename, reloadConflictedTab, saveTab, type FileTab,
 } from "./tabs.svelte";
 
 Range.prototype.getClientRects = () => [] as unknown as DOMRectList;
@@ -1775,3 +1775,150 @@ describe("a push the server refuses", () => {
       .toEqual({ saveError: DOC_SAVE_SENTENCES.stopped, livePush: true, state: "off", writer: "helloAB" });
   });
 });
+
+// A rename takes the tab to a path whose session is another server object,
+// while the object its push went to stays at the path it left and can still
+// take that push. What the session at the new path hears says nothing of the
+// first object, so the doubt stands for the path the push was sent on: a
+// rename back meets that object again, and the tab must not send the edit a
+// second time beside a push that can still land.
+describe("a push in doubt at the path a rename took the tab from", () => {
+  const A = "notes/a.md";
+  const B = "notes/b.md";
+
+  /// The writer's tab follows its file from one path to the other and a
+  /// session takes it there, as its host does: the session at the path it
+  /// left is released with whatever it had on the wire.
+  async function renamed(f: Fixture, from: string, to: string): Promise<Socket> {
+    f.view.destroy(); editors.splice(editors.indexOf(f.view), 1);
+    rekeyTabsForRename(from, to);
+    f.session = acquireDocSession(writer())!;
+    f.view = mount(writer(), f.session);
+    await micro();
+    return last();
+  }
+
+  /// The writer types "A", which goes out and is not read, and its file is
+  /// renamed: the tab leaves the path with that push on the wire, and at the
+  /// new path meets the object there, which holds `there`.
+  async function away(there: string) {
+    const f = await setup();
+    append(f.view, "A"); await micro();
+    expect(f.socket.pushes(), "fixture: the edit is on the wire, unread").toHaveLength(1);
+    const first = f.authority;
+    const elsewhere = new Authority(there);
+    const socket = await renamed(f, A, B);
+    elsewhere.attach(socket); await socket.drain();
+    return { f, first, elsewhere, socket };
+  }
+
+  /// Back at the first path, attached to the object the push went to.
+  async function back(f: Fixture, first: Authority) {
+    const socket = await renamed(f, B, A);
+    first.attach(socket); await socket.drain();
+    return socket;
+  }
+
+  test("renamed away and back with its text held for a choice: it asks at the object the push can still land in, sends nothing, and the edit lands once", async () => {
+    // Another program changed the file after the move, so the tab asks there.
+    const { f, first } = await away("theirs");
+    const there = { choice: f.session.firstAttachChoicePending(), livePush: writer().unresolvedLivePush === true, writer: text(f.view) };
+    const socket = await back(f, first);
+    const met = { choice: f.session.firstAttachChoicePending(), fenced: f.session.isHoldingDiscardedBatch(),
+      sent: socket.pushes().length, reason: writer().doc?.choiceReason ?? null, writer: text(f.view) };
+    // The first push is read at last, and whatever the page sent since.
+    await first.settle();
+
+    expect({ there, met, accepted: first.accepted.length, server: first.text.toString(), writer: text(f.view),
+      fenced: f.session.isHoldingDiscardedBatch() }).toEqual({
+      there: { choice: true, livePush: false, writer: "helloA" },
+      met: { choice: true, fenced: true, sent: 0, reason: "unconfirmed", writer: "helloA" },
+      accepted: 1, server: "helloA", writer: "helloA", fenced: false,
+    });
+  });
+
+  test("renamed away, attached there with the edit sent again, and renamed back: the first push is still in doubt where it was sent", async () => {
+    // The file moved with the text the push was based on: the edit is sent
+    // once to the object there, and that push is unread too at the rename back.
+    const { f, first, socket: thereSocket } = await away("hello");
+    expect({ choice: f.session.firstAttachChoicePending(), sent: thereSocket.pushes().length })
+      .toEqual({ choice: false, sent: 1 });
+    const socket = await back(f, first);
+    const met = { choice: f.session.firstAttachChoicePending(), fenced: f.session.isHoldingDiscardedBatch(), sent: socket.pushes().length };
+    await first.settle();
+
+    expect({ met, accepted: first.accepted.length, server: first.text.toString(), writer: text(f.view) }).toEqual({
+      met: { choice: true, fenced: true, sent: 0 }, accepted: 1, server: "helloA", writer: "helloA",
+    });
+  });
+
+  // A guard: an answered push asks nothing. The object has moved past the
+  // version the push could land at, so the text decides as for any tab.
+  test("renamed away and back after the push landed: the object has moved on, and nothing is asked", async () => {
+    const { f, first } = await away("theirs");
+    while (f.socket.outbound.length) first.process(f.socket);
+    expect(first.text.toString()).toBe("helloA");
+    const socket = await back(f, first);
+    const met = { choice: f.session.firstAttachChoicePending(), fenced: f.session.isHoldingDiscardedBatch(), sent: socket.pushes().length };
+    await first.settle();
+
+    expect({ met, accepted: first.accepted.length, server: first.text.toString(), writer: text(f.view), dirty: isDirty(writer()) }).toEqual({
+      met: { choice: false, fenced: false, sent: 0 }, accepted: 1, server: "helloA", writer: "helloA", dirty: false,
+    });
+  });
+
+  // A guard: the record is of one version of one object. Past it, the push is
+  // answered: the record ends, and a tab whose text is not the server's asks
+  // as a tab that carries the unsaved mark does, with no wait on that push.
+  test("renamed away and back after the push landed and another writer edited: the record ends, and no wait on the push is kept", async () => {
+    const { f, first } = await away("theirs");
+    const recorded = writer().pushesLeftBehind ?? null;
+    while (f.socket.outbound.length) first.process(f.socket);
+    first.httpWrite("helloA!");
+    const socket = await back(f, first);
+
+    expect({ recorded, choice: f.session.firstAttachChoicePending(), fenced: f.session.isHoldingDiscardedBatch(),
+      sent: socket.pushes().length, left: writer().pushesLeftBehind ?? null, writer: text(f.view),
+      server: first.text.toString() }).toEqual({
+      recorded: [{ path: A, epoch: first.epoch, version: 0, sent: "helloA" }],
+      choice: true, fenced: false, sent: 0, left: null, writer: "helloA", server: "helloA!",
+    });
+  });
+
+  // A guard: a tab that gave its edit up holds nothing of the push's to send.
+  // It takes the server's text as a clean tab does, and the push, when it
+  // lands, reaches it as the server's text.
+  test("renamed away, the edit given up there for the server's text, and renamed back: nothing is asked, and the push that lands reaches the tab as the server's text", async () => {
+    const { f, first } = await away("theirs");
+    expect(f.session.chooseFirstAttach("reload")).toBe(true);
+    await micro();
+    const gaveUp = { writer: text(f.view), dirty: isDirty(writer()) };
+    const socket = await back(f, first);
+    const met = { choice: f.session.firstAttachChoicePending(), fenced: f.session.isHoldingDiscardedBatch(),
+      sent: socket.pushes().length, left: writer().pushesLeftBehind ?? null, writer: text(f.view) };
+    await first.settle();
+
+    expect({ gaveUp, met, accepted: first.accepted.length, server: first.text.toString(), writer: text(f.view) }).toEqual({
+      gaveUp: { writer: "theirs", dirty: false },
+      met: { choice: false, fenced: false, sent: 0, left: null, writer: "hello" },
+      accepted: 1, server: "helloA", writer: "helloA",
+    });
+  });
+
+  // A guard: another object at the path means the first is gone, whatever
+  // number it counts: the push cannot land, and the edit is sent once.
+  test("renamed away and back to another object at the same number: the push cannot land there, and the edit is sent once", async () => {
+    const { f, first } = await away("theirs");
+    const rebuilt = first.replacedBy("hello");
+    const socket = await back(f, rebuilt);
+    const met = { choice: f.session.firstAttachChoicePending(), fenced: f.session.isHoldingDiscardedBatch(),
+      sent: socket.pushes().length, left: writer().pushesLeftBehind ?? null };
+    while (f.socket.outbound.length) first.process(f.socket);
+    await rebuilt.settle();
+
+    expect({ met, old: first.accepted.length, accepted: rebuilt.accepted.length, server: rebuilt.text.toString(), writer: text(f.view) }).toEqual({
+      met: { choice: false, fenced: false, sent: 1, left: null }, old: 0, accepted: 1, server: "helloA", writer: "helloA",
+    });
+  });
+});
+

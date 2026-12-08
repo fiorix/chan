@@ -298,13 +298,15 @@ function snapshot(s: Sess): Frame {
 
 /// The server takes a dial: the hello, then the attach's answer. A resume
 /// that names this object inside its log is answered incrementally, any
-/// other attach with a snapshot; a session whose file went says so again.
+/// other attach with a snapshot; a session whose file went says so again,
+/// unless a file is back at its path, which it folds in before it answers.
 function attach(sock: Sock): void {
   sweep();
   sock.readyState = 1;
   sock.onopen?.();
   sock.inbound.push({ type: "hello" });
   let s = w.sessions.get(sock.path);
+  if (s?.removed && w.files.has(s.path)) reconcileRemoved(s);
   if (!s) {
     const file = w.files.get(sock.path);
     if (!file) {
@@ -557,6 +559,9 @@ function move(from: string, to: string): void {
   w.ext.delete(from);
   if (did) w.ext.set(to, did);
   reconcile(from);
+  // A session that held a conflict over the destination's missing file
+  // holds it over the file that arrived.
+  if (w.sessions.get(to)?.conflicted) reconcile(to);
 }
 
 /// An answer the server has computed and the page has not received.
@@ -686,12 +691,13 @@ const EVENTS: Record<string, Event> = {
   overwriteServer: { on: () => live()?.doc?.firstAttachChoice === true, act: () => { decided(); chooseFirstAttachForTab(w.tabId, "overwrite"); } },
   overwriteDisk: { on: () => live()?.diskConflicted === true && !confirmState.open, act: () => quiet(overwriteDiskConflict(w.tabId)) },
   saveHere: { on: () => Boolean(live()?.fileMissing), act: () => { decided(); quiet(saveMissingTabHere(w.tabId)); } },
-  // Two renames are held back (`OPEN`). One back to a path whose session
-  // object the server still holds: a push left in doubt by the first rename
-  // can land on that object meanwhile, and the tab that attaches to it again
-  // sends the edit once more. And one while the session at the tab's path
-  // holds text its file lacks: the move takes the file without that text,
-  // and the tab goes with it naming the text as saved.
+  // Two renames are held back. One back to a path whose session object the
+  // server still holds: the model takes a push into a session that let its
+  // file go and writes that file again, and the text that write leaves is
+  // then one another program can put back, the person's own among it. And
+  // one while the session at the tab's path holds text its file lacks
+  // (`OPEN`): the move takes the file without that text, and the tab goes
+  // with it naming the text as saved.
   rename: { on: () => {
     const t = live();
     if (t === undefined || !w.files.has(t.path)) return false;
@@ -1267,6 +1273,11 @@ const SCHEDULES: Record<string, readonly string[]> = {
     "dial wsAll drop remove reload type close",
     "reload reload http t35 type moveOut",
   ],
+  "a push in doubt across a rename away and back lands once": [
+    "dial wsAll type srvRead type !rename wsAll http dial ws ws !rename http",
+    "dial wsAll type srvRead type !rename wsAll http dial ws ws !rename http dial wsAll overwriteServer",
+    "dial wsAll type rename http extEdit dial wsAll !rename http",
+  ],
   "Overwrite server text met by another writer's change keeps the person's text whole": [
     "extEdit type peer type dial wsAll overwriteServer revert",
     "extEdit type peer type dial wsAll overwriteServer peer",
@@ -1280,11 +1291,6 @@ const SCHEDULES: Record<string, readonly string[]> = {
 /// event written with a leading "!" is let through where the walks would
 /// hold it back.
 const OPEN: Record<string, string> = {
-  // A push still unread when a rename releases its session lands on that
-  // session object afterwards. The tab is renamed back, attaches to that
-  // object again and sends the edit once more.
-  "a push in doubt across a rename away and back lands once":
-    "dial wsAll type srvRead type !rename wsAll http dial ws ws !rename http",
   // The server took a peer's edit and had not written it when the file was
   // renamed: the edit stays with the session at the old path, the file at
   // the new one never holds it, and the tab that went with the file reads

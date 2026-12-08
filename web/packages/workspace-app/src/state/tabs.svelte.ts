@@ -500,6 +500,10 @@ export type FileTab = {
   /// The next first snapshot can distinguish our own landed edit from a
   /// different writer without guessing from an acknowledgement timeout.
   lastLivePushText?: string;
+  /// The pushes this tab's document sessions left in doubt at paths a rename
+  /// has since taken the tab from, one a path (`leavePushBehind`). Not
+  /// persisted.
+  pushesLeftBehind?: PushLeftBehind[];
   /// Whether the floating style toolbar (top-left of the editor
   /// canvas) is mounted for this tab. The user's explicit show /
   /// hide preference from the tab menu (a layer above the hover-
@@ -3989,6 +3993,9 @@ async function loadTabContent(
     t.refusedUnwritten = false;
     t.unresolvedLivePush = false;
     t.lastLivePushText = undefined;
+    // A push left in doubt at another path carried an edit of the buffer this
+    // install replaces.
+    t.pushesLeftBehind = undefined;
     // A read that names the file's time gives the tab a token, so a Save
     // here's create only ends, on the tab's own path or a re-open's.
     if (namesFileTime(r)) t.createOnly = false;
@@ -5119,6 +5126,7 @@ const TAB_CLONE_DECISIONS: Record<TabFieldName, "carry" | "drop"> = {
   fileKind: "carry",
   fileMissing: "carry",
   lastLivePushText: "carry",
+  pushesLeftBehind: "carry",
   filters: "carry",
   fsWritable: "carry",
   group: "carry",
@@ -5284,6 +5292,7 @@ function cloneTab(src: Tab): Tab {
   if (clone.slidePreview) clone.slidePreview = { ...clone.slidePreview };
   if (clone.caret) clone.caret = { ...clone.caret };
   if (clone.doc) clone.doc = { ...clone.doc };
+  if (clone.pushesLeftBehind) clone.pushesLeftBehind = clone.pushesLeftBehind.map((p) => ({ ...p }));
   return clone;
 }
 
@@ -7132,6 +7141,32 @@ export type DocSaveDelegate = (
 ) => Promise<"saved" | "degraded" | "classic" | "unresolved" | "refused" | "held">;
 
 export type PushSettlement = "settled" | "unresolved";
+
+/// A push a document session sent at `path` that nothing answered before a
+/// rename took its tab from that path: the server session object it was sent
+/// to (`epoch`), the version of that object it can land at, and the text it
+/// makes of that version.
+export type PushLeftBehind = { path: string; epoch: string | null; version: number; sent: string };
+
+/// Record on `t`, which a rename is taking from its path, the push its
+/// session there left in doubt. The server object that push was sent to
+/// stays at that path and can still take it, whatever the session at the
+/// tab's next path hears: that session meets another object, whose first
+/// snapshot rightly ends the tab's own mark of the push, since the push
+/// cannot land there. A rename back meets the first object again, and the
+/// session that takes the tab there reads this record, so the tab does not
+/// send beside a push that can still land the edit that push carries. The
+/// tab names that object and version as its base while the push is in doubt.
+/// A push already recorded for a path the tab left earlier, which no session
+/// has judged since, is not recorded again for this one.
+function leavePushBehind(t: FileTab): void {
+  if (t.unresolvedLivePush !== true || t.lastLivePushText === undefined || t.authorityVersion == null) return;
+  const left: PushLeftBehind = { path: t.path, epoch: t.authorityEpoch ?? null, version: t.authorityVersion,
+    sent: t.lastLivePushText };
+  const others = (t.pushesLeftBehind ?? []).filter((p) => p.path !== left.path);
+  if (others.some((p) => p.epoch === left.epoch && p.version === left.version && p.sent === left.sent)) return;
+  t.pushesLeftBehind = [...others, left];
+}
 
 export const UNRESOLVED_LIVE_PUSH_REASON = "the previous live push has not been confirmed";
 
@@ -10528,9 +10563,11 @@ export function rekeyTabsForRename(from: string, to: string): void {
         // The doc session is keyed to the old path server-side; detach
         // now and let the acquire effect re-attach under the new path.
         releaseDocSessionForTab(t.id, true);
+        leavePushBehind(t);
         t.path = to;
       } else if (t.path.startsWith(dirPrefix)) {
         releaseDocSessionForTab(t.id, true);
+        leavePushBehind(t);
         t.path = newDirPrefix + t.path.slice(dirPrefix.length);
       } else {
         continue;
