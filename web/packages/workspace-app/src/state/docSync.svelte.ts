@@ -757,6 +757,14 @@ export class DocSession {
   /// past the bound its snapshot is judged as any other.
   private noFileTimer: ReturnType<typeof setTimeout> | null = null;
   private noFileWaited = false;
+  /// The Reloads of this tab whose request to the resolve route is out. The
+  /// server discards what its session holds unwritten when such a request
+  /// reaches it, and it can reach it after a push the page sent later: text
+  /// typed since the Reload was asked for would be taken, then discarded,
+  /// and the discard would come back as another writer's change. So nothing
+  /// is pushed while one is out (`maybePush`); what was typed goes once the
+  /// answer is in.
+  private reloadsOut = 0;
 
   private cursors = new Map<number, PeerCursor>();
   private cursorTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1770,6 +1778,8 @@ export class DocSession {
     if (this.awaitingInitialSnapshot || this.firstAttachChoice) return;
     // The session said its file went: nothing more is sent into it.
     if (this.removedTimer !== null) return;
+    // A Reload's request is on its way to the server.
+    if (this.reloadsOut > 0) return;
     // A degraded or off session has no socket the server answered, or has
     // stopped for good with its socket not yet closed by the server:
     // nothing is sent on either. Promotion to `attached` re-opens the pump.
@@ -2798,6 +2808,15 @@ export class DocSession {
     this.checkFlushWaiters();
   }
 
+  /// A Reload's request to the resolve route is out, or its answer has been
+  /// dealt with (`reloadsOut`). The last one in lets the pump go again.
+  reloadOut(out: boolean): void {
+    this.reloadsOut = Math.max(0, this.reloadsOut + (out ? 1 : -1));
+    if (this.reloadsOut > 0) return;
+    this.maybePush();
+    this.checkFlushWaiters();
+  }
+
   /// Resolve the first-snapshot choice through this session's existing
   /// collab channel. The prompt's click is the only path that permits a
   /// pending diff over a changed authority.
@@ -3503,6 +3522,9 @@ registerLiveSessionKind({
   },
   release(tabId: string, immediate: boolean, leavingPath?: boolean) {
     releaseDocSession(tabId, { immediate, leavingPath });
+  },
+  reloading(tabId: string, out: boolean) {
+    registry.get(tabId)?.reloadOut(out);
   },
   // True in every state of a session that has not stopped for good,
   // whatever its socket's state.

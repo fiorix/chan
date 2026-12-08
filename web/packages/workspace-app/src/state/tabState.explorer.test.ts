@@ -1535,6 +1535,14 @@ const SCHEDULES: Record<string, readonly string[]> = {
     "dial wsAll sibling http http dial wsAll enter swap type commit srvRead wsAll",
     "dial wsAll sibling http http dial wsAll type drop typeAbove t1 dial wsAll",
   ],
+  "text typed while a Reload's request is still on its way to the server is not taken by that Reload": [
+    "slow reload type",
+    "type reload slow yes type",
+    "type reload slow yes typeAbove",
+    "dial peer wsAll reload slow yes type",
+    "dial wsAll slow reload type srvRead wsAll srvHttp http wsAll",
+    "dial wsAll slow reload type srvHttp http wsAll srvRead wsAll",
+  ],
   "a request the server judges after what came while it was on its way": [
     "slow reload extEdit srvHttp http",
     "slow reload type srvHttp extEdit http",

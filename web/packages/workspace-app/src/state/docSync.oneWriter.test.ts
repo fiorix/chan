@@ -10293,3 +10293,67 @@ describe("a rename that takes a tab from a session holding text the server has n
     expect(reads()).toEqual({ path: "notes/a.md", tab: "helloY", unsaved: false, mark: false, line: null });
   });
 });
+
+describe("text typed while a Reload's request to the resolve route is on its way", () => {
+  /// Reload from disk on the attached writer, its request held on its way:
+  /// the server has not seen it until `arrive` runs, and the page hears the
+  /// answer then.
+  async function reloadOnItsWay(f: Fixture) {
+    let arrive: (() => void) | undefined;
+    vi.spyOn(api, "resolveSessionConflict").mockImplementation(async () => {
+      await new Promise<void>((resolve) => { arrive = resolve; });
+      return f.authority.resolveReload() as Awaited<ReturnType<typeof api.resolveSessionConflict>>;
+    });
+    const reloading = forceReloadFromDisk("writer");
+    await micro();
+    if (confirmState.open) resolveConfirm(true);
+    for (let i = 0; i < 10 && arrive === undefined; i++) await micro();
+    return { arrive: arrive!, reloading };
+  }
+
+  // The server discards what its session holds unwritten when the Reload
+  // reaches it. Text typed after the Reload was asked for is not what the
+  // person gave up, so it is not at the server to be discarded.
+  test("Z typed while the request is out is sent only once the answer is in: the server's Reload takes none of it, and the tab keeps it", async () => {
+    const f = await setup();
+    const { arrive, reloading } = await reloadOnItsWay(f);
+    append(f.view, "Z"); await micro();
+    const out = { pushes: f.socket.pushes().length, editor: text(f.view) };
+    arrive();
+    await reloading;
+    await f.authority.settle();
+
+    expect({ out, pushes: f.socket.pushes().length, editor: text(f.view), tab: writer().content, server: f.authority.text.toString() }).toEqual({
+      out: { pushes: 0, editor: "helloZ" }, pushes: 1, editor: "helloZ", tab: "helloZ", server: "helloZ",
+    });
+  });
+
+  // A guard: with no Reload out, what is typed goes at once.
+  test("Z typed with no request out is sent at once", async () => {
+    const f = await setup();
+    append(f.view, "Z"); await micro();
+
+    expect(f.socket.pushes()).toHaveLength(1);
+  });
+
+  // A guard: a Reload that fails lets the session send again.
+  test("a Reload the server refuses lets what was typed meanwhile go", async () => {
+    const f = await setup();
+    let arrive: (() => void) | undefined;
+    vi.spyOn(api, "resolveSessionConflict").mockImplementation(async () => {
+      await new Promise<void>((resolve) => { arrive = resolve; });
+      throw new ApiError(503, "the workspace is closing");
+    });
+    const reloading = forceReloadFromDisk("writer");
+    await micro();
+    if (confirmState.open) resolveConfirm(true);
+    for (let i = 0; i < 10 && arrive === undefined; i++) await micro();
+    append(f.view, "Z"); await micro();
+    const out = f.socket.pushes().length;
+    arrive!();
+    await reloading;
+    await micro();
+
+    expect({ out, pushes: f.socket.pushes().length, editor: text(f.view) }).toEqual({ out: 0, pushes: 1, editor: "helloZ" });
+  });
+});
