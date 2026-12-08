@@ -336,30 +336,49 @@ describe("a resolution names what the page showed", () => {
     });
   });
 
-  // A drawing whose read names the very state its Overwrite was refused
-  // over, the disk side's name included, is offered Reload instead of the
-  // Overwrite again.
+  // A read that names the very state an Overwrite was refused over, its disk
+  // side's name included, is a word the server has not caught up with: the
+  // file is not that side, and the conflict takes it in, a drawing's as a
+  // document's. The Overwrite is asked again over what the read names, never
+  // Reload offered in its place, which would discard the live text or
+  // strokes.
   test.each([
     ["the banner's Overwrite disk", "drawing"],
     ["the dialog's Overwrite", "drawing"],
-  ] as const)("%s of a %s refused, and a read naming what it was refused over: Reload is offered, never the Overwrite again", async (choice, kind) => {
+    ["the dialog's Overwrite", "document"],
+  ] as const)("%s of a %s refused, and a read naming what it was refused over: the Overwrite is asked again, never Reload offered", async (choice, kind) => {
     resetLayout([{ ...conflicted(kind), diskConflictMtimeNs: "500", diskConflictSide: "side@500" }]);
     const same = { ...moved(kind), authority_version: 3 };
     resolveSpy = vi.spyOn(api, "resolveSessionConflict")
       .mockRejectedValueOnce(stale(kind))
-      .mockResolvedValue(answer(kind, "from disk"));
+      .mockResolvedValue(answer(kind, "base"));
     readSpy = vi.spyOn(api, "read").mockResolvedValue(same);
-    if (choice === "the dialog's Overwrite") Object.assign(conflictDialog, { diskMtimeNs: "500", diskSide: "side@500" });
-    const done = CHOICES[choice](kind);
-    await vi.waitFor(() => expect(readSpy).toHaveBeenCalledTimes(1));
-    await vi.waitFor(() => expect(confirmState.open).toBe(true));
-    const asked = { title: confirmState.title, dialog: conflictDialog.open };
-    resolveConfirm(true);
-    await done;
-    await vi.waitFor(() => expect(resolveSpy).toHaveBeenCalledTimes(2));
+    let asked: unknown;
+    if (choice === "the dialog's Overwrite") {
+      dialogFor(kind);
+      Object.assign(conflictDialog, { diskMtimeNs: "500", diskSide: "side@500" });
+      const done = overwriteConflictedTab();
+      await vi.waitFor(() => expect(readSpy).toHaveBeenCalledTimes(1));
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      asked = { dialog: conflictDialog.open, confirm: confirmState.open ? confirmState.title : null };
+      if (confirmState.open) resolveConfirm(true);
+      await done;
+      if (conflictDialog.open) await overwriteConflictedTab();
+    } else {
+      const done = CHOICES[choice](kind);
+      await vi.waitFor(() => expect(readSpy).toHaveBeenCalledTimes(1));
+      await vi.waitFor(() => expect(confirmState.open).toBe(true));
+      asked = { dialog: conflictDialog.open, confirm: confirmState.title };
+      resolveConfirm(true);
+      await done;
+    }
+    await vi.waitFor(() => expect(resolveSpy).toHaveBeenCalledTimes(2), { timeout: 200 }).catch(() => {});
 
     expect({ asked, sent: resolveSpy.mock.calls.map((call) => call[1]) }).toEqual({
-      asked: { title: "Reload from disk?", dialog: false }, sent: ["overwrite", "reload"],
+      asked: choice === "the dialog's Overwrite"
+        ? { dialog: true, confirm: null }
+        : { dialog: false, confirm: "Choose the live document or the disk file" },
+      sent: ["overwrite", "overwrite"],
     });
   });
 
