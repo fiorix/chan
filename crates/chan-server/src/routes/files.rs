@@ -14020,39 +14020,19 @@ mod text_safety_tests {
         );
     }
 
-    /// A live document session that holds no file time: here one a page's
-    /// edit took after its file was removed, before a flush writes the file
-    /// again. A tab that holds no token for the file writes create-only and
-    /// meets the session's refusal, which names its version and object and
-    /// no time. Overwrite of that refusal names both and asks for no create:
-    /// the version of a named object says which text the write replaces, so
-    /// the write lands, once, and the file holds it. A write that names
-    /// another version or object is still the conflict, and one that names
-    /// no object, or no version, still misses its precondition.
+    /// A live document session that holds no file time, with no file at its
+    /// path ([`session_with_no_file_time`]). A tab that holds no token for
+    /// the file writes create-only and meets the session's refusal, which
+    /// names its version and object and no time. Overwrite of that refusal
+    /// names both and asks for no create: the version of a named object says
+    /// which text the write replaces, so the write lands, once, and the file
+    /// holds it. A write that names another version or object is still the
+    /// conflict, and one that names no object, or no version, still misses
+    /// its precondition.
     #[tokio::test]
     async fn overwrite_of_a_refusal_by_a_session_with_no_file_time_lands_by_its_version() {
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
-        workspace.write_text("n.md", "hello").unwrap();
-        let (page, mut frames, snapshot) = attach_page(&state, "n.md", "w-page").await;
-        let epoch = snapshot["epoch"].as_str().unwrap().to_string();
-        std::fs::remove_file(root.path().join("n.md")).unwrap();
-        let removed = WatchEvent::file(WatchKind::Removed, "n.md", WorkspaceGeneration::default());
-        state
-            .doc_sessions
-            .reconcile_event(&workspace, removed)
-            .await;
-        page.session().test_backdate_pending_removal();
-        state.doc_sessions.reconcile_pending(&workspace).await;
-        assert!(page.session().is_removed(), "fixture: the removal is held");
-        page.push(0, Some(&epoch), vec![update("page", json!([5, [0, "Y"]]))])
-            .unwrap();
-        drain(&mut frames);
-        assert_eq!(
-            (page.session().is_removed(), page.session().token()),
-            (false, None),
-            "fixture: the edit took the session back, with no file time"
-        );
+        let (_page, mut frames, epoch) = session_with_no_file_time(&state, root.path()).await;
 
         // The tab reads the session's text and gets no time to name.
         let (read, answer) = http(&state, "GET", "/api/fs/n.md", "").await;
@@ -14156,34 +14136,43 @@ mod text_safety_tests {
         assert_eq!(taken, 1, "the page heard the write once");
     }
 
-    /// A live document session over `n.md` that holds no file time: a page's
-    /// edit took it back after its file was removed, before a flush writes
-    /// the file again. The page's handle and frames, and the session's
-    /// object.
+    /// A live document session over `n.md` that holds no file time, with no
+    /// file at its path: built over a file whose time is before 1970, which
+    /// no file token names, as where the platform reports no time; a page's
+    /// edit took it to "helloY", and the file was then deleted before the
+    /// watcher told the session. The page's handle and frames, and the
+    /// session's object.
     async fn session_with_no_file_time(
         state: &Arc<AppState>,
         root: &std::path::Path,
     ) -> (DocAttachHandle, UnboundedReceiver<String>, String) {
         let workspace = state.try_workspace().unwrap();
         workspace.write_text("n.md", "hello").unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(root.join("n.md"))
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH - std::time::Duration::from_secs(86_400))
+            .unwrap();
         let (page, mut frames, snapshot) = attach_page(state, "n.md", "w-page").await;
         let epoch = snapshot["epoch"].as_str().unwrap().to_string();
-        std::fs::remove_file(root.join("n.md")).unwrap();
-        let removed = WatchEvent::file(WatchKind::Removed, "n.md", WorkspaceGeneration::default());
-        state
-            .doc_sessions
-            .reconcile_event(&workspace, removed)
-            .await;
-        page.session().test_backdate_pending_removal();
-        state.doc_sessions.reconcile_pending(&workspace).await;
-        assert!(page.session().is_removed(), "fixture: the removal is held");
+        assert_eq!(
+            page.session().token(),
+            None,
+            "fixture: a file timed before 1970 gives the session no file time"
+        );
         page.push(0, Some(&epoch), vec![update("page", json!([5, [0, "Y"]]))])
             .unwrap();
+        std::fs::remove_file(root.join("n.md")).unwrap();
         drain(&mut frames);
         assert_eq!(
-            (page.session().is_removed(), page.session().token()),
-            (false, None),
-            "fixture: the edit took the session back, with no file time"
+            (
+                page.session().is_removed(),
+                page.session().token(),
+                session_text(state, "n.md"),
+            ),
+            (false, None, "helloY".to_string()),
+            "fixture: the edit was taken, with no file time"
         );
         (page, frames, epoch)
     }
