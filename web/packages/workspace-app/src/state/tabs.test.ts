@@ -73,7 +73,6 @@ import {
   paneModeOpenTerminal,
   paneModeResize,
   paneModeSplit,
-  paneModeStageSpawn,
   paneModeSwap,
   paneModeSwapWith,
   paneSide,
@@ -2499,91 +2498,6 @@ describe("pane state", () => {
     if (graph?.kind === "graph") {
       expect(graph.pendingSelectId, "the workspace's own node").toBe("");
     }
-  });
-
-  test("paneModeStageSpawn stores intent without modifying the draft", () => {
-    const f = fileTab({ id: "f", path: "notes/x.md" });
-    const seed = resetLayout([f]);
-
-    enterPaneMode();
-    paneModeStageSpawn("terminal", { dir: "notes" });
-
-    // Draft pane should still have just the original file tab -     // the spawn intent is staged, not applied.
-    const draftPane = paneMode.draft?.nodes[seed.id];
-    expect(draftPane?.kind).toBe("leaf");
-    if (draftPane?.kind === "leaf") {
-      expect(draftPane.tabs).toHaveLength(1);
-      expect(draftPane.tabs[0]?.kind).toBe("file");
-    }
-    expect(paneMode.spawnIntent).toEqual({
-      kind: "terminal",
-      ctx: { dir: "notes" },
-    });
-
-    cancelPaneMode();
-  });
-
-  test("staged spawn fires on commit and lands on the focused pane", () => {
-    const f = fileTab({ id: "f", path: "notes/x.md" });
-    const seed = resetLayout([f]);
-
-    enterPaneMode();
-    paneModeStageSpawn("graph", { file: "notes/x.md", dir: "notes" });
-    commitPaneMode();
-
-    const live = layout.nodes[seed.id];
-    expect(live?.kind).toBe("leaf");
-    if (live?.kind === "leaf") {
-      const graph = live.tabs.find((t) => t.kind === "graph");
-      expect(graph?.kind).toBe("graph");
-      if (graph?.kind === "graph") {
-        expect(graph.pendingSelectId).toBe("notes/x.md");
-      }
-    }
-    // Intent is cleared on commit.
-    expect(paneMode.spawnIntent).toBeNull();
-  });
-
-  test("staging a second key replaces the intent", () => {
-    const f = fileTab({ id: "f", path: "notes/x.md" });
-    const seed = resetLayout([f]);
-
-    enterPaneMode();
-    paneModeStageSpawn("terminal", { dir: "" });
-    paneModeStageSpawn("browser", { dir: "notes" });
-    commitPaneMode();
-
-    const live = layout.nodes[seed.id];
-    expect(live?.kind).toBe("leaf");
-    if (live?.kind === "leaf") {
-      // Browser spawned, no terminal - replacement, not stacking.
-      expect(live.tabs.filter((t) => t.kind === "terminal")).toHaveLength(0);
-      expect(live.tabs.filter((t) => t.kind === "browser")).toHaveLength(1);
-    }
-  });
-
-  test("Esc / cancel discards a staged spawn", () => {
-    const f = fileTab({ id: "f", path: "notes/x.md" });
-    const seed = resetLayout([f]);
-    const initialTabCount = (layout.nodes[seed.id] as LeafNode).tabs.length;
-
-    enterPaneMode();
-    paneModeStageSpawn("terminal", { dir: "notes" });
-    cancelPaneMode();
-
-    const live = layout.nodes[seed.id];
-    expect(live?.kind).toBe("leaf");
-    if (live?.kind === "leaf") {
-      expect(live.tabs).toHaveLength(initialTabCount);
-      expect(live.tabs.find((t) => t.kind === "terminal")).toBeUndefined();
-    }
-    expect(paneMode.spawnIntent).toBeNull();
-  });
-
-  test("paneModeStageSpawn is a no-op outside Pane Mode", () => {
-    resetLayout([fileTab({ id: "f", path: "notes/x.md" })]);
-    paneModeStageSpawn("terminal", { dir: "" });
-    expect(paneMode.spawnIntent).toBeNull();
   });
 
   test("createTeamWorkLeadTerminal spawns a terminal in an empty pane and returns it", () => {

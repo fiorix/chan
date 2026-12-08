@@ -5784,17 +5784,6 @@ function killStagedTerminalSessions(): void {
   }
 }
 
-/// Stage a tab spawn for commit. Replaces any previously-staged intent;
-/// pressing `1` then `2` results in the second intent alone. No-op
-/// outside Pane Mode.
-export function paneModeStageSpawn(
-  kind: PaneModeSpawnKind,
-  ctx: SpawnContext,
-): void {
-  if (!paneMode.active || paneMode.stale || paneMode.tmux) return;
-  paneMode.spawnIntent = { kind, ctx };
-}
-
 export function clearPaneModeSpawnIntent(): void {
   if (paneMode.stale) return;
   paneMode.spawnIntent = null;
