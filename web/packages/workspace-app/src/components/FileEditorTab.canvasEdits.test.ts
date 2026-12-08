@@ -2078,6 +2078,72 @@ describe("a live drawing", () => {
   const conflictedOf = (tab: FileTab) => ({
     ...snapshotOf(tab, { elements: [ON_DISK], appState: {} }), dirty: true, conflicted: true,
   });
+  const versionIn = (elements: unknown[], id: string) =>
+    (elements.find((e) => (e as { id: string }).id === id) as { version?: number } | undefined)?.version ?? null;
+
+  // A Reload's answer seeds the board again from the file's scene. That can
+  // put back an element at a lower version than the board offered before it,
+  // and a background other than the one it offered. An edit of that element
+  // and a pick of that background again are the person's edits all the same.
+  test.each([
+    ["an element edited again after a Reload put back its older version", true, false],
+    ["a background picked again after a Reload put back the file's", false, true],
+  ] as const)("%s is the person's edit: a second Reload asked meanwhile is not applied, and the tab keeps and sends it", async (_what, edits, picks) => {
+    const { tab, board, socket } = await attachedDrawing({ shown: true });
+    // The server's Reload changes nothing of a scene that never took the
+    // board's edits: it sends a snapshot.
+    const unchanged = () => socket.frame(snapshotOf(tab, { elements: [ON_DISK], appState: {} }));
+    const theDisk = { content: DRAWING, mtime_ns: "2000000000", authority_version: 1 };
+    const reloading = reloadAnswered(tab);
+    vi.useFakeTimers();
+    socket.frame(conflictedOf(tab));
+    // The first Reload: while it asks, the person edits the drawing's element
+    // and picks a background, and the yes gives both up.
+    let reload = forceReloadFromDisk(tab.id);
+    await vi.advanceTimersByTimeAsync(0);
+    if (edits) board.edit({ ...ON_DISK, version: 2, versionNonce: 11 });
+    if (picks) board.pickBackground(PICKED);
+    resolveConfirm(true);
+    await vi.advanceTimersByTimeAsync(250);
+    unchanged();
+    reloading.answer(theDisk);
+    await reload;
+    await vi.advanceTimersByTimeAsync(250);
+    const first = { version: versionIn(board.elements, ON_DISK.id), background: board.appState.viewBackgroundColor,
+      notApplied: reloading.notApplied() };
+    // The second, over the conflict another write began: the same edit and
+    // pick while its request is out.
+    socket.frame(conflictedOf(tab));
+    reload = forceReloadFromDisk(tab.id);
+    await vi.advanceTimersByTimeAsync(0);
+    resolveConfirm(true);
+    await vi.advanceTimersByTimeAsync(0);
+    const from = socket.pushes().length;
+    if (edits) board.edit({ ...ON_DISK, version: 2, versionNonce: 12 });
+    if (picks) board.pickBackground(PICKED);
+    await vi.advanceTimersByTimeAsync(250);
+    unchanged();
+    reloading.answer(theDisk);
+    await reload;
+    await vi.advanceTimersByTimeAsync(250);
+    vi.useRealTimers();
+    setNotifyHandler(() => {});
+    const sentSince = socket.pushes().slice(from).map((p) => ({
+      ids: (p.elements as { id: string }[]).map((el) => el.id),
+      background: (p.appState as Record<string, unknown> | undefined)?.viewBackgroundColor ?? null,
+    }));
+
+    const version = edits ? 2 : 1;
+    const background = picks ? PICKED : "#ffffff";
+    expect({ first, notApplied: reloading.notApplied(), version: versionIn(board.elements, ON_DISK.id),
+      background: board.appState.viewBackgroundColor,
+      buffer: { version: versionIn((JSON.parse(tab.content) as { elements: unknown[] }).elements, ON_DISK.id), picked: tab.content.includes(PICKED) },
+      sentSince }).toEqual({
+      first: { version: 1, background: "#ffffff", notApplied: false },
+      notApplied: true, version, background, buffer: { version, picked: picks },
+      sentSince: [{ ids: edits ? [ON_DISK.id] : [], background: picks ? PICKED : null }],
+    });
+  });
 
   // Source shows the drawing's text and holds no live session of its own. A
   // session the board held, kept through a lingering release, would read the

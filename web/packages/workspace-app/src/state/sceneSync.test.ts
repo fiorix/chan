@@ -2755,6 +2755,131 @@ describe("a drawing's pushes while a resolution of its path is out", () => {
 
     expect(pushed(f.sock)).toEqual([["stroke"]]);
   });
+
+  // A Reload seeds the board again from the file's scene, which can hold an
+  // element at a lower version than the board offered before it, and a
+  // background other than the one it offered. An edit of that element, a
+  // pick of that background again, and an image's file, made while a later
+  // Reload's request is out, are the person's edits all the same.
+  describe("an edit made while a Reload is out", () => {
+    const NOT_APPLIED = "Reload of boards/b.excalidraw was not applied: the tab was edited while it read. The tab keeps its text.";
+    const PICKED = { viewBackgroundColor: "#111111" };
+    const sent = (sock: FakeSocket, from: number) => sock.frames("push").slice(from).map((p) => ({
+      ids: (p.elements as WireElement[]).map((el) => el.id),
+      background: (p.appState as WireAppState | undefined)?.viewBackgroundColor ?? null,
+      files: Object.keys((p.files as WireFiles | undefined) ?? {}),
+    }));
+
+    /// A board that offered what `offer` gives before a first Reload, which
+    /// the authority took, and that Reload answered; then `between` reaches
+    /// the session, after which a second Reload asks.
+    async function reloadedOnce(offer: (f: Board) => void, between: (f: Board) => void): Promise<Board> {
+      const f = conflictedBoard();
+      offer(f);
+      f.sock.frame({ type: "push-ok", version: 2, changed: true });
+      const first = await resolutionChosen(f.tab, "reload");
+      first.answer(answered(DISK, 2));
+      await first.done;
+      between(f);
+      return f;
+    }
+    /// Another program writes the file again: the authority holds a conflict
+    /// once more, and its snapshot says so.
+    const conflictedAgain = (f: Board) => f.sock.frame(scene(["on-disk"], 2, { conflicted: true }));
+    /// A peer's stroke the server has not written, with no appState.
+    const peerStroke = (f: Board) => f.sock.frame({ type: "update", version: 3, elements: [elem("peer", 1)] });
+
+    const offerE1At = (version: number) => (f: Board) => {
+      f.binding.pending.push(elem("e1", version));
+      f.binding.flushPendingLocal();
+    };
+    const pick = (f: Board) => {
+      f.binding.pendingAppState = PICKED;
+      f.binding.flushPendingLocal();
+    };
+
+    // The Reload put back e1 at version 2 and no background: a snapshot
+    // between the two Reloads lowers no version on the board, and a peer's
+    // stroke hands it no appState, so only the first Reload's answer can
+    // have made either edit new.
+    test.each([
+      ["an element the board offered at version 5, edited at version 3", offerE1At(5), conflictedAgain, offerE1At(3),
+        { ids: ["e1"], background: null, files: [] }],
+      ["a background picked again", pick, peerStroke, pick, { ids: [], background: PICKED.viewBackgroundColor, files: [] }],
+    ] as const)("%s after a first Reload: a second Reload asked meanwhile is not applied, and the edit goes once its answer is in", async (_what, before, between, edit, goes) => {
+      const said: string[] = [];
+      setNotifyHandler((msg) => said.push(msg));
+      const f = await reloadedOnce(before, between);
+      const from = f.sock.frames("push").length;
+      const second = await resolutionChosen(f.tab, "reload");
+      edit(f);
+      const whileOut = sent(f.sock, from);
+      // Made at the version the session holds: no later writer passed it.
+      second.answer(answered(DISK, f.tab.authorityVersion ?? 0));
+      await second.done;
+
+      expect({ whileOut, said, sent: sent(f.sock, from) }).toEqual({ whileOut: [], said: [NOT_APPLIED], sent: [goes] });
+    });
+
+    // A peer's update or a snapshot hands the board the authority's
+    // background in place of the one this window picked: picking that one
+    // again is an edit.
+    test.each([
+      ["a peer's update", (f: Board) => f.sock.frame({ type: "update", version: 3, elements: [], appState: { viewBackgroundColor: "#222222" } })],
+      ["a snapshot", (f: Board) => f.sock.frame({ ...scene(["e1"], 3, { conflicted: true }), appState: { viewBackgroundColor: "#222222" } })],
+    ] as const)("a background picked, then %s handing the board another: the pick again while a Reload is out is not applied over", async (_what, handed) => {
+      const said: string[] = [];
+      setNotifyHandler((msg) => said.push(msg));
+      const f = conflictedBoard();
+      pick(f);
+      f.sock.frame({ type: "push-ok", version: 2, changed: true });
+      handed(f);
+      const from = f.sock.frames("push").length;
+      const chosen = await resolutionChosen(f.tab, "reload");
+      pick(f);
+      chosen.answer(answered(DISK, 3));
+      await chosen.done;
+
+      expect({ said, sent: sent(f.sock, from).map((p) => p.background) }).toEqual({ said: [NOT_APPLIED], sent: [PICKED.viewBackgroundColor] });
+    });
+
+    test("an image's file the board offers while a Reload is out: the Reload is not applied, and the file goes once its answer is in", async () => {
+      const said: string[] = [];
+      setNotifyHandler((msg) => said.push(msg));
+      const f = conflictedBoard();
+      const chosen = await resolutionChosen(f.tab, "reload");
+      f.binding.pendingFiles = { f1: { id: "f1", dataURL: "data:image/png;base64,AA==" } };
+      f.binding.flushPendingLocal();
+      chosen.answer(answered(DISK, 2));
+      await chosen.done;
+
+      expect({ said, sent: sent(f.sock, 0) }).toEqual({ said: [NOT_APPLIED], sent: [{ ids: [], background: null, files: ["f1"] }] });
+    });
+
+    // A guard: a redial's snapshot hands back what was on the wire, and the
+    // board offers it again. That is no edit since the choice: the person
+    // gave it up with the scene the Reload replaced.
+    test("a stroke and its file on the wire as Reload is chosen, offered again at a redial's snapshot while the request is out: the Reload is applied, and neither is sent", async () => {
+      const said: string[] = [];
+      setNotifyHandler((msg) => said.push(msg));
+      const f = conflictedBoard();
+      f.binding.pending.push(elem("stroke", 2));
+      f.binding.pendingFiles = { f1: { id: "f1", dataURL: "data:image/png;base64,AA==" } };
+      f.binding.flushPendingLocal();
+      const chosen = await resolutionChosen(f.tab, "reload");
+      f.sock.drop();
+      await vi.waitFor(() => expect(sockets).toHaveLength(2));
+      const next = lastSocket();
+      next.open();
+      // The server took the Reload: the disk's scene, at version 2.
+      next.frame(scene(["on-disk"], 2, { conflicted: false }));
+      const offeredAgain = f.binding.pending.map((el) => el.id);
+      chosen.answer(answered(DISK, 2));
+      await chosen.done;
+
+      expect({ offeredAgain, said, sent: sent(next, 0) }).toEqual({ offeredAgain: ["stroke"], said: [], sent: [] });
+    });
+  });
 });
 
 // chan-server writes the sessions at a move's sources, renames, and then has

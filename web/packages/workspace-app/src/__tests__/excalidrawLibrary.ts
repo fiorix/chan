@@ -192,6 +192,9 @@ export type Board = {
   start(): Promise<void>;
   /// A user's stroke: the library adds the element and reports the change.
   stroke(element: unknown): void;
+  /// A user's change to an element the board holds: the library puts the
+  /// changed copy in that element's place and reports the change.
+  edit(element: unknown): void;
   /// A user's zoom, pick of a background or switch of the grid, in the
   /// library's own render: the state shows it at once and the change is
   /// reported.
@@ -278,6 +281,11 @@ export function excalidrawBoard(latest: () => unknown): Board {
     },
     stroke(element) {
       elements = [...elements, element as Element];
+      latestProps().onChange();
+    },
+    edit(element) {
+      const changed = element as Element;
+      elements = elements.map((held) => (held.id === changed.id ? changed : held));
       latestProps().onChange();
     },
     zoomTo(value) {

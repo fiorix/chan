@@ -489,10 +489,12 @@ export class SceneSession {
   /// scene, so `flush()` can resolve immediately when there is nothing
   /// unflushed.
   private serverDirty = false;
-  /// The highest version of each element the board has offered, and the
-  /// last appState it offered (`noteOffer`).
+  /// The highest version of each element the board has offered, the last
+  /// appState it offered since it last took the authority's, and the file
+  /// ids it has offered (`noteOffer`).
   private offeredVersions = new Map<string, number>();
   private offeredAppState: string | null = null;
+  private offeredFiles = new Set<string>();
   /// Whether the authority held a disk conflict at the last snapshot this
   /// session took. Only a snapshot says so, and it is this session's word of
   /// the conflict where a resolution's answer says another
@@ -823,7 +825,7 @@ export class SceneSession {
   /// authority to confirm a claim. A push the session takes carries the
   /// claim when none on the wire or queued does.
   pushScene(elements: WireElement[], appState?: WireAppState, files?: WireFiles): boolean {
-    this.noteOffer(elements, appState);
+    this.noteOffer(elements, appState, files);
     if (appState !== undefined && this.keepsAppStateClaim()) {
       this.appStateClaim = { ...this.appStateClaim, ...appState };
     }
@@ -1101,6 +1103,8 @@ export class SceneSession {
     files: WireFiles,
   ): void {
     const claims = this.unboundClaims;
+    // The board takes this appState in place of its own (`noteOffer`).
+    if (appState !== undefined) this.offeredAppState = null;
     // The canvas counts as having adopted once the apply has run.
     if (claims === null) {
       binding.applySnapshot(elements, appState, files);
@@ -1302,10 +1306,22 @@ export class SceneSession {
   }
 
   /// The person's edits of the board, as its offers bring them: an element
-  /// at a version the board has not offered before, or an appState it has
+  /// at a version the board has not offered before, an appState other than
+  /// the one it offered last since it took the authority's, or a file it has
   /// not offered. A board offers again what stayed local after a remote
-  /// change, which is no new edit (`noteLocalEdit`).
-  private noteOffer(elements: WireElement[], appState: WireAppState | undefined): void {
+  /// change, and what a drop or a snapshot handed back to it, which is no new
+  /// edit (`noteLocalEdit`).
+  ///
+  /// Only a seed from a buffer puts an element on the board at a lower
+  /// version than it held. A resolution's answer that takes the disk seeds
+  /// the board under its live session, so `tookDisk` forgets the versions
+  /// offered: the board's next change of such an element is an edit, at
+  /// whatever version. A snapshot never lowers a version on the board, which
+  /// keeps its own newer copy, and the copies it offers again after one are
+  /// no edit. An appState the authority hands the board replaces the board's
+  /// own, so the offer remembered from before it is forgotten there: picking
+  /// that value again is an edit.
+  private noteOffer(elements: WireElement[], appState: WireAppState | undefined, files: WireFiles | undefined): void {
     let edited = false;
     for (const el of elements) {
       const id = el.id as string;
@@ -1322,6 +1338,11 @@ export class SceneSession {
         edited = true;
       }
     }
+    for (const id of Object.keys(files ?? {})) {
+      if (this.offeredFiles.has(id)) continue;
+      this.offeredFiles.add(id);
+      edited = true;
+    }
     if (edited) noteLocalEdit(this.tabId);
   }
 
@@ -1333,11 +1354,14 @@ export class SceneSession {
   /// dropped: its elements are of the scene the person gave up, and sent
   /// after the Reload they would come back on the server alone, on no board.
   /// And nothing held for the resolution's request is offered again when it
-  /// settles, since the board that held it is the one that goes. A push on
-  /// the wire is the authority's to answer.
+  /// settles, since the board that held it is the one that goes. The
+  /// versions and the appState the board offered are forgotten
+  /// (`noteOffer`). A push on the wire is the authority's to answer.
   tookDisk(): void {
     this.endAppStateClaim();
     this.heldForResolution = false;
+    this.offeredVersions.clear();
+    this.offeredAppState = null;
     // The disk's scene is the file's: the server holds nothing unwritten of
     // it, whatever an update of the Reload said before its answer.
     this.serverDirty = false;
@@ -1793,7 +1817,11 @@ export class SceneSession {
     // sends its appState over it.
     const taken = f.appState !== undefined && this.wireAppState() === null;
     for (const el of f.elements) this.foldIntoShadow(el);
-    if (taken) this.shadowAppState = f.appState!;
+    if (taken) {
+      this.shadowAppState = f.appState!;
+      // The board takes it in place of its own (`noteOffer`).
+      this.offeredAppState = null;
+    }
     if (f.files !== undefined) this.shadowFiles = { ...this.shadowFiles, ...f.files };
     this.serverDirty = true;
     this.binding?.applyUpdate({
