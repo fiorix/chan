@@ -65,7 +65,7 @@ import {
   receiveUpdates,
   sendableUpdates,
 } from "@codemirror/collab";
-import { diff, presentableDiff } from "@codemirror/merge";
+import { diff } from "@codemirror/merge";
 import { historyField } from "@codemirror/commands";
 import {
   clearPeersEffect,
@@ -397,9 +397,10 @@ function changedLineRuns(a: readonly string[], b: readonly string[]): { fromA: n
 /// The change from one text to another as whole changed lines, the shape
 /// chan-server gives a text it learned whole (`synthetic_changes`): each run
 /// of changed lines is replaced by the lines that take its place, and the
-/// lines both texts hold alike are kept. It is what Overwrite server text
-/// sends, the difference from the server's text to the tab's, and what the
-/// session sends for an editor's text no collab carried while a push waited
+/// lines both texts hold alike are kept. It is what the session sends
+/// wherever it knows an edit only as two texts: Overwrite server text, the
+/// tab's text attached over a server text it descends from (`tryAttach`),
+/// and an editor's text no collab carried while a push waited
 /// (`attachAfterBatch`, a snapshot that rules the push out in `onSnapshot`).
 /// A diff of characters keeps every character the two texts share: a line
 /// typed above a line that begins alike goes as that line's first
@@ -727,13 +728,6 @@ export class DocSession {
   /// Set while a `removed` waits for the answer to the push in flight on its
   /// socket (`awaitPushThenFileWent`): the bound on that wait.
   private removedTimer: ReturnType<typeof setTimeout> | null = null;
-  /// The person chose Overwrite server text and no editor's collab has taken
-  /// the tab's text in since: what the next attach sends is the difference
-  /// from the server's text to the tab's, built of whole changed lines
-  /// (`lineChange`), whether an editor is bound at the choice or binds
-  /// later. Each answer to the choice sets it, and it ends when an attach
-  /// installs collab.
-  private overwriting = false;
   /// The collab client id under which the bound editor's unconfirmed edits
   /// begin with one the session built from two texts (`tryAttach`): the
   /// difference from the server's text to the editor's, which is not the
@@ -1622,34 +1616,27 @@ export class DocSession {
       }
     }
 
-    let pending: ChangeSet | { from: number; to: number; insert: string }[] | null =
-      null;
+    let pending: ChangeSet | null = null;
     if (D !== S) {
       if (pendingOverride !== undefined) {
         pending =
           pendingOverride !== null && !pendingOverride.empty
             ? pendingOverride
             : null;
-      } else if (this.overwriting) {
-        // The person's choice of the tab's text over the server's: the two
-        // are not one text and the edits made on it, so whole changed lines
-        // go out, none of them kept in part.
+      } else {
+        // The difference from the server's text to the editor's, whether the
+        // person chose the tab's text over the server's or the tab's text
+        // descends from it: two texts either way, not the edits made, so
+        // whole changed lines go out, none of them kept in part.
         pending = lineChange(S, D);
         if (pending.empty) pending = null;
-      } else {
-        pending = presentableDiff(S, D).map((c) => ({
-          from: c.fromA,
-          to: c.toA,
-          insert: D.slice(c.fromB, c.toB),
-        }));
-        if (pending.length === 0) pending = null;
       }
     }
 
     let mappedHistory = before.field(historyField, false);
     if (mappedHistory !== undefined && !discardViewInput) {
       try {
-        const target = pending === null ? this.shadowText : ChangeSet.of(pending, this.shadowText.length).apply(this.shadowText);
+        const target = pending === null ? this.shadowText : pending.apply(this.shadowText);
         mappedHistory = before.update({ changes: textChange(D, target.toString()),
           annotations: Transaction.addToHistory.of(false) }).state.field(historyField);
       } catch (e) {
@@ -1690,7 +1677,6 @@ export class DocSession {
     this.unboundBase = null;
     this.firstAttachBase = null;
     this.firstAttachMustHold = false;
-    this.overwriting = false;
     this.textBuilt = pending !== null && built ? clientID : null;
     // An editor carries the tab's text at the shadow from here.
     this.stampShadow();
@@ -2933,7 +2919,6 @@ export class DocSession {
     this.firstAttachBase = authority;
     this.firstAttachMustHold = false;
     this.firstAttachUnknownPush = false;
-    this.overwriting = action === "overwrite";
     // The attach names the server's text, and only once it holds: an
     // Overwrite whose editor commit or history fails leaves the question open
     // over the base the tab named before it.

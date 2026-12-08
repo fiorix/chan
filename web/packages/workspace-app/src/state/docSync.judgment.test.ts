@@ -307,12 +307,9 @@ describe("snapshots from a restarted authority", () => {
       const push = f.socket.pushes()[0]!;
       expect(push.version).toBe(version);
       expect(push.updates).toHaveLength(1);
-      // From the editor that sent the batch, what the object lacks goes as
-      // the whole line it changed; from one mounted since, as the characters
-      // the two texts differ by.
-      expect(push.updates[0]!.changes).toEqual(destroyed
-        ? ChangeSet.of({ from: document.length, insert: local.slice(document.length) }, document.length).toJSON()
-        : ChangeSet.of({ from: 0, to: document.length, insert: local }, document.length).toJSON());
+      // What the object lacks goes as the whole line it changed, from the
+      // editor that sent the batch and from one mounted since.
+      expect(push.updates[0]!.changes).toEqual(ChangeSet.of({ from: 0, to: document.length, insert: local }, document.length).toJSON());
     }
     await f.authority.settle();
     converged(f, local);

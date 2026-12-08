@@ -539,8 +539,9 @@ describe("a change the page builds from two texts to send", () => {
 ///     answer arrive, and the session attaches the new editor's text over the
 ///     text the push made;
 ///   - "redial": the socket is lost first, and the next socket's snapshot
-///     holds the text the push made, under the editor that sent the push.
-type Answered = "answer" | "redial";
+///     holds the text the push made, under the editor that sent the push;
+///   - "remount, redial": the same under an editor mounted since.
+type Answered = "answer" | "redial" | "remount, redial";
 
 type Remounted = { sock: FakeSocket; view: EditorView; tab: ReturnType<typeof fileTab>; session: NonNullable<ReturnType<typeof acquireDocSession>>; end: () => void };
 
@@ -581,7 +582,7 @@ async function remounted(base: string, mine: string, how: Answered): Promise<Rem
   const [push] = first.pushes() as unknown as Push[];
   expect(push, "fixture: the first edit is pushed").toBeDefined();
   expect(applied(start, pushed(push!, start)), "fixture: the push makes the base").toBe(base);
-  if (how === "answer") {
+  if (how !== "redial") {
     view.destroy();
     view = bind(base);
     await micro();
@@ -617,7 +618,7 @@ describe("the text of an editor no collab carried while a push waited, sent as a
   beforeEach(() => { vi.useFakeTimers(); });
   afterEach(() => { vi.useRealTimers(); });
 
-  const HOW: Answered[] = ["answer", "redial"];
+  const HOW: Answered[] = ["answer", "redial", "remount, redial"];
 
   // A line typed between two lines, and the change another writer makes to
   // the line beside it before the server reads the edit, which the server
@@ -868,6 +869,20 @@ describe("text typed before the session's first snapshot, attached as the differ
 
   const base = "alpha\nbeta\ngamma";
   const mine = "alpha\nbeta two\nbeta\ngamma";
+
+  test("it is built of whole changed lines, over every pair of the fixture", async () => {
+    const pairs: [string, string][] = [[base, mine], ["a\nb\nc\n", "a\nB\nc\n"], ["hello", "hello world"],
+      ...[...fixture.hand, ...fixture.cases].map((c): [string, string] => [c.old, c.new])];
+    let checked = 0;
+    for (const [from, to] of pairs) {
+      if (from === to) continue;
+      const r = await typedBeforeAttach(from, to);
+      r.end();
+      expect(keptPartLines(from, pushed(r.push, from)), JSON.stringify({ from, to })).toEqual([]);
+      checked += 1;
+    }
+    expect(checked).toBeGreaterThan(100);
+  });
 
   test("another writer's update taken first is not mapped under it: the tab keeps its text and the session asks", async () => {
     const r = await typedBeforeAttach(base, mine);

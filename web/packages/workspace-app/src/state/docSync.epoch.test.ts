@@ -845,16 +845,13 @@ describe("another object at a number the page holds", () => {
     if (document !== local) {
       // The sent text there means the batch landed: only what was typed
       // since is new. Its base there means it did not and no longer can: the
-      // whole edit is new, as an edit of this object. From the editor that
-      // sent the batch either goes as the whole line it changed, which
-      // replaces the line the object holds; from an editor mounted since, as
-      // the characters the two texts differ by.
+      // whole edit is new, as an edit of this object. Either goes as the
+      // whole line it changed, which replaces the line the object holds,
+      // from the editor that sent the batch and from one mounted since.
       const push = f.socket.pushes()[0]!;
       expect(push).toMatchObject({ version, epoch: f.authority.epoch });
       expect(push.updates).toHaveLength(1);
-      expect(push.updates[0]!.changes).toEqual(destroyed
-        ? [document.length, [0, local.slice(document.length)]]
-        : [[document.length, local]]);
+      expect(push.updates[0]!.changes).toEqual([[document.length, local]]);
       expect(push.updates[0]!.clientID).not.toBe(sent.updates[0]!.clientID);
     }
     await f.authority.settle();
@@ -876,7 +873,7 @@ describe("another object at a number the page holds", () => {
     expect({ choice: f.session.firstAttachChoicePending(), dialog: conflictDialog.open, guard: f.session.isHoldingDiscardedBatch() })
       .toEqual({ choice: false, dialog: false, guard: false });
     expect(f.socket.pushes()).toHaveLength(1);
-    expect(f.socket.pushes()[0]!.updates.map(u => u.changes)).toEqual([[5, [0, "AB"]]]);
+    expect(f.socket.pushes()[0]!.updates.map(u => u.changes)).toEqual([[[5, "helloAB"]]]);
     expect(f.socket.pushes()[0]!.updates[0]!.clientID).not.toBe(sent.updates[0]!.clientID);
     await f.authority.settle();
     converged(f, "helloAB");
