@@ -11,7 +11,8 @@
 // The strip's close button closes a file tab wherever the draft shows it, and
 // Enter then finds the draft stale. A tab closed during the mode leaves the
 // draft too, and its text is not sent again. No strip tab is dragged while
-// the mode is up.
+// the mode is up. An Enter or a dock toggle the commit refuses does nothing
+// more.
 // A draft gone stale answers only Escape and h. Outside it, the spawn commands
 // and the new-terminal chord open at the focused tab's folder, and the pane
 // commands close tabs, panes and empty sides. Cmd+W closes a tab the same way
@@ -36,23 +37,27 @@ vi.mock("./state/windowCaps", async (importOriginal) => {
   return { ...actual, windowCaps: caps };
 });
 
-vi.mock("./state/store.svelte", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("./state/store.svelte")>()),
-  discardWindowSession: vi.fn(async () => {}),
-}));
+vi.mock("./state/store.svelte", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./state/store.svelte")>();
+  // The session save is counted where the app asks for it, and still runs.
+  return { ...actual, discardWindowSession: vi.fn(async () => {}), scheduleSessionSave: vi.fn(actual.scheduleSessionSave) };
+});
 
 import { api, sessionWindowId } from "./api/client";
 import { setSocketFactory } from "./api/transport";
 import { demoSocketFactory } from "./demo/socket";
 import { availableCommands, commandContext } from "./state/commands";
 import { demoData, hostCommand, mountApp, press, settle, stubAppEnvironment, unmountApp } from "./__tests__/app";
+import { demoTransportSettled } from "./demo/install";
 import { seatedGhostty } from "./__tests__/ghosttyTab";
 import { fileTab, resetLayout, terminalTab } from "./__tests__/tabs";
 import { uiCloseConfirm } from "./state/closeConfirm.svelte";
 import { confirmState, uiConfirm } from "./state/confirm.svelte";
 import { resetDocSyncForTests } from "./state/docSync.svelte";
 import { resetSceneSyncForTests } from "./state/sceneSync.svelte";
-import { browserSidePanes, discardWindowSession, onWatchEvent, ui, uiPathPrompt, uiPrompt } from "./state/store.svelte";
+import {
+  browserSidePanes, discardWindowSession, onWatchEvent, scheduleSessionSave, ui, uiPathPrompt, uiPrompt,
+} from "./state/store.svelte";
 import {
   allTerminalTabs,
   applyTerminalRoster,
@@ -556,6 +561,58 @@ describe("the strip's close button on a file tab the draft moved", () => {
     closeButton(fresh)!.click();
 
     await closedForGood();
+  });
+});
+
+describe("an Enter or a dock toggle the commit refuses", () => {
+  /// The doc and the README in one pane, the mode up with a draft staged,
+  /// and the README closed from the strip: the layout lost a tab the draft
+  /// placed, so the commit refuses the draft and marks it stale.
+  async function aTabClosedDuringTheMode(): Promise<void> {
+    resetLayout([DOC(), fileTab({ id: "readme", path: "README.md", content: "hello", saved: "hello" })]);
+    await settle();
+    await enterHybridNav();
+    await keys("n");
+    document.querySelector<HTMLButtonElement>('.tab[title="README.md"] .close')!.click();
+    await vi.waitFor(() => expect(leaf(layout, "pane-test").tabs.map((tab) => tab.id)).toEqual(["doc"]));
+    await settle();
+    expect({ stale: paneMode.stale, staged: paneMode.stagedDraftEditors.map((entry) => entry.kind) })
+      .toEqual({ stale: false, staged: ["draft"] });
+  }
+
+  /// Press `key` and answer the session saves the press itself asked for,
+  /// then let what it started run.
+  async function savesAskedBy(key: string): Promise<number> {
+    const before = vi.mocked(scheduleSessionSave).mock.calls.length;
+    press({ key });
+    const asked = vi.mocked(scheduleSessionSave).mock.calls.length - before;
+    await settle();
+    await demoTransportSettled();
+    await settle();
+    return asked;
+  }
+
+  test("Enter creates no staged draft and asks for no session save, and the draft stays up, stale, with what it staged", async () => {
+    const createDraft = vi.spyOn(api, "createDraft");
+    await aTabClosedDuringTheMode();
+
+    const saves = await savesAskedBy("Enter");
+
+    expect({
+      saves,
+      created: createDraft.mock.calls.length,
+      mode: { active: paneMode.active, stale: paneMode.stale, staged: paneMode.stagedDraftEditors.map((entry) => entry.kind) },
+      held: leaf(layout, "pane-test").tabs.map((tab) => tab.id),
+    }).toEqual({ saves: 0, created: 0, mode: { active: true, stale: true, staged: ["draft"] }, held: ["doc"] });
+  });
+
+  test.each(["<", ">"] as const)("%s toggles no dock and asks for no session save", async (key) => {
+    await aTabClosedDuringTheMode();
+
+    const saves = await savesAskedBy(key);
+
+    expect({ saves, docks: { ...browserSidePanes }, mode: { active: paneMode.active, stale: paneMode.stale } })
+      .toEqual({ saves: 0, docks: { left: false, right: false }, mode: { active: true, stale: true } });
   });
 });
 

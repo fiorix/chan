@@ -5626,6 +5626,11 @@ function layoutFileTabsMoved(): boolean {
 /// tmux's next layout shows it, so only the focus moves, to the draft's pane
 /// when tmux still shows it. A draft whose layout gained or lost a file tab
 /// during the mode is stale and is not sealed.
+///
+/// A draft that is not sealed stays up, stale, until Escape, so the mode
+/// still being up after this call says the commit was refused. What a caller
+/// does after a commit (create the files of staged editors, save the
+/// session, toggle a dock) it does only where the mode has ended.
 export function commitPaneMode(): void {
   if (!paneMode.active || !paneMode.draft || paneMode.stale) return;
   if (paneMode.tmux) {

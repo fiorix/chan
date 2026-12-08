@@ -1066,6 +1066,9 @@
         const tmuxCalls =
           paneMode.tmux && paneMode.draft ? tmuxPaneModeRequests(paneMode.draft, paneMode.tmux, tmuxLayout()) : [];
         commitPaneMode();
+        // A draft the commit refuses as stale stays up with what it staged,
+        // and nothing staged is made of it: only Escape ends the mode then.
+        if (paneMode.active) return;
         scheduleSessionSave();
         paneModeHelpVisible = false;
         materializeStagedDraftEditors(stagedEditors);
@@ -1174,17 +1177,20 @@
       // intentionally opposite to the dock side:
       //   `<` (less-than) -> right dock toggle
       //   `>` (greater-than) -> left dock toggle
-      // Same commit-then-act semantics as the other exit keys.
+      // Same commit-then-act semantics as the other exit keys: a commit
+      // that refuses a stale draft toggles nothing.
       case "<":
         // Docked file browsers: they need a filesystem to list.
         if (!windowCaps.files) return;
         commitPaneMode();
+        if (paneMode.active) return;
         scheduleSessionSave();
         toggleBrowserSidePane("right");
         return;
       case ">":
         if (!windowCaps.files) return;
         commitPaneMode();
+        if (paneMode.active) return;
         scheduleSessionSave();
         toggleBrowserSidePane("left");
         return;
