@@ -1,6 +1,6 @@
 Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
 Upstream-Name: chan
-Source: https://github.com/fiorix/chan
+Source: https://github.com/hexcroft/chan
 
 Files: *
 Copyright: 2026 Alexandre Fiori

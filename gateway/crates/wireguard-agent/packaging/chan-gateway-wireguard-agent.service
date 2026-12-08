@@ -1,6 +1,6 @@
 [Unit]
 Description=chan-gateway wireguard-agent (kernel WireGuard peers from the gateway's peer table)
-Documentation=https://github.com/fiorix/chan/tree/main/gateway/crates/wireguard-agent
+Documentation=https://github.com/hexcroft/chan/tree/main/gateway/crates/wireguard-agent
 After=network-online.target
 Wants=network-online.target
 

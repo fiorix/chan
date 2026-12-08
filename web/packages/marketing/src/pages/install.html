@@ -63,7 +63,7 @@
         <h4>Nix</h4>
         <p class="package-note">Linux x86_64 + aarch64</p>
         <div class="command-copy" data-copy-block>
-          <code><span>$</span><b data-copy-value>nix profile install github:fiorix/chan#chan-desktop</b></code>
+          <code><span>$</span><b data-copy-value>nix profile install github:{{githubRepo}}#chan-desktop</b></code>
           {{copyButton}}
         </div>
         <p class="minor">The default flake output is <code>chan-desktop</code>.</p>
@@ -106,7 +106,7 @@ sudo dnf install chan-desktop</b></code>
     </div>
     <p class="minor">Then, as your user, build the web bundles and the desktop from a chan checkout:</p>
     <div class="command-copy" data-copy-block>
-      <code><span>$</span><b data-copy-value>git clone https://github.com/fiorix/chan &amp;&amp; cd chan</b></code>
+      <code><span>$</span><b data-copy-value>git clone {{githubRepoUrl}} &amp;&amp; cd chan</b></code>
       {{copyButton}}
     </div>
     <div class="command-copy" data-copy-block>
@@ -152,7 +152,7 @@ sudo dnf install chan-desktop</b></code>
         <h4>Nix</h4>
         <p class="package-note">Linux x86_64 + aarch64</p>
         <div class="command-copy" data-copy-block>
-          <code><span>$</span><b data-copy-value>nix profile install github:fiorix/chan#chan</b></code>
+          <code><span>$</span><b data-copy-value>nix profile install github:{{githubRepo}}#chan</b></code>
           {{copyButton}}
         </div>
       </article>

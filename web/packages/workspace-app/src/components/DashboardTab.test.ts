@@ -349,7 +349,7 @@ describe("the carousel's slides", () => {
     ]);
     expect([...about.querySelectorAll("a")].map((link) => link.getAttribute("href"))).toEqual([
       "https://chan.app",
-      "https://github.com/fiorix/chan",
+      "https://github.com/hexcroft/chan",
     ]);
     expect(about.querySelector(".fund-title")?.textContent).toBe("Fund the work");
     expect(about.querySelector<HTMLImageElement>('img[alt="Donation QR code"]')!.getAttribute("src")).toContain(

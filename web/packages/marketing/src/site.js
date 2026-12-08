@@ -91,7 +91,7 @@
 
 (function () {
   const metadataUrl = "/dl/releases.json";
-  const fallbackUrl = "https://github.com/fiorix/chan/releases";
+  const fallbackUrl = "https://github.com/hexcroft/chan/releases";
   const links = Array.from(document.querySelectorAll("[data-release-download]"));
   if (links.length === 0) return;
 

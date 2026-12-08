@@ -3,19 +3,19 @@
 The repository root is a flake for the Linux `chan` and `chan-desktop` packages. The default package is the desktop app because that is the normal install:
 
 ```sh
-nix profile install github:fiorix/chan
+nix profile install github:hexcroft/chan
 ```
 
 The named install is equivalent:
 
 ```sh
-nix profile install github:fiorix/chan#chan-desktop
+nix profile install github:hexcroft/chan#chan-desktop
 ```
 
 Install the headless CLI and devserver output without the desktop closure:
 
 ```sh
-nix profile install github:fiorix/chan#chan
+nix profile install github:hexcroft/chan#chan
 ```
 
 The flake supports `x86_64-linux` and `aarch64-linux`. It does not provide a NixOS module, a Home Manager module, or a systemd unit.

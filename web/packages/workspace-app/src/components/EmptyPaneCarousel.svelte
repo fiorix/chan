@@ -572,14 +572,14 @@
             </a>
             <a
               class="about-link"
-              href="https://github.com/fiorix/chan"
+              href="https://github.com/hexcroft/chan"
               onclick={openAboutLink}
               target="_blank"
               rel="noopener"
-              title="github.com/fiorix/chan"
+              title="github.com/hexcroft/chan"
             >
               <CodeXml size={14} strokeWidth={1.75} aria-hidden="true" />
-              <span>github.com/fiorix/chan</span>
+              <span>github.com/hexcroft/chan</span>
             </a>
           </div>
 

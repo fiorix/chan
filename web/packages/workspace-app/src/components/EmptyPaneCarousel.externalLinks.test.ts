@@ -28,7 +28,7 @@ async function aboutLinks(): Promise<HTMLAnchorElement[]> {
   const links = [...target.querySelectorAll<HTMLAnchorElement>(".about-link")];
   expect(links.map((link) => link.href)).toEqual([
     "https://chan.app/",
-    "https://github.com/fiorix/chan",
+    "https://github.com/hexcroft/chan",
   ]);
   return links;
 }

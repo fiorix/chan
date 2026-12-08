@@ -18,7 +18,7 @@ sudo -u postgres createdb --owner=chan --template=template0 --locale=C.UTF-8 cha
       <h3>Install the gateway packages</h3>
       <p>Download this release's packages from the <a href="/install/#server">install page</a> or with the GitHub CLI, and install the five services. On an ARM server, use <code>arm64</code> in place of <code>amd64</code>.</p>
       <div class="command-copy multiline" data-copy-block>
-        <code><span>$</span><b data-copy-value>gh release download v{{version}} --repo fiorix/chan --pattern 'chan-gateway-*_amd64.deb'
+        <code><span>$</span><b data-copy-value>gh release download v{{version}} --repo {{githubRepo}} --pattern 'chan-gateway-*_amd64.deb'
 sudo apt install ./chan-gateway-profile_*.deb ./chan-gateway-identity_*.deb \
   ./chan-gateway-devserver-control_*.deb ./chan-gateway-devserver-proxy_*.deb \
   ./chan-gateway-admin_*.deb</b></code>

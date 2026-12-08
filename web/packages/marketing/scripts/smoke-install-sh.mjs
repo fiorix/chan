@@ -273,7 +273,7 @@ function runMetadataFailureFallback({ fakeBin, metadataPath, prefix }) {
   if (result.status === 0) {
     throw new Error("install unexpectedly succeeded with missing metadata");
   }
-  if (!result.stderr.includes("manual downloads: https://github.com/fiorix/chan/releases")) {
+  if (!result.stderr.includes("manual downloads: https://github.com/hexcroft/chan/releases")) {
     throw new Error(`missing metadata fallback message not found: ${result.stderr}`);
   }
 }

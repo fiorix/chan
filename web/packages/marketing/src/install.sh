@@ -194,7 +194,7 @@ trap 'rm -rf "$tmp"' EXIT
 printf 'install: reading %s\n' "$METADATA_URL"
 if ! fetch_url "$METADATA_URL" "$tmp/cli-release.json"; then
     printf 'install: release metadata unavailable: %s\n' "$METADATA_URL" >&2
-    printf 'install: manual downloads: https://github.com/fiorix/chan/releases\n' >&2
+    printf 'install: manual downloads: https://github.com/hexcroft/chan/releases\n' >&2
     exit 1
 fi
 

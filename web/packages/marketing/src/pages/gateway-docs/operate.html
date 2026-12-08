@@ -29,7 +29,7 @@
       <li>Deleting an account, with <code>user delete</code> or by its holder on the account page, also disconnects its devservers.</li>
       <li>The controller caps every account at 100 connected devservers, <code>MAX_DEVSERVERS_PER_USER</code> in <code>devserver-control.env</code>; a policy limit applies within that.</li>
       <li><code>admin.env</code> points at loopback. On another layout, set each <code>CHAN_ADMIN_*_URL</code> to the service's internal address.</li>
-      <li>The <a href="https://github.com/fiorix/chan/blob/main/gateway/crates/admin/README.md">admin README</a> lists every command.</li>
+      <li>The <a href="{{githubRepoUrl}}/blob/main/gateway/crates/admin/README.md">admin README</a> lists every command.</li>
     </ul>
   </details>
 </section>
@@ -122,7 +122,7 @@ sudo systemctl restart chan-gateway-profile chan-gateway-identity \
       <li><code>pool timed out while waiting for an open connection</code>, with Postgres reachable, means Postgres ran out of connection slots: restart it with <code>sudo systemctl restart postgresql</code>.</li>
     </ul>
   </details>
-  <p class="minor">The <a href="https://github.com/fiorix/chan/blob/main/gateway/README.md">gateway README</a> covers every service and its settings, and the <a href="https://github.com/fiorix/chan/blob/main/gateway/design.md">gateway design</a> the system.</p>
+  <p class="minor">The <a href="{{githubRepoUrl}}/blob/main/gateway/README.md">gateway README</a> covers every service and its settings, and the <a href="{{githubRepoUrl}}/blob/main/gateway/design.md">gateway design</a> the system.</p>
 </section>
 
 <section class="manual-block" id="next">

@@ -2,7 +2,7 @@
   <h2><a class="heading-anchor" href="#configure">Run the setup script</a></h2>
   <p>The repository's setup script generates every service credential and signing key, prepares the database roles, and writes the configuration under <code>/etc/chan-gateway/</code>. Run it from a checkout of the same release:</p>
   <div class="command-copy multiline" data-copy-block>
-    <code><span>$</span><b data-copy-value>git clone --depth 1 --branch v{{version}} https://github.com/fiorix/chan
+    <code><span>$</span><b data-copy-value>git clone --depth 1 --branch v{{version}} {{githubRepoUrl}}
 sudo chan/packaging/gateway/scripts/configure.sh</b></code>
     {{copyButton}}
   </div>

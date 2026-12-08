@@ -11,7 +11,7 @@ What it leaves out is in three other files:
 ## Setup
 
 ```bash
-git clone https://github.com/fiorix/chan
+git clone https://github.com/hexcroft/chan
 cd chan
 ./scripts/install-hooks   # symlinks the pre-push gate
 ```
@@ -52,7 +52,7 @@ Do not bypass with `--no-verify` unless explicitly agreed. Hook failures get fix
 1. Fork; create a feature branch off `main`.
 2. Make changes; keep commits focused.
 3. Run the pre-push gate locally.
-4. Open a PR against `fiorix/chan:main`.
+4. Open a PR against `hexcroft/chan:main`.
 5. CI runs the same gate. Resolve any failures.
 6. Address review feedback as new commits.
 

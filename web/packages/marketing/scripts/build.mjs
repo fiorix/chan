@@ -7,13 +7,13 @@ import { fileURLToPath } from "node:url";
 
 import { packageChannels } from "./channels.mjs";
 import { gatewayServices } from "./gateway-services.mjs";
+import { githubRepo, githubRepoUrl } from "./repo.mjs";
 
 const scriptPath = fileURLToPath(import.meta.url);
 const siteRoot = path.resolve(path.dirname(scriptPath), "..");
 const repoRoot = path.resolve(siteRoot, "..", "..", "..");
 const srcRoot = path.join(siteRoot, "src");
 const distRoot = path.join(siteRoot, "dist");
-const githubRepoUrl = "https://github.com/fiorix/chan";
 const cliMetadataBase = "https://chan.app/dl/cli";
 const releasesMetadataPath = "/dl/releases.json";
 // Raw CLI archives and the desktop .deb/.rpm assets still ship in /dl metadata,
@@ -76,6 +76,8 @@ async function main() {
     copyButton: renderCopyButton(),
     layersScene: await fs.readFile(path.join(srcRoot, "templates", "layers-scene.html"), "utf8"),
     githubReleasesUrl: githubRepoUrl + "/releases",
+    githubRepo,
+    githubRepoUrl,
     ...packageChannels(),
   };
   const launcherDemoHead =
@@ -642,8 +644,9 @@ function validateLocalLinks(htmlFile, html, allDistPaths, idsByDistPath) {
 function validatePublicLink(htmlFile, raw) {
   const forbidden = [
     /(?:https?:\/\/chan\.app)?\/dl\/latest\//i,
-    /github\.com\/fiorix\/chan\/releases\/latest\/download/i,
+    /github\.com\/[^/]+\/chan\/releases\/latest\/download/i,
     /github\.com\/chan-writer\/chan/i,
+    /github\.com\/fiorix\/chan(?:[/?#]|$)/i,
   ];
   for (const pattern of forbidden) {
     if (pattern.test(raw)) {
@@ -694,6 +697,7 @@ function validateNoStalePublicCopy(file, text) {
     /backward[- ]compatibility/i,
     /\bbackcompat\b/i,
     /github\.com\/chan-writer\/chan/i,
+    /github\.com\/fiorix\/chan(?![\w-])/i,
     /chan\.app\/dl\/(?:latest|v[0-9])/i,
     /(?:^|[\s"'(])\/dl\/(?:latest|v[0-9][^\s"'<>)]*)/i,
   ];
@@ -710,10 +714,10 @@ function validateReleaseDownloadContract(textByDistPath) {
     .map(([, text]) => text)
     .join("\n");
 
-  if (/github\.com\/fiorix\/chan\/releases\/latest\/download/i.test(html)) {
+  if (/github\.com\/[^/"'\s]+\/chan\/releases\/latest\/download/i.test(html)) {
     throw new Error("generated pages must not use GitHub latest-download URLs");
   }
-  if (/github\.com\/fiorix\/chan\/releases\/download\/v\d+\.\d+\.\d+\//i.test(html)) {
+  if (/github\.com\/[^/"'\s]+\/chan\/releases\/download\/v\d+\.\d+\.\d+\//i.test(html)) {
     throw new Error("generated pages must not infer concrete release asset URLs");
   }
   for (const id of requiredDownloadIds) {
@@ -731,6 +735,9 @@ function validateReleaseDownloadContract(textByDistPath) {
   }
 
   const installer = textByDistPath.get("install.sh") ?? "";
+  if (!installer.includes(`manual downloads: ${githubRepoUrl}/releases`)) {
+    throw new Error(`install.sh must point manual downloads at ${githubRepoUrl}/releases`);
+  }
   const expectedMetadataBase = `DEFAULT_METADATA_BASE="${cliMetadataBase}"`;
   if (!installer.includes(expectedMetadataBase)) {
     throw new Error(`install.sh must default metadata base to ${cliMetadataBase}`);

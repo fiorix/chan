@@ -86,7 +86,7 @@ edition = "2021"
 # no toolchain file of its own and inherits the monorepo pin.
 rust-version = "1.95"
 license = "Apache-2.0"
-repository = "https://github.com/fiorix/chan"
+repository = "https://github.com/hexcroft/chan"
 
 [workspace.dependencies]
 # In-repo tunnel crates (monorepo). Path-only: this is a nested

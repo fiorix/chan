@@ -1,6 +1,6 @@
 [Unit]
 Description=chan-gateway devserver-control service (proxy fleet control plane)
-Documentation=https://github.com/fiorix/chan/tree/main/gateway
+Documentation=https://github.com/hexcroft/chan/tree/main/gateway
 After=network-online.target
 Wants=network-online.target
 
