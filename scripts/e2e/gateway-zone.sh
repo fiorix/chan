@@ -194,17 +194,31 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# How long stop_service waits for a service to exit after SIGTERM. The
+# slowest service it stops is a devserver, whose shutdown runs in steps:
+# up to SHUTDOWN_GRACE (10 s, crates/chan-server/src/signal.rs) for the
+# HTTP drain, then up to REGISTRATION_SHUTDOWN_DRAIN (30 s,
+# crates/chan-server/src/devserver.rs) for the registrations it accepted,
+# beside its tenants' shutdown, then a few seconds for its extensions and
+# its host. The 30 s registration drain sets the bound; 60 s is past the
+# sum of the steps.
+STOP_SERVICE_SECONDS=60
+
+# Stop a spawned service and wait for it to exit. A service that exits at
+# once returns at once, and a pid already gone before or during the kill
+# counts as stopped.
 stop_service() {
-    local name="$1" pid
+    local name="$1" pid deadline
     [ -f "$WORK/pids/$name.pid" ] || return 0
     pid="$(cat "$WORK/pids/$name.pid")" || return 1
-    if kill -0 "$pid" 2>/dev/null; then
-        kill "$pid" || return 1
-        for _ in $(seq 25); do
-            kill -0 "$pid" 2>/dev/null || break
-            sleep 0.2
+    if kill "$pid" 2>/dev/null; then
+        deadline=$((SECONDS + STOP_SERVICE_SECONDS))
+        while kill -0 "$pid" 2>/dev/null; do
+            [ "$SECONDS" -lt "$deadline" ] || return 1
+            sleep 0.1
         done
-        kill -0 "$pid" 2>/dev/null && return 1
+    elif kill -0 "$pid" 2>/dev/null; then
+        return 1
     fi
     wait "$pid" 2>/dev/null || true
     rm -f "$WORK/pids/$name.pid"
@@ -1895,11 +1909,9 @@ scenario_sweeper() {
 
     # Stop devserver B: its registration drops, then the row ages past
     # the retention (backdated so the next tick, at most 60s away,
-    # collects it instead of a wall-clock wait).
-    if [ -f "$WORK/pids/ds-b.pid" ]; then
-        kill "$(cat "$WORK/pids/ds-b.pid")" 2>/dev/null
-        rm -f "$WORK/pids/ds-b.pid"
-    fi
+    # collects it instead of a wall-clock wait). B is respawned on the
+    # same workspace below, so wait for it to exit and release it.
+    stop_service ds-b || assert_fail "sweeper: devserver B did not stop"
     if wait_tunnels 1 75; then
         sweeper_sql "UPDATE devservers SET last_seen_at = now() - interval '2 minutes'
             WHERE devserver_id = '$DS_B';"
@@ -2226,11 +2238,9 @@ scenario_roster() {
     fi
 
     # Stop devserver A: its row must flip offline (fresh 200s while
-    # polling), and the pre-flip ETag must stop matching.
-    if [ -f "$WORK/pids/ds-a.pid" ]; then
-        kill "$(cat "$WORK/pids/ds-a.pid")" 2>/dev/null
-        rm -f "$WORK/pids/ds-a.pid"
-    fi
+    # polling), and the pre-flip ETag must stop matching. A is respawned
+    # on the same workspace below, so wait for it to exit and release it.
+    stop_service ds-a || assert_fail "roster: devserver A did not stop"
     local flipped=0
     for _ in $(seq 75); do
         code="$(roster_get "$WORK/roster2.json")"
@@ -3914,7 +3924,9 @@ TOML
     fi
 
     # Bounce the devserver under the open socket and the mounted path.
-    kill "$(cat "$WORK/pids/ds-ext.pid")" 2>/dev/null
+    # The new devserver opens the same workspace, which the old one holds
+    # locked until it exits, so wait for the exit before the respawn.
+    stop_service ds-ext || assert_fail "extension: devserver did not stop before the restart"
     spawn_devserver ext "$ext_port" "$EXT_PAT" "$(node_tunnel_url p1)"
     wait "$browser_pid" 2>/dev/null
     [ -s "$verdict" ] || assert_fail "extension: browser probe wrote no verdict (see logs/ext-browser.log)"
