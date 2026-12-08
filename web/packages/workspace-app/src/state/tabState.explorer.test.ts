@@ -27,14 +27,19 @@
 //              answer, and hearing that the file went is no reason to stop
 //              listening for one;
 //   missing    a tab says its file is gone only at a path that has been
-//              without a file since the tab took it.
+//              without a file since the tab took it, and never comes to say
+//              so while a move the page asked for is taking that path away.
 //
 // The model server delivers nothing by itself. Its socket frames, its HTTP
 // answers and its watcher frames each wait in a queue of their own, and a
 // schedule says which queue moves next, so an HTTP answer and the socket
-// frames of the same change arrive in either order. A request is judged when
-// the server has it whole: at once, or, where the schedule makes it slow on
-// its way, after the frames, attaches and writes that came between.
+// frames of the same change arrive in either order. A request reaches the
+// server and is judged at once, or the schedule holds it: late on the wire,
+// so it reaches the server and is judged after the frames, attaches and
+// writes that came between, or stalled at the server, which has it from the
+// moment it was sent and judges it later. The page can also give up on a
+// resolution's or a move's request, as the transport does at its deadline,
+// while the server still takes it.
 //
 // A schedule is a list of event names (`EVENTS`). An event that cannot
 // happen in the state it meets is skipped, so every list is a schedule and a
@@ -51,10 +56,12 @@
 // way, enters Hybrid Nav, splits and swaps panes in its draft and leaves it
 // by Escape and by Enter, renames the file, closes the tab and moves it to
 // another window; a layout from another
-// window arrives; the server takes a dial, reads a push (before or after it
-// forwards what it queued for that socket), flushes, drops a clean session,
-// closes its sessions; the socket is lost; an HTTP answer, a
-// socket frame and a watcher frame are each delivered; time passes; and
+// window arrives; the person types in a second tab of the file; the server
+// takes a dial, reads a push (before or after it forwards what it queued for
+// that socket), flushes, drops a clean session, closes its sessions; the
+// socket is lost; an HTTP answer, a socket frame (a stale answer ahead of the
+// update it names too) and a watcher frame are each delivered; the page
+// gives up on a request; time passes; and
 // other writers act: a peer's line, a peer's edit inside a line, another
 // program's edit, its revert to an earlier text, its removal of the file and
 // its recreation.
@@ -66,17 +73,23 @@
 // into whole changed lines. Text a peer puts inside a line the person typed
 // takes that line's own text apart, so a write of the page's that puts the
 // line back as it was undoes the peer's edit, and the overwrite rule says so. One session object per path with its log,
-// its file time, its disk conflict, its removed state and its attach fence;
+// its file time, its disk conflict, its removed state and its attach fence,
+// which reads when a request reached the server;
 // the files route's preconditions in chan-server's order (create only, the base text, the
-// object and version, the file time), its 409 and 428 bodies, the resolve
+// object and version, the file time), a write that names nothing of the file
+// creating only, its 409 and 428 bodies, the resolve
 // route, which takes its side only over the object and version a request
-// names, the delete that asks for an empty file, and the move, which writes
-// the source's session first and is refused while it cannot.
+// names, the delete that asks for an empty file, and the move in its two
+// steps: it writes the source's session, refuses while it cannot, and marks
+// that session as leaving, so a push read from there on is refused; then it
+// renames, and the session lets its file go and says so before the move is
+// answered, or, where the rename fails, is as it was.
 //
 // Outside the model: a server of another release but for its move, which
 // one event makes and only a named schedule asks for, a session that holds no
 // file time, a write error, a write that is still on its way when its
-// request fails, drawings, drafts and their promotion, a recovery copy
+// request fails, a read that gets no answer, a folder's move, drawings,
+// drafts and their promotion, a recovery copy
 // offered on a later page, whitespace as text, a dirty session's clean
 // merge of another program's write (the model always holds the conflict),
 // and the close of a session that holds text it cannot write, which
@@ -91,16 +104,17 @@ import { afterAll, afterEach, beforeAll, describe, expect, test, vi } from "vite
 import Harness from "../__tests__/TabStatePaneHarness.svelte";
 import { fileTab, readTab, resetLayout } from "../__tests__/tabs";
 import { api } from "../api/client";
-import { ApiError } from "../api/errors";
+import { ApiError, UncertainOutcomeError } from "../api/errors";
 import { setSocketFactory } from "../api/transport";
 import { installDemoWorkspace, uninstallDemoWorkspace } from "../demo/install";
 import { confirmState, resolveConfirm } from "./confirm.svelte";
 import { resetDocSyncForTests } from "./docSync.svelte";
 import { bufferKey, readEditorBuffer } from "./editorBuffer";
 import {
-  allPaneTabs, cancelMissingFileCheck, cancelPaneMode, chooseFirstAttachForTab, clearRecentlyClosedTabsForTest, clearTabError, closeFileTabAfterMove,
-  closeTab, commitPaneMode, conflictDialog, dismissConflict, enterPaneMode, flagExternalChange, forceReloadFromDisk, isDirty, isDocSavePaused,
-  layout, moveTab, openInPane, overwriteConflictedTab, overwriteDiskConflict, paneMode, paneModeSplit, paneModeSwapWith, reconcileLayout,
+  activeLayout, allPaneTabs, cancelMissingFileCheck, cancelPaneMode, chooseFirstAttachForTab, clearRecentlyClosedTabsForTest, clearTabError,
+  closeFileTabAfterMove, closeTab, commitPaneMode, conflictDialog, dismissConflict, enterPaneMode, flagExternalChange, forceReloadFromDisk, isDirty,
+  isDocSavePaused, layout, moveTab, openInPane, overwriteConflictedTab, overwriteDiskConflict, ownMoveIsOut, paneMode, paneModeSplit,
+  paneModeSwapWith, reconcileLayout,
   rekeyTabsForRename, reloadConflictedTab, reloadTabFromDisk, saveMissingTabHere, saveTab, scheduleMissingFileCheck, setMode, splitPane,
   tabsForPath, type FileTab, type LeafNode,
 } from "./tabs.svelte";
@@ -199,6 +213,9 @@ class Sess {
   diskToken: string | null = null;
   /// The file went and the session let go of it; it keeps its text.
   removed = false;
+  /// A move wrote this session and marked it: until that move's rename has
+  /// ended it takes no push, and the reconciler waits for it.
+  leaving = false;
   /// When the session last answered an attach with a snapshot (`World.ticks`).
   snapshotAt = 0;
   constructor(readonly path: string, public text: string, public token: string | null) {
@@ -220,10 +237,11 @@ class World {
   socks: Sock[] = [];
   /// The requests the page has sent and not heard the answer to. The server
   /// judges one when it has it whole, and the answer waits to be delivered.
-  http: { label: string; judged: boolean; judge: () => void; deliver: () => void }[] = [];
-  /// The next request the page sends is slow on its way: the server judges
-  /// it only when a later step says it has arrived (`srvHttp`).
-  slow = false;
+  http: Request[] = [];
+  /// How the next request the page sends is held: late on the wire, so the
+  /// server has it only at a later step (`srvHttp`), or stalled at the
+  /// server, which has it at once and judges it at a later step.
+  slow: false | "late" | "stalled" = false;
   /// The order things happen in at the server: a request's first byte, an
   /// attach's snapshot.
   ticks = 0;
@@ -262,12 +280,27 @@ class World {
   /// The page closed a socket in the step that told it the file went, with a
   /// push it had sent on it unanswered.
   leftAtRemoved = false;
-  /// The path each tab is at, and whether that path has been without a file
-  /// since the tab took it.
-  at = new Map<string, { path: string; without: boolean }>();
+  /// The paths a move the page asked for is taking away, each with the
+  /// number of such moves: from the request until the page has followed its
+  /// answer, or heard that it was refused, failed or got no answer.
+  moves = new Map<string, number>();
+  /// The path each tab is at, whether that path has been without a file
+  /// since the tab took it, and whether the tab said its file was gone at the
+  /// last step.
+  at = new Map<string, { path: string; without: boolean; missing: boolean }>();
   violation: Violation | null = null;
   constructor(readonly tabId: string) {}
 }
+
+/// A request the page sent: what the server does with it, a step at a time,
+/// and the answer's way back. `moving` is a move's source and destination
+/// once the move has written and marked its session, until it has renamed.
+type Request = { label: string; judged: boolean; delivered: boolean; abandoned: boolean; judge: () => void; deliver: () => void;
+  abandon: () => void; moving: { from: string; to: string } | null };
+
+/// What a request's step answers when the server has more to do before it
+/// can answer (`held`).
+const MORE = Symbol("more");
 
 let w: World;
 let runs = 0;
@@ -361,7 +394,16 @@ function sweep(): void {
 
 function liveSession(path: string): Sess | undefined {
   const s = w.sessions.get(path);
-  return s && !s.removed ? s : undefined;
+  return s && !s.removed && !s.leaving ? s : undefined;
+}
+
+/// A move that has written its session and not renamed yet holds the locks of
+/// its two paths, so what asks for one of them waits for the rename: the
+/// model lets the move finish first.
+function settleMovesAt(path: string): void {
+  for (const request of [...w.http]) {
+    if (!request.judged && request.moving !== null && (request.moving.from === path || request.moving.to === path)) request.judge();
+  }
 }
 
 function snapshot(s: Sess): Frame {
@@ -375,6 +417,7 @@ function snapshot(s: Sess): Frame {
 /// unless a file is back at its path, which it folds in before it answers.
 function attach(sock: Sock): void {
   sweep();
+  settleMovesAt(sock.path);
   sock.readyState = 1;
   sock.onopen?.();
   sock.inbound.push({ type: "hello" });
@@ -419,9 +462,9 @@ function readFrame(sock: Sock): void {
       s.socks.delete(sock);
       return;
     }
-    // A session that let its file go takes no push, whatever version it
-    // names.
-    if (s.removed) {
+    // A session that let its file go, or that a move has written and is
+    // taking the file from, takes no push, whatever version it names.
+    if (s.removed || s.leaving) {
       sock.inbound.push({ type: "error", reason: "removed",
         message: "the file is gone; the edit was not applied, and none is until the file is back" }, { type: "__close" });
       s.socks.delete(sock);
@@ -456,7 +499,7 @@ function refusesNext(sock: Sock): boolean {
   const frame = sock.outbound[0] as { type?: string; epoch?: string } | undefined;
   const s = [...w.sessions.values()].find((x) => x.socks.has(sock));
   if (frame?.type !== "push" || s === undefined) return false;
-  return s.removed || (frame.epoch !== undefined && frame.epoch !== s.epoch);
+  return s.removed || s.leaving || (frame.epoch !== undefined && frame.epoch !== s.epoch);
 }
 
 /// The reconciler meets a change another program made to `path`'s file. A
@@ -465,7 +508,7 @@ function refusesNext(sock: Sock): boolean {
 /// session that let its file go is reconciled later (`reconcileRemoved`).
 function reconcile(path: string): void {
   const s = w.sessions.get(path);
-  if (!s || s.removed) return;
+  if (!s || s.removed || s.leaving) return;
   const file = w.files.get(path);
   if (!file) {
     if (s.dirty || s.conflicted) {
@@ -519,8 +562,9 @@ function refusal(status: 409 | 428, s: Sess | undefined, file: { mtime: number }
 /// the route writes the file itself otherwise. Each judges in chan-server's
 /// order (`check_write_preconditions_based`, `judge_changed_write`).
 function put(path: string, content: string, mtimeNs: string | null, mtime: number | null, version: number | null,
-    loaded: string | null, epoch: string | null, ifAbsent: boolean, sentAt: number) {
+    loaded: string | null, epoch: string | null, ifAbsent: boolean, arrivedAt: number) {
   sweep();
+  settleMovesAt(path);
   const s = liveSession(path);
   const timeDiffers = (token: string | null) => mtimeNs !== null ? mtimeNs !== token
     : mtime !== null ? token === null || Math.floor(Number(token) / 1e9) !== mtime : false;
@@ -531,7 +575,7 @@ function put(path: string, content: string, mtimeNs: string | null, mtime: numbe
       // session last answered an attach with a snapshot is refused, whatever
       // it names. It was sent before a page judged that snapshot, which may
       // hold the same edit as unsent text.
-      if (sentAt <= s.snapshotAt) throw refusal(409, s, undefined);
+      if (arrivedAt <= s.snapshotAt) throw refusal(409, s, undefined);
       if (ifAbsent) throw refusal(409, s, undefined);
       if (loaded !== null) {
         if (version === null) throw refusal(428, s, undefined);
@@ -554,7 +598,10 @@ function put(path: string, content: string, mtimeNs: string | null, mtime: numbe
   }
   const file = w.files.get(path);
   if (!file || content !== file.text) {
-    if (ifAbsent && file) throw refusal(409, undefined, file);
+    // A write that names nothing of the file it would replace (no time, no
+    // base text) creates only, asked to or not.
+    const namesNoFile = mtimeNs === null && mtime === null && loaded === null;
+    if ((ifAbsent || namesNoFile) && file) throw refusal(409, undefined, file);
     if (loaded !== null) {
       if (!file || lf(file.text) !== lf(loaded)) throw refusal(409, undefined, file);
     } else if (timeDiffers(file ? ns(file.mtime) : null)) {
@@ -611,6 +658,7 @@ function checkLetGo(s: Sess, after: string, seen: Seen): void {
 /// apart.
 function resolve(path: string, action: "reload" | "overwrite", over: Over | null, seen: Seen) {
   sweep();
+  settleMovesAt(path);
   const s = w.sessions.get(path);
   if (!s) throw new ApiError(404, "path has no live document or scene session");
   if (over !== null && ((over.epoch !== null && over.epoch !== s.epoch) || (over.version !== null && over.version !== s.version))) {
@@ -655,6 +703,7 @@ function resolve(path: string, action: "reload" | "overwrite", over: Over | null
 /// that no session holds text for.
 function remove(path: string, ifEmpty: boolean): void {
   sweep();
+  settleMovesAt(path);
   const s = liveSession(path);
   const file = w.files.get(path);
   if (ifEmpty) {
@@ -669,24 +718,38 @@ function remove(path: string, ifEmpty: boolean): void {
   reconcile(path);
 }
 
-/// POST /api/fs/move. chan-server writes the session at the source before
-/// it renames, and refuses the move while that session still holds text it
-/// cannot write (a conflict with the disk): nothing moves then. After the
-/// rename the reconciler meets the vacated path as a removal. With `written`
-/// false the move is a server's of the previous release, which touches no
-/// session: the file goes without text its session holds unwritten.
-function move(from: string, to: string, written = true): void {
+/// POST /api/fs/move, its first step: chan-server writes the session at the
+/// source, and refuses the move while that session still holds text it cannot
+/// write (a conflict with the disk), before it looks at either path: nothing
+/// moves then, and the refusal names the source. A session it wrote is marked
+/// as leaving, and takes no push from here. Answers that session.
+function moveBegins(from: string, to: string): Sess | null {
   sweep();
-  if (!w.files.has(from)) throw new ApiError(404, `not found: ${from}`);
-  if (w.files.has(to)) throw new ApiError(409, `destination exists: ${to}`);
+  settleMovesAt(from);
+  settleMovesAt(to);
   const held = liveSession(from);
-  if (written && held) {
-    flush(held);
-    if (held.dirty || held.conflicted) {
-      const name = from.slice(from.lastIndexOf("/") + 1);
-      const error = `nothing was moved: ${name} holds edits not yet written to its file; move again once they are saved or its conflict is resolved`;
-      throw new ApiError(409, error, { error, code: "unwritten_edits", paths: [from] });
-    }
+  if (!held) return null;
+  flush(held);
+  if (held.dirty || held.conflicted) {
+    const error = `nothing was moved: ${from} holds edits not yet written to its file; move again once they are saved or its conflict is resolved`;
+    throw new ApiError(409, error, { error, code: "unwritten_edits", paths: [from] });
+  }
+  held.leaving = true;
+  return held;
+}
+
+/// The move's second step, the rename. Done, the session the move marked
+/// lets its file go and says `removed` to every attachment, before the move
+/// is answered. A rename that fails (no file at the source any more, one at
+/// the destination) leaves that session as it was and says nothing, and the
+/// reconciler then meets whatever another program did to the file meanwhile.
+function moveEnds(from: string, to: string, marked: Sess | null): void {
+  const fails = !w.files.has(from) ? new ApiError(404, `not found: ${from}`)
+    : w.files.has(to) ? new ApiError(409, `destination exists: ${to}`) : null;
+  if (marked) marked.leaving = false;
+  if (fails) {
+    reconcile(from);
+    throw fails;
   }
   const file = w.files.get(from)!;
   w.files.delete(from);
@@ -696,38 +759,93 @@ function move(from: string, to: string, written = true): void {
   const did = w.ext.get(from);
   w.ext.delete(from);
   if (did) w.ext.set(to, did);
-  reconcile(from);
+  if (marked) {
+    marked.removed = true;
+    marked.token = null;
+    fan(marked, { type: "removed" });
+  } else {
+    reconcile(from);
+  }
+  // The watcher's word of the rename, for the path the file left.
+  w.watch.push({ kind: "Removed", path: from });
   // A session that held a conflict over the destination's missing file
   // holds it over the file that arrived.
   if (w.sessions.get(to)?.conflicted) reconcile(to);
 }
 
-/// A request the page sent. It reaches the server at once (`sentAt`, which
-/// the attach fence reads), and the server judges it once it has it whole:
-/// at once too, or, for a request that is slow on its way, at a later step
-/// (`srvHttp`), after whatever frames, attaches and other writers' changes
-/// came between. The answer then waits to be delivered.
-function held<T>(label: string, compute: (sentAt: number) => T, signal?: AbortSignal): Promise<T> {
-  const sentAt = (w.ticks += 1);
-  const slow = w.slow;
+/// A move as a request's steps (`held`): both at once, or, for a request
+/// that is held, the rename at a later step, so a push, an attach and
+/// another program's write can each come between the two.
+function moving(from: string, to: string): (arrivedAt: number, splits: boolean, request: Request) => void | typeof MORE {
+  let marked: Sess | null | undefined;
+  return (_arrivedAt, splits, request) => {
+    if (marked === undefined) {
+      marked = moveBegins(from, to);
+      if (splits) {
+        request.moving = { from, to };
+        return MORE;
+      }
+    }
+    request.moving = null;
+    moveEnds(from, to, marked);
+  };
+}
+
+/// The move a server of the previous release makes: it touches no session,
+/// so the file goes without text its session holds unwritten, and the
+/// reconciler meets the vacated path as a removal.
+function moveUnwritten(from: string, to: string): void {
+  sweep();
+  if (!w.files.has(from)) throw new ApiError(404, `not found: ${from}`);
+  if (w.files.has(to)) throw new ApiError(409, `destination exists: ${to}`);
+  moveEnds(from, to, null);
+}
+
+/// A request the page sent, and the server's steps with it. One that is not
+/// held reaches the server and is judged at once. One late on the wire
+/// reaches the server only at a later step (`srvHttp`), after whatever
+/// frames, attaches and other writers' changes came between, and is judged
+/// then. One stalled at the server reached it when it was sent, which is the
+/// time the attach fence reads, and is judged at a later step; a move so
+/// stalled has taken its first step. A step that answers `MORE` leaves the
+/// request for another. The answer then waits to be delivered, unless the
+/// page gave up on the request first, as the transport does at its deadline:
+/// the server takes the request all the same, and its answer reaches nobody.
+function held<T>(label: string, step: (arrivedAt: number, splits: boolean, request: Request) => T | typeof MORE,
+    opts: { signal?: AbortSignal; early?: boolean } = {}): Promise<T> {
+  const how = w.slow;
   w.slow = false;
+  let arrivedAt: number | null = how === "late" ? null : (w.ticks += 1);
   let outcome: { ok: true; value: T } | { ok: false; error: unknown } | undefined;
   return new Promise<T>((resolveAnswer, reject) => {
-    const request = { label, judged: false, judge: () => {
+    const request: Request = { label, judged: false, delivered: false, abandoned: false, moving: null, judge: () => {
       if (request.judged) return;
-      request.judged = true;
+      arrivedAt ??= (w.ticks += 1);
       try {
-        outcome = { ok: true, value: compute(sentAt) };
+        const value = step(arrivedAt, how !== false, request);
+        if (value === MORE) return;
+        outcome = { ok: true, value: value as T };
       } catch (error) {
         outcome = { ok: false, error };
       }
+      request.judged = true;
     }, deliver: () => {
-      request.judge();
-      if (signal?.aborted) reject(new DOMException("The operation was aborted.", "AbortError"));
+      while (!request.judged) request.judge();
+      request.delivered = true;
+      if (request.abandoned) return;
+      if (opts.signal?.aborted) reject(new DOMException("The operation was aborted.", "AbortError"));
       else if (outcome!.ok) resolveAnswer(outcome!.value);
       else reject(outcome!.error);
+    }, abandon: () => {
+      request.abandoned = true;
+      const [method] = label.split(" ");
+      // A mutation's deadline says the change may have been made; a Reload's,
+      // which only reads the disk, is a plain timeout.
+      reject(method === "RELOAD"
+        ? new ApiError(0, `request timed out after 10000 ms: ${label}`)
+        : new UncertainOutcomeError(method!, label, 10_000));
     } };
-    if (!slow) request.judge();
+    if (how === false || (how === "stalled" && opts.early === true)) request.judge();
     w.http.push(request);
   });
 }
@@ -739,6 +857,10 @@ function deliverHttp(): void {
   const at = w.http.findIndex((h) => h.judged);
   w.http.splice(at, 1)[0]!.deliver();
 }
+/// The first request the page still waits on that the transport gives up on
+/// at its deadline: a resolution's or a move's. A write has no deadline, and
+/// a read that gets no answer is outside the model.
+const awaited = () => w.http.find((h) => !h.abandoned && !h.delivered && /^(RELOAD|OVERWRITE|MOVE) /.test(h.label));
 
 // ---- the page ---------------------------------------------------------------
 
@@ -755,6 +877,8 @@ const fileTabs = (): FileTab[] => leaves(layout).flatMap((pane) => allPaneTabs(p
 /// The pane of a layout that holds the tab under test.
 const paneOf = (of: { nodes: Record<string, { kind: string }> } = layout): string | undefined =>
   leaves(of).find((pane) => allPaneTabs(pane).some((t) => t.id === w.tabId))?.id;
+/// The second tab of the file, once one is open, and its editor.
+const sibling = (): FileTab | undefined => fileTabs().find((t) => t.id !== w.tabId);
 function last<T>(items: readonly T[], test: (item: T) => boolean): T | undefined {
   for (let i = items.length - 1; i >= 0; i -= 1) if (test(items[i]!)) return items[i];
   return undefined;
@@ -802,6 +926,9 @@ function decided(): void {
 
 function deliverWatch(): void {
   const note = w.watch.shift()!;
+  // The page drops the watcher's frames for a path it is moving, as the file
+  // browser does until its move has ended.
+  if (leaving(note.path)) return;
   for (const { tabId } of tabsForPath(note.path)) {
     if (note.kind === "Removed") {
       scheduleMissingFileCheck(tabId, note.path);
@@ -836,19 +963,42 @@ function followMove(from: string, to: string): void {
   for (const { tabId } of tabsForPath(to)) clearTabError(tabId);
 }
 
+/// A move the page asks for, as the file browser makes one: the source is
+/// leaving by the page's own move from the request until its tabs have
+/// followed the answer, or its refusal or failure is heard, and the page's
+/// state is told so at both ends.
+function ownMove(from: string, to: string, request: Promise<unknown>): void {
+  const world = w;
+  world.moves.set(from, (world.moves.get(from) ?? 0) + 1);
+  ownMoveIsOut([from], true);
+  quiet(request.then(() => followMove(from, to)).finally(() => {
+    const left = (world.moves.get(from) ?? 1) - 1;
+    if (left > 0) world.moves.set(from, left);
+    else world.moves.delete(from);
+    ownMoveIsOut([from], false);
+  }));
+}
+
+/// Whether `path` is one a move the page asked for is taking away.
+const leaving = (path: string): boolean => [...w.moves.keys()].some((source) => path === source || path.startsWith(`${source}/`));
+
+/// A line of its own at the end of an editor's document, typed by the person.
+function typeLine(v: EditorView): void {
+  const token = `[T${(w.counts.T += 1)}]`;
+  w.typed.push(token);
+  if (paneMode.active) w.hiddenUi = true;
+  const end = v.state.doc.length;
+  v.dispatch({ changes: { from: end, insert: `\n${token}` }, selection: { anchor: end + token.length + 1 }, userEvent: "input.type" });
+}
+
 type Event = { on: () => boolean; act: () => void | Promise<void>; weight?: number };
 
 const EVENTS: Record<string, Event> = {
   // -- the person --
-  type: { weight: 3, on: () => { const v = view(); return v !== null && !v.state.readOnly && live() !== undefined; }, act: () => {
-    const v = view()!;
-    const token = `[T${(w.counts.T += 1)}]`;
-    w.typed.push(token);
-    if (paneMode.active) w.hiddenUi = true;
-    // A line of its own at the document's end.
-    const end = v.state.doc.length;
-    v.dispatch({ changes: { from: end, insert: `\n${token}` }, selection: { anchor: end + token.length + 1 }, userEvent: "input.type" });
-  } },
+  type: { weight: 3, on: () => { const v = view(); return v !== null && !v.state.readOnly && live() !== undefined; }, act: () => typeLine(view()!) },
+  // The same in the second tab of the file, whose session is its own.
+  siblingType: { on: () => { const t = sibling(); const v = t ? viewOf(t.id) : null; return v !== null && !v.state.readOnly; },
+    act: () => typeLine(viewOf(sibling()!.id)!) },
   // A line of its own above the document's last line. Text typed between
   // two lines is what a change built from two texts has to place: a line the
   // person typed begins with the same characters as the line under it.
@@ -887,8 +1037,10 @@ const EVENTS: Record<string, Event> = {
   enter: { weight: 2, on: () => !paneMode.active && live() !== undefined, act: () => enterPaneMode() },
   escape: { weight: 2, on: () => paneMode.active, act: () => cancelPaneMode() },
   commit: { weight: 2, on: () => paneMode.active, act: () => commitPaneMode() },
-  close: { on: () => live() !== undefined, act: () => quiet(closeTab(paneOf() ?? PANE, w.tabId)) },
-  moveOut: { on: () => live() !== undefined, act: () => quiet(closeFileTabAfterMove(paneOf() ?? PANE, w.tabId)) },
+  // A close names the pane that draws the tab, which in Hybrid Nav is a pane
+  // of the draft.
+  close: { on: () => live() !== undefined, act: () => quiet(closeTab(paneOf(activeLayout()) ?? paneOf() ?? PANE, w.tabId)) },
+  moveOut: { on: () => live() !== undefined, act: () => quiet(closeFileTabAfterMove(paneOf(activeLayout()) ?? paneOf() ?? PANE, w.tabId)) },
   // The same file opened beside the tab, in a pane of its own: a sibling
   // tab, with its own editor and its own session on the path.
   sibling: { on: () => { const t = live(); return !paneMode.active && t !== undefined && fileTabs().length < 2 && w.files.has(t.path); }, act: () => {
@@ -932,14 +1084,12 @@ const EVENTS: Record<string, Event> = {
   overwriteDisk: { on: () => live()?.diskConflicted === true && !confirmState.open, act: () => quiet(overwriteDiskConflict(w.tabId)) },
   saveHere: { on: () => Boolean(live()?.fileMissing), act: () => { decided(); quiet(saveMissingTabHere(w.tabId)); } },
   // The tab follows the file only where the server made the move: a refused
-  // move rekeys nothing.
-  rename: { on: () => {
-    const t = live();
-    return t !== undefined && w.files.has(t.path);
-  }, act: () => {
+  // or failed move rekeys nothing. The tree a rename is asked from can be
+  // behind the disk, so one is asked for a file that is gone too.
+  rename: { on: () => live() !== undefined, act: () => {
     const from = live()!.path;
     const to = from === PATH_A ? PATH_B : PATH_A;
-    quiet(held("MOVE", () => move(from, to)).then(() => followMove(from, to)));
+    ownMove(from, to, held(`MOVE ${from}`, moving(from, to), { early: true }));
   } },
   // The rename as a server of the previous release makes it: the file moves
   // without the text its session holds unwritten, and the tab goes with it.
@@ -950,12 +1100,20 @@ const EVENTS: Record<string, Event> = {
   }, act: () => {
     const from = live()!.path;
     const to = from === PATH_A ? PATH_B : PATH_A;
-    quiet(held("MOVE", () => move(from, to, false)).then(() => followMove(from, to)));
+    ownMove(from, to, held(`MOVE ${from}`, () => moveUnwritten(from, to)));
   } },
   reconcileLayout: { on: () => live() !== undefined, act: () => { reconcileLayout({ k: "l", t: [] } as Parameters<typeof reconcileLayout>[0]); } },
   // -- the channels --
   dial: { weight: 3, on: () => pendingDial() !== undefined, act: () => attach(pendingDial()!) },
   ws: { weight: 2, on: () => speaking() !== undefined, act: () => deliverFrame(speaking()!) },
+  // A stale answer delivered ahead of the frames the server queued before
+  // it: the update it was answered for is still on its way.
+  wsAnswerFirst: { on: () => (speaking()?.inbound.findIndex((f) => f.type === "push-stale") ?? -1) > 0, act: () => {
+    const sock = speaking()!;
+    const [answer] = sock.inbound.splice(sock.inbound.findIndex((f) => f.type === "push-stale"), 1);
+    sock.inbound.unshift(answer!);
+    deliverFrame(sock);
+  } },
   wsAll: { weight: 3, on: () => speaking() !== undefined, act: async () => {
     for (let sock = speaking(), n = 0; sock !== undefined && n < 500; sock = speaking(), n += 1) {
       deliverFrame(sock);
@@ -981,10 +1139,18 @@ const EVENTS: Record<string, Event> = {
     sock.onclose?.();
   } },
   http: { weight: 3, on: () => w.http.some((h) => h.judged), act: () => deliverHttp() },
-  // The next request the page sends is slow on its way, and the server has
-  // it whole only at `srvHttp`: it is judged after what happens meanwhile.
-  slow: { on: () => !w.slow, act: () => { w.slow = true; } },
+  // The next request the page sends is late on the wire: the server has it
+  // only at `srvHttp`, and judges it after what happens meanwhile.
+  slow: { on: () => w.slow === false, act: () => { w.slow = "late"; } },
+  // The next request the page sends reaches the server at once and waits
+  // there, for its body or for a lock: the server has it from then, which is
+  // the time the attach fence reads, and judges it at `srvHttp`. A move so
+  // held has written its session and not renamed.
+  stalled: { on: () => w.slow === false, act: () => { w.slow = "stalled"; } },
   srvHttp: { weight: 2, on: () => arriving() !== undefined, act: () => arriving()!.judge() },
+  // The page gives up on a request it still waits on, as the transport does
+  // at its deadline. The server takes the request all the same.
+  timeout: { on: () => awaited() !== undefined, act: () => awaited()!.abandon() },
   watch: { weight: 2, on: () => w.watch.length > 0, act: () => deliverWatch() },
   t1: { weight: 2, on: () => true, act: async () => { await vi.advanceTimersByTimeAsync(1000); } },
   t35: { on: () => true, act: async () => { await vi.advanceTimersByTimeAsync(35_000); } },
@@ -993,16 +1159,16 @@ const EVENTS: Record<string, Event> = {
     sweep();
     for (const s of w.sessions.values()) flush(s);
   } },
-  reap: { on: () => { sweep(); return [...w.sessions.values()].some((s) => s.socks.size === 0 && !s.dirty && !s.conflicted); }, act: () => {
-    for (const [path, s] of w.sessions) if (s.socks.size === 0 && !s.dirty && !s.conflicted) w.sessions.delete(path);
+  reap: { on: () => { sweep(); return [...w.sessions.values()].some((s) => s.socks.size === 0 && !s.dirty && !s.conflicted && !s.leaving); }, act: () => {
+    for (const [path, s] of w.sessions) if (s.socks.size === 0 && !s.dirty && !s.conflicted && !s.leaving) w.sessions.delete(path);
   } },
   // The server closes its sessions, as at a storage reset. One in conflict
   // with the disk stays as it is: chan-server writes such a session's text to
   // its record before it closes it, says so on its sockets, and builds the
   // session again from the record, none of which the model follows.
-  srvClosed: { on: () => { sweep(); return [...w.sessions.values()].some((s) => s.socks.size > 0 && !s.conflicted); }, act: () => {
+  srvClosed: { on: () => { sweep(); return [...w.sessions.values()].some((s) => s.socks.size > 0 && !s.conflicted && !s.leaving); }, act: () => {
     for (const [path, s] of w.sessions) {
-      if (s.socks.size === 0 || s.conflicted) continue;
+      if (s.socks.size === 0 || s.conflicted || s.leaving) continue;
       flush(s);
       fan(s, { type: "closed", reason: "reset" });
       fan(s, { type: "__close" });
@@ -1012,7 +1178,7 @@ const EVENTS: Record<string, Event> = {
   reconcileRemoved: { on: () => [...w.sessions.values()].some((s) => s.removed && w.files.has(s.path)), act: () => {
     for (const s of w.sessions.values()) if (s.removed && w.files.has(s.path)) reconcileRemoved(s);
   } },
-  peer: { weight: 2, on: () => { const path = docPath(); return w.files.has(path) && w.sessions.get(path)?.removed !== true; }, act: () => {
+  peer: { weight: 2, on: () => { const path = docPath(); const s = w.sessions.get(path); return w.files.has(path) && s?.removed !== true && s?.leaving !== true; }, act: () => {
     sweep();
     const path = docPath();
     let s = w.sessions.get(path);
@@ -1038,7 +1204,7 @@ const EVENTS: Record<string, Event> = {
   // the document's last line, the line the person types above. A change of
   // the page's that reads that line's first characters as the start of a
   // line typed above it puts the peer's text in the typed line.
-  peerInLine: { on: () => { const path = docPath(); return w.files.has(path) && w.sessions.get(path)?.removed !== true; }, act: () => {
+  peerInLine: { on: () => { const path = docPath(); const s = w.sessions.get(path); return w.files.has(path) && s?.removed !== true && s?.leaving !== true; }, act: () => {
     sweep();
     const path = docPath();
     let s = w.sessions.get(path);
@@ -1130,12 +1296,20 @@ function checkStep(): void {
   // its file only at a path that has had none since the tab took it.
   for (const tab of fileTabs()) {
     const was = w.at.get(tab.id);
-    const here = was?.path === tab.path ? was : { path: tab.path, without: false };
+    const here = was?.path === tab.path ? was : { path: tab.path, without: false, missing: false };
     if (!w.files.has(tab.path)) here.without = true;
     w.at.set(tab.id, here);
-    if (tab.fileMissing && !here.without) {
+    const missing = Boolean(tab.fileMissing);
+    if (missing && !here.without) {
       violate("missing", `the tab at ${tab.path} says its file is gone, and a file has been there since the tab took that path`);
     }
+    // The server says `removed` on the path a move vacates before it answers
+    // the move: the page that asked for the move does not take that as its
+    // file gone.
+    if (missing && !here.missing && leaving(tab.path)) {
+      violate("missing", `the tab at ${tab.path} came to say its file is gone while the page's own move of it was on its way`);
+    }
+    here.missing = missing;
   }
   // Text another writer put in as well is in twice by two writers' hands,
   // which no mapping of one edit over another collapses.
@@ -1251,16 +1425,16 @@ function install(): void {
   vi.spyOn(console, "warn").mockImplementation(() => {});
   vi.spyOn(console, "error").mockImplementation(() => {});
   vi.spyOn(api, "write").mockImplementation((path, content, mtimeNs, mtime, version, loaded, epoch, ifAbsent) =>
-    held("PUT", (sentAt) => put(path, content, mtimeNs ?? null, mtime ?? null, version ?? null, loaded ?? null, epoch ?? null, ifAbsent === true, sentAt)) as ReturnType<typeof api.write>);
-  vi.spyOn(api, "read").mockImplementation((path) => held("GET", () => get(path)) as ReturnType<typeof api.read>);
+    held(`PUT ${path}`, (arrivedAt) => put(path, content, mtimeNs ?? null, mtime ?? null, version ?? null, loaded ?? null, epoch ?? null, ifAbsent === true, arrivedAt)) as ReturnType<typeof api.write>);
+  vi.spyOn(api, "read").mockImplementation((path) => held(`GET ${path}`, () => get(path)) as ReturnType<typeof api.read>);
   vi.spyOn(api, "readStream").mockImplementation((path, opts) =>
-    held("GET", () => get(path), opts?.signal) as ReturnType<typeof api.readStream>);
+    held(`GET ${path}`, () => get(path), { signal: opts?.signal }) as ReturnType<typeof api.readStream>);
   vi.spyOn(api, "resolveSessionConflict").mockImplementation((path, action, over) => {
     const seen = { shown: new Set([...w.shown, ...tabTokens()]), heard: new Set(w.heard) };
-    return held("RESOLVE", () => resolve(path, action, over ?? null, seen)) as ReturnType<typeof api.resolveSessionConflict>;
+    return held(`${action === "overwrite" ? "OVERWRITE" : "RELOAD"} ${path}`, () => resolve(path, action, over ?? null, seen)) as ReturnType<typeof api.resolveSessionConflict>;
   });
-  vi.spyOn(api, "remove").mockImplementation((path, opts) => held("DELETE", () => remove(path, opts?.ifEmpty === true)) as ReturnType<typeof api.remove>);
-  vi.spyOn(api, "move").mockImplementation((from, to) => held("MOVE", () => move(from, to)) as unknown as ReturnType<typeof api.move>);
+  vi.spyOn(api, "remove").mockImplementation((path, opts) => held(`DELETE ${path}`, () => remove(path, opts?.ifEmpty === true)) as ReturnType<typeof api.remove>);
+  vi.spyOn(api, "move").mockImplementation((from, to) => held(`MOVE ${from}`, moving(from, to), { early: true }) as unknown as ReturnType<typeof api.move>);
   vi.spyOn(api, "search").mockResolvedValue([]);
 }
 
@@ -1443,6 +1617,7 @@ function signature(): string {
   const file = w.files.get(path);
   const session = w.sessions.get(path);
   const sock = openSock();
+  const other = sibling();
   return JSON.stringify([
     paneMode.active,
     t === undefined ? null : [t.path, t.doc?.state ?? null, t.doc?.firstAttachChoice === true, t.loading, Boolean(t.fileMissing),
@@ -1450,9 +1625,11 @@ function signature(): string {
       Boolean(t.saveError), t.createOnly === true, t.authorityVersion != null, t.savedMtimeNs != null, t.content === t.saved,
       file !== undefined && lf(t.saved) === file.text, file !== undefined && lf(t.content) === file.text,
       view()?.state.doc.toString() === lf(t.content)],
-    session === undefined ? null : [session.dirty, session.conflicted, session.removed, session.socks.size > 0,
+    session === undefined ? null : [session.dirty, session.conflicted, session.removed, session.leaving, session.socks.size > 0,
       session.text === file?.text, session.text === lf(t?.content ?? "")],
-    file !== undefined, w.http.map((h) => (h.judged ? h.label : `${h.label}?`)), w.slow, w.watch.map((n) => n.kind), sock?.inbound.map((f) => f.type) ?? null,
+    other === undefined ? null : [other.path, other.doc?.state ?? null, other.content === other.saved, other.content === t?.content],
+    file !== undefined, w.http.map((h) => `${h.label}${h.judged ? "" : "?"}${h.abandoned ? "!" : ""}`), w.slow, w.watch.map((n) => n.kind),
+    sock?.inbound.map((f) => f.type) ?? null,
     unread() !== undefined, pendingDial() !== undefined, confirmState.open ? confirmState.title : null,
     conflictDialog.open ? conflictDialog.kind : null,
   ]);
@@ -1555,6 +1732,48 @@ describe("the explorer runs what it is given", () => {
     }
   });
 
+  test("the model's files route creates only for a write that names nothing of the file", async () => {
+    await begin();
+    const write = (content: string) => put(PATH_A, content, null, null, null, null, null, false, (w.ticks += 1));
+    let refused: unknown;
+    try { write("other"); } catch (e) { refused = e; }
+    w.files.delete(PATH_A);
+    const created = write("other");
+    await end();
+
+    expect(refused).toMatchObject({ status: 409, data: { code: "write_conflict" } });
+    expect({ created: created.authority_version, file: w.files.get(PATH_A)?.text }).toEqual({ created: null, file: "other" });
+  });
+
+  test("the model's move refuses over unwritten edits before it looks for a file, naming the whole path, and marks nothing", async () => {
+    await begin();
+    // A session that holds text over a file another program removed.
+    const s = new Sess(PATH_A, "hello\n[T1]", null);
+    s.dirty = true;
+    s.conflicted = true;
+    w.sessions.set(PATH_A, s);
+    w.files.delete(PATH_A);
+    let refused: unknown;
+    try { moveBegins(PATH_A, PATH_B); } catch (e) { refused = e; }
+    await end();
+
+    expect(refused).toMatchObject({ status: 409, data: { code: "unwritten_edits", paths: [PATH_A] } });
+    expect({ names: (refused as Error).message.includes(PATH_A), leaving: s.leaving, removed: s.removed }).toEqual({
+      names: true, leaving: false, removed: false,
+    });
+  });
+
+  // The fence reads when a write reached the server, not when the page sent
+  // it: the same write is refused where it waited at the server from before
+  // the snapshot, and judged by the text it names where it arrived after.
+  test.each([
+    ["stalled at the server from before a session's snapshot is refused by the attach fence", "stalled", INITIAL],
+    ["late on the wire, reaching the server after that snapshot, is judged by the text it names and taken", "slow", `${INITIAL}\n[T1]`],
+  ])("a write %s", async (_what, how, file) => {
+    const o = await replay(`dial wsAll srvClosed wsAll sibling http http ${how} type save dial srvHttp`.split(" "));
+    expect({ violation: o.violation, ran: o.schedule.includes(how), file: w.files.get(PATH_A)?.text }).toEqual({ violation: null, ran: true, file });
+  });
+
   test("an edit typed, taken and written leaves the tab saved over the file's text", async () => {
     const o = await replay(["dial", "wsAll", "type", "srvRead", "wsAll", "flush", "wsAll"]);
     expect(o.violation).toBeNull();
@@ -1619,6 +1838,88 @@ const SCHEDULES: Record<string, readonly string[]> = {
     // The missing-file check's read of the path the tab left.
     "dial wsAll srvClosed wsAll type remove watch slow t1 recreate rename http srvHttp http",
   ],
+  "a second tab of the file typed in while a resolution's request is out keeps what was typed": [
+    // The dialog's Use disk text, asked from a tab whose session had ended.
+    "dial wsAll srvClosed wsAll sibling http http dial wsAll peer extEdit wsAll type save http slow dlgReload siblingType srvRead wsAll srvHttp wsAll http",
+    "dial wsAll srvClosed wsAll sibling http http dial wsAll peer extEdit wsAll type save http stalled dlgReload siblingType srvRead wsAll srvHttp wsAll http",
+    "dial wsAll srvClosed wsAll sibling http http dial wsAll peer extEdit wsAll type save http slow dlgOverwrite siblingType srvRead wsAll srvHttp wsAll http",
+    // Reload from disk and Overwrite disk, asked from one of two attached tabs.
+    "dial wsAll sibling http http dial wsAll slow reload siblingType srvRead wsAll srvHttp http wsAll",
+    "dial wsAll sibling http http dial wsAll type srvRead wsAll slow reload yes siblingType srvRead wsAll srvHttp http wsAll",
+    "dial wsAll sibling http http dial wsAll type srvRead wsAll extEdit wsAll slow overwriteDisk yes siblingType srvRead wsAll srvHttp wsAll http",
+    "dial wsAll sibling http http dial wsAll siblingType srvRead wsAll flush wsAll",
+  ],
+  "a resolution's request the page gave up on is still the server's to take, and takes nothing typed since": [
+    "dial wsAll type srvRead wsAll slow reload yes timeout type srvRead wsAll srvHttp wsAll",
+    "dial wsAll type srvRead wsAll slow reload yes timeout srvHttp wsAll type srvRead wsAll",
+    "dial wsAll slow reload timeout type srvHttp srvRead wsAll",
+    "dial wsAll type srvRead wsAll extEdit wsAll slow overwriteDisk yes timeout type srvRead wsAll srvHttp wsAll",
+    "dial wsAll type srvRead wsAll extEdit wsAll stalled overwriteDisk yes timeout srvHttp wsAll",
+    "dial wsAll srvClosed wsAll extEdit type save http slow dlgReload timeout type srvHttp",
+  ],
+  "a move's own removed, heard before the move is answered, marks nothing, and what is typed meanwhile goes with the tab": [
+    // The removed first, then the answer.
+    "dial wsAll rename wsAll http dial wsAll",
+    "dial wsAll type srvRead wsAll rename wsAll http dial wsAll",
+    "dial wsAll rename wsAll type http dial wsAll srvRead wsAll",
+    "dial wsAll rename wsAll t35 http dial wsAll",
+    // A push the server reads after the rename, in the session that let its
+    // file go.
+    "dial wsAll rename type srvRead wsAll http dial wsAll srvRead wsAll",
+    "dial wsAll rename type srvReadFirst wsAll http dial wsAll srvRead wsAll",
+    // A push the server reads after the move's write and before its rename.
+    "dial wsAll type stalled rename srvRead wsAll srvHttp http dial wsAll srvRead wsAll",
+    "dial wsAll stalled rename type srvRead wsAll srvHttp wsAll http dial wsAll srvRead wsAll",
+    "dial wsAll stalled rename type srvRead srvHttp http wsAll dial wsAll srvRead wsAll",
+    "dial wsAll slow rename type srvHttp srvRead wsAll srvHttp http dial wsAll srvRead wsAll",
+    // Two tabs of the file, each with its session at the path the file left.
+    "dial wsAll sibling http http dial wsAll stalled rename type siblingType srvRead srvRead wsAll srvHttp wsAll http dial dial wsAll srvRead srvRead wsAll",
+    // Hybrid Nav up while the move is on its way.
+    "dial wsAll enter stalled rename type srvRead wsAll srvHttp http commit dial wsAll srvRead wsAll",
+  ],
+  "a move that fails after its write, or that another program's change meets before its rename, leaves the tab with its text": [
+    // The file removed before the rename: the move fails, and the session it
+    // had marked meets the removal.
+    "dial wsAll stalled rename remove srvHttp http wsAll watch",
+    "dial wsAll stalled rename type srvRead wsAll remove srvHttp http wsAll",
+    "dial wsAll type srvRead wsAll stalled rename remove srvHttp wsAll http",
+    // Another program's write before the rename goes with the file.
+    "dial wsAll stalled rename extEdit srvHttp http dial wsAll",
+    "dial wsAll stalled rename type srvRead wsAll extEdit srvHttp http dial wsAll srvRead wsAll",
+    // A file at the destination: the rename fails and the session is as it was.
+    "dial wsAll rename http rename http",
+    "rename http stalled rename recreate type srvHttp http",
+    // A move of a file that is gone: refused over the text its session holds
+    // unwritten, or not found.
+    "dial wsAll type srvRead wsAll remove wsAll rename http",
+    "dial wsAll remove wsAll rename http",
+    "remove rename http",
+  ],
+  "a move whose answer the page gave up on leaves the tab at its path, told whether its file is there": [
+    "dial wsAll rename wsAll timeout t1 dial wsAll",
+    "dial wsAll rename timeout wsAll",
+    "dial wsAll stalled rename timeout srvHttp wsAll",
+    "dial wsAll stalled rename type srvRead wsAll timeout srvHttp t1 dial wsAll",
+    "dial wsAll rename type srvRead wsAll timeout t1 dial wsAll",
+    // A tab with no session hears of its move only from the files route.
+    "dial wsAll srvClosed wsAll rename watch timeout http",
+    "dial wsAll srvClosed wsAll stalled rename timeout srvHttp watch t1 http",
+    "rename watch timeout http",
+  ],
+  "a stale answer heard before the update it names sends nothing until that update is heard": [
+    // The update touches none of the lines the tab's edit replaces.
+    "type dial ws ws peer srvRead wsAnswerFirst wsAll srvRead wsAll",
+    "type dial ws ws peerInLine srvRead wsAnswerFirst wsAll srvRead wsAll",
+    "type dial ws ws extEdit srvRead wsAnswerFirst wsAll srvRead wsAll",
+    "dial wsAll type remount typeAbove srvRead wsAll peer srvRead wsAnswerFirst wsAll srvRead wsAll",
+    // The update is to a line the tab's edit replaces.
+    "typeInLine dial ws ws peerInLine srvRead wsAnswerFirst wsAll",
+    "typeInLine dial ws ws peerInLine srvRead wsAnswerFirst wsAll overwriteServer srvRead wsAll",
+    "typeInLine dial ws ws peerInLine srvRead wsAnswerFirst wsAll useServer",
+    "type dial ws ws revert srvRead wsAnswerFirst wsAll",
+    // The same typing carried by collab.
+    "dial wsAll type peer srvRead wsAnswerFirst wsAll srvRead wsAll",
+  ],
   "a request the server judges after what came while it was on its way": [
     "slow reload extEdit srvHttp http",
     "slow reload type srvHttp extEdit http",
@@ -1626,11 +1927,17 @@ const SCHEDULES: Record<string, readonly string[]> = {
     "dial wsAll srvClosed wsAll slow type save extEdit srvHttp http dlgOverwrite http",
     "dial wsAll slow rename type srvRead wsAll srvHttp http dial wsAll",
     "dial wsAll type srvRead wsAll extEdit wsAll slow overwriteDisk yes extEdit srvHttp wsAll http",
-    // The attach fence: a sibling's session attaches while the tab's write is
-    // on its way, and the write is refused as one sent before that snapshot.
-    "dial wsAll srvClosed wsAll sibling http http slow type save dial srvHttp http",
-    "dial wsAll srvClosed wsAll sibling http http slow type save dial srvHttp wsAll http dlgOverwrite http wsAll",
+    // The attach fence: a sibling's session attaches while the tab's write
+    // waits at the server, and the write is refused as one that reached the
+    // server before that snapshot.
+    "dial wsAll srvClosed wsAll sibling http http stalled type save dial srvHttp http",
+    "dial wsAll srvClosed wsAll sibling http http stalled type save dial srvHttp wsAll http dlgOverwrite http wsAll",
     "dial wsAll srvClosed wsAll sibling http http type save dial http wsAll",
+    // The same write late on the wire: it reaches the server after the
+    // snapshot, and is judged by the text it names.
+    "dial wsAll srvClosed wsAll sibling http http slow type save dial srvHttp http",
+    "dial wsAll srvClosed wsAll sibling http http slow type save dial srvHttp wsAll http wsAll",
+    "dial wsAll srvClosed wsAll sibling http http slow type save dial wsAll siblingType srvRead wsAll srvHttp wsAll http",
   ],
   "a tab closed or moved to another window during Hybrid Nav takes its text with it, and Enter does not put it back": [
     "enter type close escape",
@@ -1761,7 +2068,7 @@ const SCHEDULES: Record<string, readonly string[]> = {
     "dial wsAll rename http remove watch",
     "dial peer wsAll !renameUnflushed http remove watch",
   ],
-  "a line typed above another while a push waited, sent as the difference of two texts, is not mapped under another writer's change to the line beside it": [
+  "a line typed above another while a push waited, sent as the difference of two texts, is kept whole where another writer changes the line beside it": [
     "dial wsAll type remount typeAbove srvRead wsAll flush revert srvRead wsAll",
     "dial wsAll type remount typeAbove srvRead wsAll flush wsAll revert srvRead wsAll srvRead wsAll",
     "dial wsAll type srvRead drop reap typeAbove t1 dial wsAll revert srvRead wsAll",
