@@ -33,6 +33,7 @@ import {
   enterPaneMode,
   followPromotedDraft,
   forceReloadFromDisk,
+  overwriteDiskConflict,
   isDirty,
   layout,
   openInPane,
@@ -1816,6 +1817,72 @@ describe("a save's answer heard by a tab that holds another buffer than the save
       heard: { tab: THEIRS, beside: THEIRS },
       asked: true,
       file: "important",
+    });
+  });
+
+  // A resolution's answer replaces the tab's buffer as a load's install does,
+  // with no load: the write was sent over the buffer that went.
+  test.each([
+    ["the tab's own base text under the file's later time", { text: "old", token: "200" }],
+    ["the tab's own base text under the time the tab named", { text: "old", token: "100" }],
+    ["another program's text", { text: "theirs", token: "200" }],
+  ])("a taken write, after the disk's text chosen through the resolve route put %s in the tab: the tab and a clean tab beside it take nothing of the sent text or its token", async (_what, theirs) => {
+    file = { text: "old", token: "100" };
+    resetLayout([
+      heldTab(SAVING),
+      fileTab({ id: "beside", path: PATH, mode: "source", content: "old", saved: "old", savedMtime: 1, savedMtimeNs: "100" }),
+    ]);
+    const answer = writeAnsweredLater();
+    const saving = saveTab(readTab(TAB)!);
+    await settle();
+    const written = file;
+    // The tab learns of a disk conflict while its write is out, and the
+    // person takes the disk's text.
+    readTab(TAB)!.diskConflicted = true;
+    resolveAnswer = { path: PATH, content: theirs.text, mtime: 1, mtime_ns: theirs.token, writable: true, authority_version: null,
+      disk_conflicted: false };
+    const reloading = forceReloadFromDisk(TAB);
+    await settle();
+    if (confirmState.open) resolveConfirm(true);
+    await reloading;
+    const base = (t: FileTab) => ({ content: t.content, saved: t.saved, token: t.savedMtimeNs ?? null, unsaved: isDirty(t) });
+    const resolved = { tab: base(readTab(TAB)!), beside: base(readTab("beside")!) };
+    answer();
+    await saving;
+    const heard = { tab: base(readTab(TAB)!), beside: base(readTab("beside")!) };
+
+    const THEIRS = { content: theirs.text, saved: theirs.text, token: theirs.token, unsaved: false };
+    expect({ written, resolved: resolved.tab, heard }).toEqual({
+      written: { text: "important", token: "101" },
+      resolved: THEIRS,
+      heard: { tab: THEIRS, beside: { ...THEIRS, token: resolved.beside.token } },
+    });
+  });
+
+  // The server's text chosen through the resolve route replaces the buffer of
+  // a tab that holds nothing past its base, and can put back the very text
+  // the write was sent over.
+  test("a taken write of a marked tab's unchanged text, after Overwrite disk through the resolve route answered with that text: the tab keeps the token the resolution named", async () => {
+    file = { text: "old", token: "100" };
+    resetLayout([heldTab({ content: "old", unresolvedLiveSave: true, saveError: LINE, externalChange: false })]);
+    const answer = writeAnsweredLater();
+    const saving = saveTab(readTab(TAB)!);
+    await settle();
+    const written = writes.length;
+    readTab(TAB)!.diskConflicted = true;
+    resolveAnswer = { path: PATH, content: "old", mtime: 1, mtime_ns: "200", writable: true, authority_version: null,
+      disk_conflicted: false };
+    const overwriting = overwriteDiskConflict(TAB);
+    await settle();
+    if (confirmState.open) resolveConfirm(true);
+    await overwriting;
+    const resolved = { ...what(readTab(TAB)!), unsaved: isDirty(readTab(TAB)!) };
+    answer();
+    await saving;
+
+    const TOOK = { ...KEPT, content: "old", saved: "old", token: "200", mark: false, line: null, unsaved: false };
+    expect({ written, resolved, heard: { ...what(readTab(TAB)!), unsaved: isDirty(readTab(TAB)!) } }).toEqual({
+      written: 1, resolved: TOOK, heard: TOOK,
     });
   });
 

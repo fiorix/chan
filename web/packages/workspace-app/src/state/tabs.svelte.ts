@@ -6890,9 +6890,16 @@ function adoptConflictResolution(tab: FileTab, response: FileResponse, took: Res
     epoch: response.authority_epoch ?? null,
     mtimeNs: response.mtime_ns ?? null,
   };
-  if (docResolutionHooks.some((take) => take(live.id, answer, took))) {
+  const sessionTook = docResolutionHooks.some((take) => take(live.id, answer, took));
+  // The answer's text replaces the tab's buffer where the person took the
+  // disk's text, and where a tab with no session holds nothing past its base.
+  // A write sent over the buffer that goes is not this buffer's
+  // (`holdsWhatWasSentOver`).
+  const installs = took === "disk" || (!sessionTook && (live.content === live.saved || live.content === response.content));
+  if (installs) tabBufferReplacements.set(live.id, (tabBufferReplacements.get(live.id) ?? 0) + 1);
+  if (sessionTook) {
     if (took === "disk") live.openedEmpty = response.content === "";
-  } else if (took === "disk" || live.content === live.saved || live.content === response.content) {
+  } else if (installs) {
     live.content = response.content;
     live.saved = response.content;
     live.openedEmpty = response.content === "";
@@ -7664,6 +7671,7 @@ async function performSaveOnce(t: FileTab): Promise<SaveHold> {
     epoch: authorityEpoch,
     missing: live.fileMissing !== null,
     loads: tabLoadVersions.get(live.id),
+    replaced: tabBufferReplacements.get(live.id),
   };
   try {
     // The loaded text is an argument only of a save that has one, and the
@@ -7855,7 +7863,14 @@ type SentOver = {
   epoch: string | null;
   missing: boolean;
   loads: number | undefined;
+  replaced: number | undefined;
 };
+
+/// How many times a resolution's answer has replaced each tab's buffer, by
+/// tab id. Such an install runs no load, so the count of loads does not
+/// tell it, and it can put back the very saved text and token a write was
+/// sent over.
+const tabBufferReplacements = new Map<string, number>();
 
 /// Whether `now` still holds the buffer a classic write was sent over, so
 /// that write's answer is this tab's to take: its saved text, token and
@@ -7864,17 +7879,20 @@ type SentOver = {
 ///
 /// It does not where the tab is loading, whose buffer is its load's; where
 /// its saved text is another, which a load's install, a resolution, another
-/// tab's save or a session put there; where it went missing after the
-/// request went out, which the answer to a write sent before that cannot
-/// take back; or where a load that began after it left the tab another token
-/// or version, which is a read of the file installed over the same saved
-/// text.
+/// tab's save or a session put there; where a resolution's answer replaced
+/// the buffer since, whatever text and token it put there, as the person's
+/// choice of that text over the one the write carried; where it went missing
+/// after the request went out, which the answer to a write sent before that
+/// cannot take back; or where a load that began after it left the tab
+/// another token or version, which is a read of the file installed over the
+/// same saved text.
 ///
 /// The token and the version alone say nothing: the frames of the write
 /// itself move them before its answer where a drawing's session still has a
 /// socket, and so does an Overwrite chosen while the request is out.
 function holdsWhatWasSentOver(now: FileTab, sent: SentOver): boolean {
   if (now.loading || now.saved !== sent.saved) return false;
+  if (tabBufferReplacements.get(now.id) !== sent.replaced) return false;
   if (now.fileMissing !== null && !sent.missing) return false;
   if (tabLoadVersions.get(now.id) === sent.loads) return true;
   return (now.savedMtimeNs ?? null) === sent.mtimeNs && now.savedMtime === sent.mtime &&
