@@ -103,6 +103,7 @@
     clearTabCaretCommand,
     setTabCaret,
     setTabContent,
+    setTabContentByPerson,
     setTabInspectorOpen,
     setTabInspectorWidth,
     setTabCodeBlocksCollapsed,
@@ -542,7 +543,8 @@
     if (taken === "applied") {
       writeEditorBuffer(tab.path, tab.content, tab.path);
     } else {
-      setTabContent(tab, offered.content);
+      // The person's choice of the entry's text, an edit of theirs.
+      setTabContentByPerson(tab, offered.content);
       sceneSession?.endAppStateClaim();
     }
     recoveryOffer = null;

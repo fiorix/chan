@@ -61,6 +61,7 @@ import {
   ensureTabSlidePreview,
   layout,
   markTabFileMissing,
+  localEditsForTests,
   openFind,
   registerLiveSessionKind,
   registerPendingEditFlush,
@@ -1500,6 +1501,20 @@ describe("recovering unsaved work from an earlier page load", () => {
     await settle(2);
     expect(tab.content).toBe("# Plan\n\nWork that never reached disk.\n");
     expect(banner(target)).toBeNull();
+  });
+
+  // Restore is the person's choice of the copy's text, made through the
+  // tab's text: it counts as an edit of theirs, so a Reload answered after it
+  // replaces none of it. Discard changes no text and counts nothing.
+  test.each(["Restore copy (may overwrite others' edits)", "Discard recovery copy"])("%s: the tab's count of the person's edits", async (label) => {
+    strandBuffer("notes/plan.md", "# Plan\n\nWork that never reached disk.\n");
+    const tab = seat(fileTab());
+    const { target } = await render(tab);
+    const before = localEditsForTests(tab.id);
+    [...banner(target)!.querySelectorAll("button")].find((b) => b.textContent?.trim() === label)!.click();
+    await settle(2);
+
+    expect(localEditsForTests(tab.id) - before).toBe(label.startsWith("Restore") ? 1 : 0);
   });
 
   test("Restore in a pane puts the buffer in the tab without an ownership warning", async () => {

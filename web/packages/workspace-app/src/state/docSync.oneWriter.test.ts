@@ -35,6 +35,9 @@ import {
   reconcileLayout, rekeyTabsForRename, reloadConflictedTab, reloadTabFromDisk, reorderTab, saveMissingTabHere, saveTab,
   scheduleAutosave, scheduleMissingFileCheck, serializeLayout, type FileTab, type SerLeaf, type Tab,
 } from "./tabs.svelte";
+import { commandById } from "./commands";
+// The editor's commands register at load, "Remove trailing whitespace" among them.
+import "./commands/editor";
 import { confirmState, resolveConfirm } from "./confirm.svelte";
 import * as notifications from "./notify.svelte";
 import { editorToolsPrefs } from "./editorTools.svelte";
@@ -10875,6 +10878,42 @@ describe("a Reload from disk whose own update reaches the editor before its answ
     await f.authority.settle();
 
     expect({ editor: text(f.view), server: f.authority.text.toString() }).toEqual({ editor: "DISKZ", server: "DISKZ" });
+  });
+
+  // The person's own edit made through the tab's text, as "Remove trailing
+  // whitespace" makes it, reaches the editor as text applied from outside,
+  // and is an edit since the choice all the same, as the same edit typed in
+  // the editor is.
+  test.each([
+    ["Remove trailing whitespace run", "command"],
+    ["the same edit typed in the editor", "typed"],
+  ] as const)("%s while the request is out, after the update: the tab keeps it and it is sent once the answer is in", async (_what, how) => {
+    const f = await setup();
+    f.authority.disk = "DISK  \nX";
+    vi.spyOn(api, "resolveSessionConflict").mockImplementation(async () => {
+      const answered = await f.authority.resolveReload();
+      await micro();
+      if (how === "command") {
+        commandById("app.editor.stripTrailingWs")!.run();
+        // The host's value sync brings the tab's text to the editor.
+        f.view.dispatch({ changes: { from: 0, to: f.view.state.doc.length, insert: writer().content },
+          annotations: externalValue.of(true) });
+      } else {
+        f.view.dispatch({ changes: { from: 4, to: 6 } });
+      }
+      await micro();
+      return answered;
+    });
+    const reloading = forceReloadFromDisk("writer");
+    await micro();
+    if (confirmState.open) resolveConfirm(true);
+    await reloading;
+    await micro();
+    await f.authority.settle();
+
+    expect({ editor: text(f.view), tab: writer().content, server: f.authority.text.toString() }).toEqual({
+      editor: "DISK\nX", tab: "DISK\nX", server: "DISK\nX",
+    });
   });
 });
 

@@ -6988,6 +6988,17 @@ export function setTabContent(tab: FileTab, content: string): void {
     tab.refusedUnwritten = false;
   }
 }
+/// The person's own edit of the tab's whole text made outside its editor: a
+/// command over the text ("Remove trailing whitespace"), a recovery copy's
+/// Restore. It reaches the editor as text applied from outside, which the
+/// count of the person's edits leaves out (`noteLocalEdit`), so it is
+/// counted here, and a Reload answered after it replaces none of it.
+export function setTabContentByPerson(tab: FileTab, content: string): void {
+  if (content === tab.content) return;
+  noteLocalEdit(tab.id);
+  setTabContent(tab, content);
+}
+
 /// The draft file a terminal's Rich Prompt composer edits, recorded when the
 /// composer creates it.
 export function setRichPromptDraftPath(tab: TerminalTab, path: string): void {
@@ -7416,6 +7427,11 @@ export function noteLocalEdit(tabId: string): void {
 
 function localEditsOf(tabId: string): number {
   return localEdits.get(tabId) ?? 0;
+}
+
+/// Test seam: the person's edits counted for `tabId`.
+export function localEditsForTests(tabId: string): number {
+  return localEditsOf(tabId);
 }
 
 /// Whether `t` holds text since a request was made over `over`, when it had

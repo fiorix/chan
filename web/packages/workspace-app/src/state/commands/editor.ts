@@ -41,6 +41,7 @@ import {
   openTerminalInActivePane,
   saveDraftTabToWorkspace,
   saveTabEdits,
+  setTabContentByPerson,
   setTabHighlightTrailingWhitespace,
   setTabInspectorOpen,
   setTabOutlineOpen,
@@ -590,9 +591,8 @@ registerCommands([
     requirement: "files",
     keywords: ["whitespace", "trailing", "strip", "clean"],
     available: (ctx) => onSurface(ctx, "file"),
-    run: onFile((tab) => {
-      tab.content = stripTrailingWhitespaceText(tab.content);
-    }),
+    // The person's edit, made through the tab's text.
+    run: onFile((tab) => setTabContentByPerson(tab, stripTrailingWhitespaceText(tab.content))),
   },
   {
     id: "app.editor.syntaxHighlight",
