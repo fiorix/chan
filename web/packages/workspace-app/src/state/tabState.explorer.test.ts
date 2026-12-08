@@ -28,7 +28,9 @@
 // The model server delivers nothing by itself. Its socket frames, its HTTP
 // answers and its watcher frames each wait in a queue of their own, and a
 // schedule says which queue moves next, so an HTTP answer and the socket
-// frames of the same change arrive in either order.
+// frames of the same change arrive in either order. A request is judged when
+// the server has it whole: at once, or, where the schedule makes it slow on
+// its way, after the frames, attaches and writes that came between.
 //
 // A schedule is a list of event names (`EVENTS`). An event that cannot
 // happen in the state it meets is skipped, so every list is a schedule and a
@@ -40,9 +42,11 @@
 //
 // The events: the person types at the document's end, above its last line
 // and inside it, switches between the source and the rendered editor, which
-// mounts the editor again, saves, reloads, answers each question each
-// way, enters Hybrid Nav and leaves it by Escape and by Enter, renames the
-// file, closes the tab and moves it to another window; a layout from another
+// mounts the editor again, opens the file a second time beside the tab,
+// moves the tab to another pane, saves, reloads, answers each question each
+// way, enters Hybrid Nav, splits and swaps panes in its draft and leaves it
+// by Escape and by Enter, renames the file, closes the tab and moves it to
+// another window; a layout from another
 // window arrives; the server takes a dial, reads a push (before or after it
 // forwards what it queued for that socket), flushes, drops a clean session,
 // closes its sessions; the socket is lost; an HTTP answer, a
@@ -58,8 +62,8 @@
 // into whole changed lines. Text a peer puts inside a line the person typed
 // takes that line's own text apart, so a write of the page's that puts the
 // line back as it was undoes the peer's edit, and the overwrite rule says so. One session object per path with its log,
-// its file time, its disk conflict and its removed state; the files route's
-// preconditions in chan-server's order (create only, the base text, the
+// its file time, its disk conflict, its removed state and its attach fence;
+// the files route's preconditions in chan-server's order (create only, the base text, the
 // object and version, the file time), its 409 and 428 bodies, the resolve
 // route, the delete that asks for an empty file, and the move, which writes
 // the source's session first and is refused while it cannot.
@@ -89,10 +93,11 @@ import { confirmState, resolveConfirm } from "./confirm.svelte";
 import { resetDocSyncForTests } from "./docSync.svelte";
 import { bufferKey, readEditorBuffer } from "./editorBuffer";
 import {
-  cancelMissingFileCheck, cancelPaneMode, chooseFirstAttachForTab, clearRecentlyClosedTabsForTest, closeFileTabAfterMove,
+  allPaneTabs, cancelMissingFileCheck, cancelPaneMode, chooseFirstAttachForTab, clearRecentlyClosedTabsForTest, closeFileTabAfterMove,
   closeTab, commitPaneMode, conflictDialog, dismissConflict, enterPaneMode, flagExternalChange, forceReloadFromDisk, isDirty, isDocSavePaused,
-  overwriteConflictedTab, overwriteDiskConflict, paneMode, reconcileLayout, rekeyTabsForRename, reloadConflictedTab,
-  reloadTabFromDisk, saveMissingTabHere, saveTab, scheduleMissingFileCheck, setMode, tabsForPath, type FileTab,
+  layout, moveTab, openInPane, overwriteConflictedTab, overwriteDiskConflict, paneMode, paneModeSplit, paneModeSwapWith, reconcileLayout,
+  rekeyTabsForRename, reloadConflictedTab, reloadTabFromDisk, saveMissingTabHere, saveTab, scheduleMissingFileCheck, setMode, splitPane,
+  tabsForPath, type FileTab, type LeafNode,
 } from "./tabs.svelte";
 
 class TestResizeObserver { observe() {} unobserve() {} disconnect() {} }
@@ -189,6 +194,8 @@ class Sess {
   diskToken: string | null = null;
   /// The file went and the session let go of it; it keeps its text.
   removed = false;
+  /// When the session last answered an attach with a snapshot (`World.ticks`).
+  snapshotAt = 0;
   constructor(readonly path: string, public text: string, public token: string | null) {
     this.epoch = `object-${(w.objects += 1)}`;
   }
@@ -206,7 +213,15 @@ class World {
   history: string[] = [INITIAL];
   sessions = new Map<string, Sess>();
   socks: Sock[] = [];
-  http: { label: string; deliver: () => void }[] = [];
+  /// The requests the page has sent and not heard the answer to. The server
+  /// judges one when it has it whole, and the answer waits to be delivered.
+  http: { label: string; judged: boolean; judge: () => void; deliver: () => void }[] = [];
+  /// The next request the page sends is slow on its way: the server judges
+  /// it only when a later step says it has arrived (`srvHttp`).
+  slow = false;
+  /// The order things happen in at the server: a request's first byte, an
+  /// attach's snapshot.
+  ticks = 0;
   watch: { kind: "Modified" | "Created" | "Removed"; path: string }[] = [];
   counts = { T: 0, P: 0, X: 0 };
   /// What the person typed, and of it: what a file has held, and what the
@@ -373,6 +388,7 @@ function attach(sock: Sock): void {
     );
   } else {
     sock.inbound.push(snapshot(s));
+    s.snapshotAt = (w.ticks += 1);
   }
   if (s.removed) sock.inbound.push({ type: "removed" });
   s.socks.add(sock);
@@ -491,7 +507,7 @@ function refusal(status: 409 | 428, s: Sess | undefined, file: { mtime: number }
 /// the route writes the file itself otherwise. Each judges in chan-server's
 /// order (`check_write_preconditions_based`, `judge_changed_write`).
 function put(path: string, content: string, mtimeNs: string | null, mtime: number | null, version: number | null,
-    loaded: string | null, epoch: string | null, ifAbsent: boolean) {
+    loaded: string | null, epoch: string | null, ifAbsent: boolean, sentAt: number) {
   sweep();
   const s = liveSession(path);
   const timeDiffers = (token: string | null) => mtimeNs !== null ? mtimeNs !== token
@@ -499,6 +515,11 @@ function put(path: string, content: string, mtimeNs: string | null, mtime: numbe
   if (s) {
     if (s.conflicted) throw refusal(409, s, undefined);
     if (content !== s.text) {
+      // The attach fence: a changed write that reached the server before the
+      // session last answered an attach with a snapshot is refused, whatever
+      // it names. It was sent before a page judged that snapshot, which may
+      // hold the same edit as unsent text.
+      if (sentAt <= s.snapshotAt) throw refusal(409, s, undefined);
       if (ifAbsent) throw refusal(409, s, undefined);
       if (loaded !== null) {
         if (version === null) throw refusal(428, s, undefined);
@@ -640,21 +661,42 @@ function move(from: string, to: string, written = true): void {
   if (w.sessions.get(to)?.conflicted) reconcile(to);
 }
 
-/// An answer the server has computed and the page has not received.
-function held<T>(label: string, compute: () => T, signal?: AbortSignal): Promise<T> {
-  let outcome: { ok: true; value: T } | { ok: false; error: unknown };
-  try {
-    outcome = { ok: true, value: compute() };
-  } catch (error) {
-    outcome = { ok: false, error };
-  }
+/// A request the page sent. It reaches the server at once (`sentAt`, which
+/// the attach fence reads), and the server judges it once it has it whole:
+/// at once too, or, for a request that is slow on its way, at a later step
+/// (`srvHttp`), after whatever frames, attaches and other writers' changes
+/// came between. The answer then waits to be delivered.
+function held<T>(label: string, compute: (sentAt: number) => T, signal?: AbortSignal): Promise<T> {
+  const sentAt = (w.ticks += 1);
+  const slow = w.slow;
+  w.slow = false;
+  let outcome: { ok: true; value: T } | { ok: false; error: unknown } | undefined;
   return new Promise<T>((resolveAnswer, reject) => {
-    w.http.push({ label, deliver: () => {
+    const request = { label, judged: false, judge: () => {
+      if (request.judged) return;
+      request.judged = true;
+      try {
+        outcome = { ok: true, value: compute(sentAt) };
+      } catch (error) {
+        outcome = { ok: false, error };
+      }
+    }, deliver: () => {
+      request.judge();
       if (signal?.aborted) reject(new DOMException("The operation was aborted.", "AbortError"));
-      else if (outcome.ok) resolveAnswer(outcome.value);
-      else reject(outcome.error);
-    } });
+      else if (outcome!.ok) resolveAnswer(outcome!.value);
+      else reject(outcome!.error);
+    } };
+    if (!slow) request.judge();
+    w.http.push(request);
   });
+}
+
+/// The first request the server has not judged, and the first answer ready
+/// to be delivered. Answers come back in no order of their own.
+const arriving = () => w.http.find((h) => !h.judged);
+function deliverHttp(): void {
+  const at = w.http.findIndex((h) => h.judged);
+  w.http.splice(at, 1)[0]!.deliver();
 }
 
 // ---- the page ---------------------------------------------------------------
@@ -663,18 +705,32 @@ let app: Record<string, unknown> | null = null;
 let target: HTMLElement | null = null;
 
 const live = (): FileTab | undefined => readTab(w.tabId);
+/// The panes of a layout, and the file tabs each holds.
+const leaves = (of: { nodes: Record<string, { kind: string }> }): LeafNode[] =>
+  Object.values(of.nodes).filter((node): node is LeafNode => node.kind === "leaf");
+/// Every file tab the layout holds: the tab under test, and a sibling on its
+/// path once one is open.
+const fileTabs = (): FileTab[] => leaves(layout).flatMap((pane) => allPaneTabs(pane).filter((t): t is FileTab => t.kind === "file"));
+/// The pane of a layout that holds the tab under test.
+const paneOf = (of: { nodes: Record<string, { kind: string }> } = layout): string | undefined =>
+  leaves(of).find((pane) => allPaneTabs(pane).some((t) => t.id === w.tabId))?.id;
 function last<T>(items: readonly T[], test: (item: T) => boolean): T | undefined {
   for (let i = items.length - 1; i >= 0; i -= 1) if (test(items[i]!)) return items[i];
   return undefined;
 }
-function view(): EditorView | null {
-  const content = target?.querySelector<HTMLElement>(`[data-tab="${w.tabId}"] .cm-content`);
+function viewOf(tabId: string): EditorView | null {
+  const content = target?.querySelector<HTMLElement>(`[data-tab="${tabId}"] .cm-content`);
   return content ? EditorView.findFromDOM(content) : null;
 }
+const view = (): EditorView | null => viewOf(w.tabId);
 /// The server-side path of the document: where its file is, or last was.
 const docPath = (): string => live()?.path ?? (w.files.has(PATH_B) ? PATH_B : PATH_A);
-const openSock = (): Sock | undefined => last(w.socks, (s) => s.readyState === 1);
-const pendingDial = (): Sock | undefined => { const s = w.socks.at(-1); return s?.readyState === 0 ? s : undefined; };
+/// A tab has one open socket at most, and a sibling has its own: the first
+/// open socket, the first one with a frame for the page, the first dial the
+/// server has not taken.
+const openSock = (): Sock | undefined => w.socks.find((s) => s.readyState === 1);
+const speaking = (): Sock | undefined => w.socks.find((s) => s.readyState === 1 && s.inbound.length > 0);
+const pendingDial = (): Sock | undefined => w.socks.find((s) => s.readyState === 0);
 const unread = (): Sock | undefined => w.socks.find((s) => s.outbound.length > 0);
 
 async function settle(turns = 3): Promise<void> {
@@ -684,9 +740,10 @@ async function settle(turns = 3): Promise<void> {
   }
 }
 
-/// Every piece of text the tab holds, in its editor and in the tab.
+/// Every piece of text a tab holds, in its editor and in the tab: the tab
+/// under test's, and a sibling's on the same file.
 function tabTokens(): Set<string> {
-  return new Set([...tokensOf(view()?.state.doc.toString()), ...tokensOf(live()?.content)]);
+  return new Set(fileTabs().flatMap((t) => [...tokensOf(viewOf(t.id)?.state.doc.toString()), ...tokensOf(t.content)]));
 }
 /// The person gave up the tab's text by an answer: they chose the server's
 /// text or the file's. That licenses no later write of the text given up.
@@ -780,8 +837,35 @@ const EVENTS: Record<string, Event> = {
   enter: { weight: 2, on: () => !paneMode.active && live() !== undefined, act: () => enterPaneMode() },
   escape: { weight: 2, on: () => paneMode.active, act: () => cancelPaneMode() },
   commit: { weight: 2, on: () => paneMode.active, act: () => commitPaneMode() },
-  close: { on: () => live() !== undefined, act: () => quiet(closeTab(PANE, w.tabId)) },
-  moveOut: { on: () => live() !== undefined, act: () => quiet(closeFileTabAfterMove(PANE, w.tabId)) },
+  close: { on: () => live() !== undefined, act: () => quiet(closeTab(paneOf() ?? PANE, w.tabId)) },
+  moveOut: { on: () => live() !== undefined, act: () => quiet(closeFileTabAfterMove(paneOf() ?? PANE, w.tabId)) },
+  // The same file opened beside the tab, in a pane of its own: a sibling
+  // tab, with its own editor and its own session on the path.
+  sibling: { on: () => { const t = live(); return !paneMode.active && t !== undefined && fileTabs().length < 2 && w.files.has(t.path); }, act: () => {
+    const beside = splitPane(paneOf()!, "row", "after", false);
+    if (beside) quiet(openInPane(beside, live()!.path));
+  } },
+  // The tab moved to another pane of the layout, which puts a copy of it
+  // there and mounts its editor again; during Hybrid Nav the draft is handed
+  // that copy.
+  layoutMove: { on: () => live() !== undefined, act: () => {
+    const from = paneOf()!;
+    const to = leaves(layout).find((pane) => pane.id !== from)?.id ?? splitPane(from, "row", "after", false);
+    if (to) moveTab(from, w.tabId, to);
+  } },
+  // Hybrid Nav's own edits of the draft: a split, which adds a pane only the
+  // draft has, and a swap of the tab's pane with another, which draws the tab
+  // there and mounts its editor again.
+  splitDraft: { on: () => paneMode.active && !paneMode.stale && paneMode.draft !== null && leaves(paneMode.draft).length < 3,
+    act: () => paneModeSplit("row") },
+  swap: { on: () => {
+    const draft = paneMode.active && !paneMode.stale ? paneMode.draft : null;
+    return draft !== null && paneOf(draft) !== undefined && leaves(draft).length > 1;
+  }, act: () => {
+    const draft = paneMode.draft!;
+    const from = paneOf(draft)!;
+    paneModeSwapWith(from, leaves(draft).find((pane) => pane.id !== from)!.id);
+  } },
   // A confirm's yes is the choice its title names: Overwrite disk writes the
   // server's text over the file's; a Reload or a close gives the tab's up.
   yes: { on: () => confirmState.open, act: () => {
@@ -821,10 +905,12 @@ const EVENTS: Record<string, Event> = {
   reconcileLayout: { on: () => live() !== undefined, act: () => { reconcileLayout({ k: "l", t: [] } as Parameters<typeof reconcileLayout>[0]); } },
   // -- the channels --
   dial: { weight: 3, on: () => pendingDial() !== undefined, act: () => attach(pendingDial()!) },
-  ws: { weight: 2, on: () => (openSock()?.inbound.length ?? 0) > 0, act: () => deliverFrame(openSock()!) },
-  wsAll: { weight: 3, on: () => (openSock()?.inbound.length ?? 0) > 0, act: async () => {
-    const sock = openSock()!;
-    while (sock.inbound.length > 0) { deliverFrame(sock); await settle(1); }
+  ws: { weight: 2, on: () => speaking() !== undefined, act: () => deliverFrame(speaking()!) },
+  wsAll: { weight: 3, on: () => speaking() !== undefined, act: async () => {
+    for (let sock = speaking(), n = 0; sock !== undefined && n < 500; sock = speaking(), n += 1) {
+      deliverFrame(sock);
+      await settle(1);
+    }
   } },
   srvRead: { weight: 3, on: () => unread() !== undefined, act: () => readFrame(unread()!) },
   // The server reads a socket's push before it forwards what it had queued
@@ -844,7 +930,11 @@ const EVENTS: Record<string, Event> = {
     sock.readyState = 3;
     sock.onclose?.();
   } },
-  http: { weight: 3, on: () => w.http.length > 0, act: () => w.http.shift()!.deliver() },
+  http: { weight: 3, on: () => w.http.some((h) => h.judged), act: () => deliverHttp() },
+  // The next request the page sends is slow on its way, and the server has
+  // it whole only at `srvHttp`: it is judged after what happens meanwhile.
+  slow: { on: () => !w.slow, act: () => { w.slow = true; } },
+  srvHttp: { weight: 2, on: () => arriving() !== undefined, act: () => arriving()!.judge() },
   watch: { weight: 2, on: () => w.watch.length > 0, act: () => deliverWatch() },
   t1: { weight: 2, on: () => true, act: async () => { await vi.advanceTimersByTimeAsync(1000); } },
   t35: { on: () => true, act: async () => { await vi.advanceTimersByTimeAsync(35_000); } },
@@ -1005,12 +1095,13 @@ async function quiesce(): Promise<void> {
     for (let i = 0; i < 200 && w.violation === null; i += 1) {
       sweep();
       const dial = pendingDial();
-      const sock = openSock();
+      const sock = speaking();
       const removed = [...w.sessions.values()].find((s) => s.removed && w.files.has(s.path));
       if (dial) attach(dial);
-      else if (sock && sock.inbound.length > 0) deliverFrame(sock);
+      else if (sock) deliverFrame(sock);
       else if (unread()) readFrame(unread()!);
-      else if (w.http.length > 0) w.http.shift()!.deliver();
+      else if (arriving()) arriving()!.judge();
+      else if (w.http.length > 0) deliverHttp();
       else if (w.watch.length > 0) deliverWatch();
       else if (removed) reconcileRemoved(removed);
       else if ([...w.sessions.values()].some((s) => s.dirty && !s.conflicted)) for (const s of w.sessions.values()) flush(s);
@@ -1035,10 +1126,14 @@ async function quiesce(): Promise<void> {
 }
 
 /// A tab that reads saved shows text the file has held, its editor shows
-/// that text, and its file is there: a tab whose file is gone says so.
+/// that text, and its file is there: a tab whose file is gone says so. So
+/// does a sibling on the same file.
 function checkSaved(): void {
-  const t = live();
-  if (!t || paneMode.active) return;
+  if (paneMode.active) return;
+  for (const t of fileTabs()) checkTabSaved(t);
+}
+
+function checkTabSaved(t: FileTab): void {
   const readsSaved = !isDirty(t) && !t.loading && !t.error && !t.saveError && !t.fileMissing && !t.externalChange &&
     !t.diskConflicted && t.unresolvedLivePush !== true && t.doc?.firstAttachChoice !== true &&
     !(conflictDialog.open && conflictDialog.tabId === t.id) && !confirmState.open;
@@ -1047,7 +1142,7 @@ function checkSaved(): void {
   // can read saved over a file another window's save has moved on, and its
   // next save meets that file as the write conflict. What it must not do is
   // read saved over text the file never held.
-  const editor = view()?.state.doc.toString();
+  const editor = viewOf(t.id)?.state.doc.toString();
   if (!w.files.has(t.path)) {
     return violate("saved", `the tab reads saved holding ${JSON.stringify(t.content)} over a file that is gone`);
   }
@@ -1094,7 +1189,7 @@ function install(): void {
   vi.spyOn(console, "warn").mockImplementation(() => {});
   vi.spyOn(console, "error").mockImplementation(() => {});
   vi.spyOn(api, "write").mockImplementation((path, content, mtimeNs, mtime, version, loaded, epoch, ifAbsent) =>
-    held("PUT", () => put(path, content, mtimeNs ?? null, mtime ?? null, version ?? null, loaded ?? null, epoch ?? null, ifAbsent === true)) as ReturnType<typeof api.write>);
+    held("PUT", (sentAt) => put(path, content, mtimeNs ?? null, mtime ?? null, version ?? null, loaded ?? null, epoch ?? null, ifAbsent === true, sentAt)) as ReturnType<typeof api.write>);
   vi.spyOn(api, "read").mockImplementation((path) => held("GET", () => get(path)) as ReturnType<typeof api.read>);
   vi.spyOn(api, "readStream").mockImplementation((path, opts) =>
     held("GET", () => get(path), opts?.signal) as ReturnType<typeof api.readStream>);
@@ -1293,7 +1388,7 @@ function signature(): string {
       view()?.state.doc.toString() === lf(t.content)],
     session === undefined ? null : [session.dirty, session.conflicted, session.removed, session.socks.size > 0,
       session.text === file?.text, session.text === lf(t?.content ?? "")],
-    file !== undefined, w.http.map((h) => h.label), w.watch.map((n) => n.kind), sock?.inbound.map((f) => f.type) ?? null,
+    file !== undefined, w.http.map((h) => (h.judged ? h.label : `${h.label}?`)), w.slow, w.watch.map((n) => n.kind), sock?.inbound.map((f) => f.type) ?? null,
     unread() !== undefined, pendingDial() !== undefined, confirmState.open ? confirmState.title : null,
     conflictDialog.open ? conflictDialog.kind : null,
   ]);
@@ -1416,6 +1511,42 @@ const SCHEDULES: Record<string, readonly string[]> = {
     "enter extEdit t35 watch bannerReload http type escape",
     "rename enter reload type recreate",
     "dial wsAll enter peer wsAll drop type revert watch reload yes http commit save http",
+  ],
+  "a tab moved to another pane, swapped in Hybrid Nav's draft or opened a second time is one text": [
+    // A move in the layout during the mode, then text in the hidden editor.
+    "dial wsAll enter layoutMove type escape",
+    "dial wsAll enter layoutMove type commit",
+    "enter layoutMove type escape type",
+    "dial wsAll enter type layoutMove type escape srvRead wsAll",
+    // A move outside the mode mounts the editor again, with a push waiting.
+    "dial wsAll type layoutMove srvRead wsAll",
+    "dial wsAll type layoutMove typeAbove srvRead wsAll srvRead wsAll",
+    "dial wsAll layoutMove type srvRead wsAll enter layoutMove type commit srvRead wsAll",
+    // A swap in the draft draws the tab in a pane only the draft has.
+    "dial wsAll enter splitDraft swap type escape",
+    "dial wsAll enter splitDraft swap type commit srvRead wsAll",
+    "dial wsAll type enter splitDraft swap srvRead wsAll escape",
+    "dial wsAll enter splitDraft swap type swap type escape",
+    "dial wsAll enter splitDraft swap close escape",
+    // The file open twice: the sibling takes what the server takes.
+    "dial wsAll sibling http http dial wsAll type srvRead wsAll flush wsAll",
+    "sibling http http type save http",
+    "dial wsAll sibling http http dial wsAll enter swap type escape",
+    "dial wsAll sibling http http dial wsAll enter swap type commit srvRead wsAll",
+    "dial wsAll sibling http http dial wsAll type drop typeAbove t1 dial wsAll",
+  ],
+  "a request the server judges after what came while it was on its way": [
+    "slow reload extEdit srvHttp http",
+    "slow reload type srvHttp extEdit http",
+    "dial wsAll srvClosed wsAll slow type save extEdit srvHttp http",
+    "dial wsAll srvClosed wsAll slow type save extEdit srvHttp http dlgOverwrite http",
+    "dial wsAll slow rename type srvRead wsAll srvHttp http dial wsAll",
+    "dial wsAll type srvRead wsAll extEdit wsAll slow overwriteDisk yes extEdit srvHttp wsAll http",
+    // The attach fence: a sibling's session attaches while the tab's write is
+    // on its way, and the write is refused as one sent before that snapshot.
+    "dial wsAll srvClosed wsAll sibling http http slow type save dial srvHttp http",
+    "dial wsAll srvClosed wsAll sibling http http slow type save dial srvHttp wsAll http dlgOverwrite http wsAll",
+    "dial wsAll srvClosed wsAll sibling http http type save dial http wsAll",
   ],
   "a tab closed or moved to another window during Hybrid Nav takes its text with it, and Enter does not put it back": [
     "enter type close escape",
