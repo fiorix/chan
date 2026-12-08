@@ -129,10 +129,11 @@ export async function svelteDevBundle(page) {
   });
 }
 
-/// Record the page's document sockets and their frames by path, and its
-/// classic writes (`PUT /api/fs/<path>`) and resolve requests.
+/// Record the page's document sockets and their frames by path, its classic
+/// writes (`PUT /api/fs/<path>`) and resolve requests, and every `open_file`
+/// command any of its sockets received.
 export async function recordTraffic(page) {
-  const traffic = { sockets: [], frames: [], puts: [], resolves: [] };
+  const traffic = { sockets: [], frames: [], puts: [], resolves: [], opens: [] };
   const sockets = new Map();
   const cdp = await page.createCDPSession();
   cdp.on("Network.webSocketCreated", ({ requestId, url }) => {
@@ -148,6 +149,9 @@ export async function recordTraffic(page) {
     if (row) row.closedAt = Date.now();
   });
   const frame = (direction) => ({ requestId, response }) => {
+    if (direction === "received" && traffic.opens.length < 50 && response.payloadData?.includes?.('"open_file"')) {
+      traffic.opens.push({ at: Date.now(), payload: maskTokens(response.payloadData).slice(0, 500) });
+    }
     const row = sockets.get(requestId);
     if (!row || traffic.frames.length >= 20_000) return;
     let type = null;

@@ -34,6 +34,7 @@ import {
   check, consoleRecord, count, endMode, enterMode, openInPane, openWindow, press, readFileTab, readPanes, shellFor,
   svelteDevBundle, typeAtLineEnd, until, waitFile, waitLayoutSaved, waitTabText,
 } from "../lib/hybrid-nav-files.mjs";
+import { openFileTab, showFiles } from "../lib/files.mjs";
 import { openAttachedTerminal, TERMINAL_SURFACE } from "../lib/terminal-attach.mjs";
 import { maskTokens } from "../lib/token-mask.mjs";
 
@@ -195,7 +196,20 @@ export default {
       const wPanes = await readPanes(w.page);
       result.readings.beforeOpen = wPanes;
       check(wPanes.panes.length === 1, `W does not draw one pane for its tmux pane: ${JSON.stringify(wPanes)}`);
-      await openInPane(w.page, w.traffic, wShell, wWin, wPanes.panes[0].id, left, `${head}${tail}`);
+      // `cs open` into a tmux window is queued and has shown nothing; the
+      // reading keeps what it did, and the document is then opened as a person
+      // would, from the Files browser.
+      const openedBy = await openInPane(w.page, w.traffic, wShell, wWin, wPanes.panes[0].id, left, `${head}${tail}`).then(() => "cs open", async (error) => {
+        result.readings.csOpen = { error: error.message.slice(0, 1_500), frames: w.traffic.traffic.opens };
+        const since = Date.now();
+        await showFiles(w.page);
+        await openFileTab(w.page, left);
+        await waitTabText(w.page, left, `${head}${tail}`, "the document opened from the Files browser");
+        await until("the document's session snapshot", 20_000, () => w.traffic.snapshotFor(left, since), () => w.traffic.summary(left));
+        return "files browser";
+      });
+      result.readings.openedBy = openedBy;
+      result.readings.opened = await readPanes(w.page);
       // A tmux window's layout is tmux's; where the server keeps none for it,
       // the reading says so and the mode begins anyway.
       result.readings.layoutSaved = await waitLayoutSaved(w.page, wWin, [left], 1).then(() => true, (e) => e.message);
