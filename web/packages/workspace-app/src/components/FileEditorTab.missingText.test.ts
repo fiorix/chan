@@ -3,10 +3,11 @@
 // A tab whose file went may hold the only copy of its text, whether it reads
 // saved or not: the file was deleted, or moved where this tab does not
 // follow. While such a tab holds text (whitespace is text) its close asks
-// before it drops it, its recovery record is kept, and Save here writes it to
-// the tab's path again. A tab that holds no text has nothing to lose: it
-// closes unasked and keeps no record, as before. A gone draft's tab has its
-// own rule (`FileEditorTab.missingDraft`).
+// before it drops it, its recovery record is kept, its missing state shows
+// the text read-only, and Save here writes it to the tab's path again. A tab
+// that holds no text has nothing to lose: it closes unasked, keeps no record
+// and shows no text, as before. A gone draft's tab has its own rule
+// (`FileEditorTab.missingDraft`, `FileEditorTab.missingStandaloneDraft`).
 //
 // The tab is mounted over the in-memory demo workspace, which has no file at
 // the tab's path.
@@ -97,9 +98,9 @@ async function settle(turns = 6): Promise<void> {
 
 /// A tab on `path`, whose file is not in the workspace, holding `content`
 /// over `saved`, missing its file.
-function goneTab(content: string, saved = content, path = GONE, id = "gone-tab"): FileTab {
+function goneTab(content: string, saved = content, path = GONE, id = "gone-tab", over: Partial<FileTab> = {}): FileTab {
   return fileTab({ id, path, content, saved, savedMtime: 1, savedMtimeNs: "1000000000",
-    fileMissing: { path, fragment: null } });
+    fileMissing: { path, fragment: null }, ...over });
 }
 
 /// Seat `seeds` in one pane and mount each; answers the first one's host and
@@ -128,6 +129,20 @@ function labels(target: HTMLElement): string[] {
   );
 }
 
+/// The text the missing state shows with the name its box carries, or null
+/// where it shows none.
+function shown(target: HTMLElement): { text: string; readOnly: boolean; name: string | null } | null {
+  const box = target.querySelector<HTMLTextAreaElement>(".missing-file-state textarea");
+  return box ? { text: box.value, readOnly: box.readOnly, name: box.getAttribute("aria-label") } : null;
+}
+
+/// The sentences of the missing state, whitespace collapsed.
+function sentences(target: HTMLElement): string[] {
+  return [...target.querySelectorAll(".missing-file-state .missing-suggest")].map(
+    (line) => line.textContent?.replace(/\s+/g, " ").trim() ?? "",
+  );
+}
+
 /// What recovery storage holds for `path` once every queued write has landed.
 function stored(path: string): string | null {
   flushPendingBufferWrites();
@@ -143,7 +158,7 @@ async function closeAsking(tabId: string): Promise<{ asked: string | null; closi
 }
 
 describe("the close of a tab whose file went", () => {
-  test("asks before it drops saved text, and Keep editing leaves the tab with its text, its record and Save here", async () => {
+  test("asks before it drops saved text, and Keep editing leaves the tab with its text shown, its record and Save here", async () => {
     const { target, tabs } = await host(goneTab(TEXT));
     const { asked, closing } = await closeAsking(tabs[0]!.id);
     const title = confirmState.title;
@@ -152,9 +167,9 @@ describe("the close of a tab whose file went", () => {
     await settle(2);
 
     expect({ asked, title, open: paneTabIds(), content: tabs[0]!.content, missing: tabs[0]!.fileMissing !== null,
-      record: stored(GONE), save: labels(target).includes("Save here") }).toEqual({
+      record: stored(GONE), save: labels(target).includes("Save here"), shown: shown(target)?.text ?? null }).toEqual({
       asked: ASKED, title: "Close without saving?", open: ["gone-tab"], content: TEXT, missing: true, record: TEXT,
-      save: true,
+      save: true, shown: TEXT,
     });
   });
 
@@ -259,6 +274,71 @@ describe("the recovery record of a tab whose file went", () => {
   });
 });
 
+describe("the missing state of a tab whose file went", () => {
+  const NAMED = "Text of the file that was moved or deleted";
+  const BOARD = '{ "type": "excalidraw", "elements": [] }';
+
+  test("shows the saved text the tab holds, read-only, beside Save here and the re-opens", async () => {
+    const { target } = await host(goneTab(TEXT));
+
+    expect({ shown: shown(target), actions: labels(target), says: sentences(target) }).toEqual({
+      shown: { text: TEXT, readOnly: true, name: NAMED }, actions: ["Save here", "Re-open", "Find", "Close"],
+      says: ["This tab may hold the only copy of the file's text. Save here writes it to this path again."],
+    });
+  });
+
+  test("shows text the tab has not saved, beside Save here", async () => {
+    const { target } = await host(goneTab("typed and never saved\n", "# Gone\n"));
+
+    expect({ shown: shown(target), actions: labels(target), says: sentences(target) }).toEqual({
+      shown: { text: "typed and never saved\n", readOnly: true, name: NAMED }, actions: ["Save here", "Find", "Close"],
+      says: ["The unsaved edits are still in this tab. Save here writes them to this path again."],
+    });
+  });
+
+  test.each([["only blank lines", "\n\n"], ["only spaces", "   "], ["one line end", "\n"]])("shows a text of %s as it is", async (_what, content) => {
+    const { target } = await host(goneTab(content));
+
+    expect({ shown: shown(target), actions: labels(target) }).toEqual({
+      shown: { text: content, readOnly: true, name: NAMED }, actions: ["Save here", "Re-open", "Find", "Close"],
+    });
+  });
+
+  test("shows a drawing's text as it is", async () => {
+    const { target } = await host(goneTab(BOARD, BOARD, "notes/gone.excalidraw", "gone-tab", { fileKind: "text", mode: "canvas" }));
+
+    expect({ shown: shown(target), actions: labels(target) }).toEqual({
+      shown: { text: BOARD, readOnly: true, name: NAMED }, actions: ["Save here", "Re-open", "Find", "Close"],
+    });
+  });
+
+  test("shows the text where Save here is held, under the sentences that say why", async () => {
+    const { target } = await host(goneTab("typed and never saved\n", "# Gone\n", GONE, "gone-tab", { unresolvedLivePush: true }));
+
+    expect({ shown: shown(target), actions: labels(target), held: target.querySelectorAll(".missing-held").length > 0,
+      says: sentences(target)[0] }).toEqual({
+      shown: { text: "typed and never saved\n", readOnly: true, name: NAMED }, actions: ["Save here", "Find", "Close"],
+      held: true,
+      says: "The unsaved edits are still in this tab. Save here cannot write them until the file is back at this path and live editing has checked whether the last sent edits arrived.",
+    });
+  });
+
+  // Guards: a tab that holds no text shows none, and is offered what it was.
+  test("shows no text for a tab that holds none", async () => {
+    const { target } = await host(goneTab(""));
+
+    expect({ shown: shown(target), actions: labels(target), says: sentences(target) }).toEqual({
+      shown: null, actions: ["Re-open", "Find", "Close"], says: [],
+    });
+  });
+
+  test("shows no text where an unsaved edit left the tab empty, and still offers Save here", async () => {
+    const { target } = await host(goneTab("", "# Gone\n"));
+
+    expect({ shown: shown(target), actions: labels(target) }).toEqual({ shown: null, actions: ["Save here", "Find", "Close"] });
+  });
+});
+
 describe("Save here, on a tab whose file went", () => {
   test("is offered beside the re-opens where the tab reads saved, and writes its text to the path again", async () => {
     const { target, tabs } = await host(goneTab(TEXT));
@@ -268,8 +348,9 @@ describe("Save here, on a tab whose file went", () => {
     await vi.waitFor(async () => expect((await api.read(GONE)).content).toBe(TEXT));
     await settle();
 
-    expect({ offered, missing: tabs[0]!.fileMissing, saved: tabs[0]!.saved, record: stored(GONE) }).toEqual({
-      offered: ["Save here", "Re-open", "Find", "Close"], missing: null, saved: TEXT, record: null,
+    expect({ offered, missing: tabs[0]!.fileMissing, saved: tabs[0]!.saved, record: stored(GONE),
+      shown: shown(target) }).toEqual({
+      offered: ["Save here", "Re-open", "Find", "Close"], missing: null, saved: TEXT, record: null, shown: null,
     });
   });
 

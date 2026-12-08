@@ -1275,10 +1275,10 @@
   /// panel asks whether it holds unsaved text, which a loading tab answers
   /// too, not whether it reads dirty, which a loading tab never does.
   const missingHoldsEdits = $derived(tab.fileMissing !== null && holdsUnsavedText(tab));
-  /// A missing file's tab that reads saved and holds text may hold the only
+  /// A missing file's tab that holds text, saved or not, may hold the only
   /// copy of it, since the file was deleted or moved where the tab does not
-  /// follow: Save here writes it to the tab's path again, beside the
-  /// re-opens.
+  /// follow: the state shows the text, and Save here writes it to the tab's
+  /// path again, beside the re-opens where the tab reads saved.
   const missingHoldsText = $derived(holdsMissingFileText(tab));
   /// Save here passes the gate every classic write passes, so where the gate
   /// holds (a push of the tab's last session has no answer, and no session
@@ -1303,8 +1303,15 @@
 
   /// A tab whose draft is gone shows the text it holds and offers to save it
   /// as a new draft, since that text has no other copy. A tab that holds a
-  /// new draft's seed, or nothing, has nothing to show or to save.
+  /// new draft's seed, or nothing, has nothing to show or to save. It is so
+  /// in a workspace's window and in a standalone one, whose tab is a draft's
+  /// only where its tenant names a drafts directory, and that tenant serves
+  /// the route that makes a draft.
   const goneDraftText = $derived(holdsGoneDraftText(tab));
+  /// Whether the state of a file that went shows the tab's text: a file's
+  /// tab that holds any, and a standalone window's draft that holds text of
+  /// its own. An emptied tab has none to show, whatever it holds unsaved.
+  const missingShowsText = $derived(missingHoldsText || goneDraftText);
   let savingAsNewDraft = $state(false);
 
   async function doSaveAsNewDraft(): Promise<void> {
@@ -1808,12 +1815,24 @@
       <span class="error">{saveLine}</span>
     </div>
   {/if}
+  <!-- The text of a tab whose file went, read-only, to read, select and
+       copy: the tab may hold its only copy. Every missing state shows it the
+       same way, a drawing's as the text its file held; `name` says whose
+       text it is to a reader that cannot see the state around it. -->
+  {#snippet missingText(name: string)}
+    <textarea
+      class="missing-text"
+      readonly
+      spellcheck="false"
+      aria-label={name}
+      value={tab.content}
+    ></textarea>
+  {/snippet}
   {#if tab.fileMissing && isWorkspaceDraftTab}
     <!-- A workspace's draft did not move within the workspace: there is
          nothing to re-open or to look for. A tab that holds text of it
-         holds the only copy, so the state shows that text, read-only, to
-         read, select and copy, and offers to save it as a new draft. Any
-         other tab is only closed. -->
+         holds the only copy, so the state shows that text and offers to
+         save it as a new draft. Any other tab is only closed. -->
     <div class="missing-file-state">
       <div class="missing-title">This draft no longer exists</div>
       <div class="missing-path">{displayPath(tab.fileMissing.path)}</div>
@@ -1824,13 +1843,7 @@
         <div class="missing-suggest">
           This tab holds the only copy of its text. Save as new draft writes it to a new draft.
         </div>
-        <textarea
-          class="missing-text"
-          readonly
-          spellcheck="false"
-          aria-label="Text of the draft that no longer exists"
-          value={tab.content}
-        ></textarea>
+        {@render missingText("Text of the draft that no longer exists")}
       {/if}
       <div class="missing-actions">
         {#if goneDraftText}
@@ -1846,6 +1859,10 @@
       </div>
     </div>
   {:else if tab.fileMissing}
+    <!-- Any other file that went, a standalone window's draft among them:
+         its draft is a file of the tenant's drafts directory, which can be
+         re-opened and looked for as any file can. Where its tab holds text
+         of its own, Save as new draft is offered beside those. -->
     <div class="missing-file-state">
       <div class="missing-title">File moved or deleted</div>
       <div class="missing-path">{tab.fileMissing.path}</div>
@@ -1873,17 +1890,31 @@
           This tab may hold the only copy of the file's text. Save here writes it to this path again.
         </div>
       {/if}
+      {#if goneDraftText}
+        <div class="missing-suggest">
+          This tab may hold the only copy of the draft's text. Save as new draft writes it to a new draft.
+        </div>
+      {/if}
       {#if tab.fileMissing.suggestedPath}
         <div class="missing-suggest">
           Looks like it moved to
           <code>{tab.fileMissing.suggestedPath}</code>
         </div>
       {/if}
+      {#if missingShowsText}
+        {@render missingText("Text of the file that was moved or deleted")}
+      {/if}
       <div class="missing-actions">
         {#if missingHoldsEdits || missingHoldsText}
           <button type="button" onclick={doSaveMissingHere}>
             <Save size={15} strokeWidth={1.75} aria-hidden="true" />
             <span>Save here</span>
+          </button>
+        {/if}
+        {#if goneDraftText}
+          <button type="button" disabled={savingAsNewDraft} onclick={doSaveAsNewDraft}>
+            <Save size={15} strokeWidth={1.75} aria-hidden="true" />
+            <span>Save as new draft</span>
           </button>
         {/if}
         {#if !missingHoldsEdits}
@@ -2523,7 +2554,7 @@
   .missing-held {
     color: var(--danger-text, #d33);
   }
-  /* The text of a draft that is gone, to read, select and copy: it takes
+  /* The text of a tab whose file went, to read, select and copy: it takes
      the room the state has left and scrolls inside it. */
   .missing-text {
     flex: 1 1 8rem;

@@ -248,9 +248,10 @@ describe("the missing state of a tab whose draft is gone", () => {
     const { target } = await host(goneTab(TEXT));
 
     expect({ shown: shown(target), actions: labels(target),
-      title: target.querySelector(".missing-title")?.textContent }).toEqual({
+      title: target.querySelector(".missing-title")?.textContent,
+      name: target.querySelector(".missing-file-state textarea")?.getAttribute("aria-label") }).toEqual({
       shown: { text: TEXT, readOnly: true }, actions: ["Save as new draft", "Close"],
-      title: "This draft no longer exists",
+      title: "This draft no longer exists", name: "Text of the draft that no longer exists",
     });
   });
 
