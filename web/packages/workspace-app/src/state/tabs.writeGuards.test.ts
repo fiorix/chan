@@ -193,15 +193,17 @@ function read(stream: boolean): Response {
 /// session that holds none has none for a write to name, so a write that
 /// names a time is the conflict, one that names this object is judged by its
 /// version alone, and one that names no object misses its precondition, as
-/// its version could be another object's. A write the version alone decides
-/// is held against what the route found at the path, under the path's lock:
-/// a regular file another program put there that the session has not met yet
+/// its version could be another object's. A write that names no file time
+/// and passes all of that, to a session that holds none, is held against
+/// what the route found at the path, under the path's lock, whatever else it
+/// names (its version alone, a base hash, the session's own text): a regular
+/// file another program put there that the session has not met yet
 /// (`unfolded`) refuses it as the disk's conflict, naming that file's time
-/// and the session's version, and the session takes nothing. A write taken
-/// is flushed, so the answer names the file's new time, which the session
-/// holds from then on; one whose flush fails (`unflushedNextPut`) is held at
-/// the next version and answered 503 `write_unflushed`. A session in
-/// conflict with the disk refuses every write first, an equal one too.
+/// and the session's version and object, and the session takes nothing. A
+/// write taken is flushed, so the answer names the file's new time, which
+/// the session holds from then on; one whose flush fails (`unflushedNextPut`)
+/// is held at the next version and answered 503 `write_unflushed`. A session
+/// in conflict with the disk refuses every write first, an equal one too.
 function sessionWrite(put: Put, version: string | null, epoch: string | null): Response {
   const held = session!;
   const answer = () => json(200, {
@@ -222,13 +224,18 @@ function sessionWrite(put: Put, version: string | null, epoch: string | null): R
   if (held.conflict !== undefined) return diskConflict(held.conflict);
   const text = heldText(held);
   const body = lf(put.body);
-  // chan-server takes an equal or a base-hash write into such a session and
-  // its flush then meets the file: not modeled here, so a test that sends
-  // one fails loudly instead of meeting a made-up answer.
-  if (unfolded !== null && put.ifAbsent === null && (put.base !== null || body === text || held.token !== null)) {
+  // The file the route found at the path for a write that names no file
+  // time, where the session holds none: a write the session's own checks
+  // let through is refused over it.
+  const unmet = held.token === null && put.token === null ? unfolded : null;
+  // Where the session holds a file time or the write names one, chan-server
+  // takes an equal or a base-hash write over such a file and its flush then
+  // meets the file: not modeled here, so a test that sends one fails loudly
+  // instead of meeting a made-up answer.
+  if (unfolded !== null && unmet === null && put.ifAbsent === null && (put.base !== null || body === text || held.token !== null)) {
     throw new Error("the fake does not model this write over a file the session has not met");
   }
-  if (text !== null && body === text) return answer();
+  if (text !== null && body === text) return unmet === null ? answer() : diskConflict(unmet);
   const refuse = (status = 409) => json(status, {
     error: "file changed on disk since it was read",
     code: "write_conflict",
@@ -249,12 +256,12 @@ function sessionWrite(put: Put, version: string | null, epoch: string | null): R
     if (held.token === null) {
       if (put.token !== null) return refuse();
       if (epoch === null) return refuse(428);
-      if (unfolded !== null) return diskConflict(unfolded);
     } else {
       if (put.token === null) return refuse(428);
       if (put.token !== held.token) return refuse();
     }
   }
+  if (unmet !== null) return diskConflict(unmet);
   held.version += 1;
   if (unflushedNextPut) {
     unflushedNextPut = false;
@@ -440,6 +447,12 @@ async function loadedTab(id = TAB, others: FileTab[] = []): Promise<FileTab> {
 
 function prompt() {
   return { open: conflictDialog.open, tab: conflictDialog.tabId, current: conflictDialog.currentMtimeNs };
+}
+
+/// The question open for the tab, with what it names of a session.
+function question() {
+  return { ...prompt(), version: conflictDialog.currentAuthorityVersion, epoch: conflictDialog.currentAuthorityEpoch,
+    disk: conflictDialog.diskConflicted };
 }
 
 beforeEach(() => {
@@ -1730,12 +1743,6 @@ describe("a resolution of a session's disk conflict that fails", () => {
 describe("a write a session that holds no file time judges by its version, over a file another program put at the path", () => {
   const CLOSED = { open: false, tab: null, current: null };
 
-  /// The question open for the tab, with what it names.
-  function question() {
-    return { ...prompt(), version: conflictDialog.currentAuthorityVersion, epoch: conflictDialog.currentAuthorityEpoch,
-      disk: conflictDialog.diskConflicted };
-  }
-
   /// A tab that never read the file saves into a live session that holds the
   /// path with no file time, which refuses the create-only write naming its
   /// version; another program then puts a file at the path, which the watcher
@@ -1795,6 +1802,119 @@ describe("a write a session that holds no file time judges by its version, over 
         asked: { open: true, tab: TAB, current: null, version: 3, epoch: "object-1", disk: false, requests: ["resolve reload", "read"],
           content: TYPED, unsaved: true },
       });
+  });
+});
+
+describe("a save of a tab that read the text of a session that holds no file time, over a file another program put at the path", () => {
+  const CLOSED = { open: false, tab: null, current: null };
+  const ASKED = { open: true, tab: TAB, current: "300", version: 3, epoch: "object-1", disk: true };
+
+  /// A tab that read the text of a live session that holds the path with no
+  /// file time, and with it the session's version and object. Another
+  /// program then puts a file at the path, which the watcher has not folded
+  /// into the session.
+  async function readBeforeAnotherFile(): Promise<void> {
+    file = { text: "server", token: "100" };
+    session = { version: 3, epoch: "object-1", token: null };
+    await loadedTab();
+    unfolded = { text: "theirs", token: "300" };
+  }
+
+  /// What the tab and the session hold, and the text of the file at the
+  /// path: the other program's until a resolution writes over it.
+  function held() {
+    const t = readTab(TAB)!;
+    return {
+      tab: { content: t.content, saved: t.saved, token: t.savedMtimeNs ?? null, version: t.authorityVersion ?? null,
+        unsaved: isDirty(t) },
+      session: { text: file?.text, version: session?.version },
+      file: (unfolded ?? session?.conflict ?? file)?.text,
+    };
+  }
+
+  test("a changed save, naming the hash of that text with the version and object and no file time, is refused as the disk's conflict: the file and the session keep their text, and the tab keeps its text and its base and asks, naming that file's time; after Decide later the next save names the same and is asked the same; once the session holds the file as its conflict and Overwrite resolves it, the next save names that base still, and lands", async () => {
+    await readBeforeAnotherFile();
+    readTab(TAB)!.content = TYPED;
+    await saveTab(readTab(TAB)!);
+    const refused = { asked: question(), ...held() };
+    dismissConflict();
+    await saveTab(readTab(TAB)!);
+    const again = { asked: question(), ...held() };
+    // The watcher tells the session of the file: it holds it as a disk
+    // conflict, and the person answers the open question.
+    fold();
+    requests = [];
+    await overwriteConflictedTab();
+    const resolved = { asked: prompt(), requests: [...requests], ...held() };
+    await saveTab(readTab(TAB)!);
+
+    const KEPT = {
+      asked: ASKED,
+      tab: { content: TYPED, saved: "server", token: null, version: 3, unsaved: true },
+      session: { text: "server", version: 3 },
+      file: "theirs",
+    };
+    const BASED = { token: null, base: sha256("server"), ifAbsent: null, body: TYPED };
+    expect({ refused, again, resolved, landed: { asked: prompt(), ...held() }, puts, versions, epochs }).toEqual({
+      refused: KEPT,
+      again: KEPT,
+      resolved: { ...KEPT, asked: CLOSED, requests: ["resolve overwrite"], file: "server" },
+      landed: {
+        asked: CLOSED,
+        tab: { content: TYPED, saved: TYPED, token: "302", version: 4, unsaved: false },
+        session: { text: TYPED, version: 4 },
+        file: TYPED,
+      },
+      puts: [BASED, BASED, BASED],
+      versions: ["3", "3", "3"],
+      epochs: ["object-1", "object-1", "object-1"],
+    });
+  });
+
+  test("an unchanged save, whose body is the session's text, is refused the same and not answered as taken, and the tab asks; Overwrite through the resolve route, refused until the session meets that file, asks again from one read of the path, and its write of that text, naming the version and object alone, is refused as the disk's conflict too; once the session holds the file as its conflict, Overwrite resolves it, and the next save names the file time the answer named", async () => {
+    await readBeforeAnotherFile();
+    await saveTab(readTab(TAB)!);
+    const refused = { asked: question(), ...held() };
+    requests = [];
+    await overwriteConflictedTab();
+    const asked = { asked: question(), requests: [...requests], ...held() };
+    requests = [];
+    await overwriteConflictedTab();
+    const again = { asked: question(), requests: [...requests], ...held() };
+    // The watcher tells the session of the file: it holds it as a disk
+    // conflict, and the person answers the open question.
+    fold();
+    requests = [];
+    await overwriteConflictedTab();
+    const resolved = { asked: prompt(), requests: [...requests], ...held() };
+    await saveTab(readTab(TAB)!);
+
+    const KEPT = {
+      asked: ASKED,
+      tab: { content: "server", saved: "server", token: null, version: 3, unsaved: false },
+      session: { text: "server", version: 3 },
+      file: "theirs",
+    };
+    const TAKEN = {
+      asked: CLOSED,
+      tab: { content: "server", saved: "server", token: "301", version: 3, unsaved: false },
+      session: { text: "server", version: 3 },
+      file: "server",
+    };
+    expect({ refused, asked, again, resolved, saved: { asked: prompt(), ...held() }, puts, versions, epochs }).toEqual({
+      refused: KEPT,
+      asked: { ...KEPT, asked: { ...ASKED, current: null, disk: false }, requests: ["resolve overwrite", "read"] },
+      again: { ...KEPT, requests: ["write"] },
+      resolved: { ...TAKEN, requests: ["resolve overwrite"] },
+      saved: TAKEN,
+      puts: [
+        { token: null, base: sha256("server"), ifAbsent: null, body: "server" },
+        { token: null, base: null, ifAbsent: null, body: "server" },
+        { token: "301", base: sha256("server"), ifAbsent: null, body: "server" },
+      ],
+      versions: ["3", "3", "3"],
+      epochs: ["object-1", "object-1", "object-1"],
+    });
   });
 });
 
