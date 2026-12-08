@@ -3669,11 +3669,27 @@ function notSavedSentence(refused: FileTab[]): string {
   return `${refused.length} files were not saved: ${names.join(", ")} and ${last}. Their changes will be lost.`;
 }
 
+/// What a close tells the user of the tabs whose file went while they hold
+/// text they read saved: each may hold the only copy of that text.
+function onlyCopySentence(tabs: FileTab[]): string {
+  if (tabs.length === 1) {
+    return `${tabLabel(tabs[0]!)} may hold the only copy of its text: its file was moved or deleted. Its text will be lost.`;
+  }
+  const names = tabs.map((t) => tabLabel(t));
+  const last = names.pop()!;
+  return `${tabs.length} files were moved or deleted: ${names.join(", ")} and ${last}. Their tabs may hold the only copy of their text, which will be lost.`;
+}
+
 /// Ask whether to throw away the text of tabs whose save left them unsaved.
 function confirmCloseWithoutSaving(refused: FileTab[]): Promise<boolean> {
+  return confirmCloseLosing(notSavedSentence(refused));
+}
+
+/// Ask whether to close tabs and lose the text `message` names.
+function confirmCloseLosing(message: string): Promise<boolean> {
   return uiConfirm({
     title: "Close without saving?",
-    message: notSavedSentence(refused),
+    message,
     confirmLabel: "Close without saving",
     cancelLabel: "Keep editing",
     destructive: true,
@@ -3699,6 +3715,9 @@ async function confirmCloseTabs(
   // Tabs whose save refused their buffer. Whether that buffer is thrown
   // away is the user's answer, asked once for all of them below.
   const refused: FileTab[] = [];
+  // Tabs whose file went that hold text they read saved, which may be its
+  // only copy (`holdsMissingFileText`): asked about in the same question.
+  const onlyCopy: FileTab[] = [];
   for (const tab of tabs) {
     if (tab.kind !== "file") continue;
     pendingEditFlushes.get(tab.id)?.();
@@ -3708,9 +3727,13 @@ async function confirmCloseTabs(
     // asks as for a save that left the tab unsaved.
     if (tab.loading) {
       if (holdsUnsavedText(tab)) refused.push(tab);
+      else if (holdsMissingFileText(tab)) onlyCopy.push(tab);
       continue;
     }
-    if (!isDirty(tab)) continue;
+    if (!isDirty(tab)) {
+      if (holdsMissingFileText(tab)) onlyCopy.push(tab);
+      continue;
+    }
     // The save takes a turn or more, so `tab` is not necessarily the object
     // the layout holds afterwards: a message written on the old one is never
     // shown, and the dirtiness re-read asks a copy the save never stamped.
@@ -3728,7 +3751,10 @@ async function confirmCloseTabs(
       refused.push(live);
       continue;
     }
-    if (!isDirty(live)) continue;
+    if (!isDirty(live)) {
+      if (holdsMissingFileText(live)) onlyCopy.push(live);
+      continue;
+    }
     // Still dirty with no refusal once the tab's save has ended: a conflict
     // opened its own dialog, a live session refused the buffer and wrote no
     // reason, the save was paused by an outage, or an edit landed during the
@@ -3737,8 +3763,12 @@ async function confirmCloseTabs(
     if (!live.saveError && !live.fileMissing) return false;
     refused.push(live);
   }
+  const lost = [
+    ...(refused.length > 0 ? [notSavedSentence(refused)] : []),
+    ...(onlyCopy.length > 0 ? [onlyCopySentence(onlyCopy)] : []),
+  ];
   const risky = tabs.filter((t) => closeRisk(t) !== null);
-  if (risky.length === 0 && refused.length === 0) return true;
+  if (risky.length === 0 && lost.length === 0) return true;
   const terminals = risky.filter((t) => closeRisk(t) === "live-terminal");
   const parts: string[] = [];
   if (terminals.length > 0) {
@@ -3748,17 +3778,17 @@ async function confirmCloseTabs(
         : `${terminals.length} live terminals are still running`,
     );
   }
-  if (refused.length > 0 && parts.length > 0) {
+  if (lost.length > 0 && parts.length > 0) {
     // Two kinds of thing end here, so the title and the buttons name
     // neither; the message says both.
     return uiConfirm({
       title: "Close tabs?",
-      message: [notSavedSentence(refused), ...parts.map((part) => `${part}.`)].join(" "),
+      message: [...lost, ...parts.map((part) => `${part}.`)].join(" "),
       confirmLabel: "Close",
       destructive: true,
     });
   }
-  if (refused.length > 0) return confirmCloseWithoutSaving(refused);
+  if (lost.length > 0) return confirmCloseLosing(lost.join(" "));
   return uiConfirm({
     title: "Close tab?",
     message: `${parts.join(" and ")}. Close anyway?`,
@@ -4784,6 +4814,17 @@ function holdsDraftText(t: FileTab): boolean {
 /// (`saveGoneDraftAsNewDraft`).
 export function holdsGoneDraftText(t: FileTab): boolean {
   return t.fileMissing !== null && isDraftTab(t) && holdsDraftText(t);
+}
+
+/// Whether `t` is the tab of a file other than a draft that is missing its
+/// file and holds text, saved or not. The file was deleted, or moved where the
+/// tab does not follow, so the tab may hold the only copy of that text. Any
+/// text counts, whitespace too, as for the close that discards an empty file.
+/// While this holds, the tab's recovery record is kept as an unsaved tab's
+/// is, its close asks before it drops the text, and its missing state offers
+/// Save here, which writes the text to the tab's path again.
+export function holdsMissingFileText(t: FileTab): boolean {
+  return t.fileMissing !== null && !isDraftPath(t.path) && t.content.length > 0;
 }
 
 /// Whether the close of a tab whose draft is gone goes on. The draft was the

@@ -1478,11 +1478,14 @@ describe("a push on the wire when its session is released", () => {
     const { target, write, typed, ended } = await missingAfter((s0, push) => s0.frame({ type: "updates", version: 0,
       updates: push.updates }));
     const shown = missingState(target);
-    expect({ typed, ended, held: shown.buttons.includes("Save here") || (shown.text ?? "").includes("unsaved edits"),
-      writes: write.mock.calls.length }).toEqual({
+    // The tab reads saved over text its file no longer has here, so Save here
+    // is offered, as for any tab whose file went that holds text; nothing
+    // says it holds unsaved edits.
+    expect({ typed, ended, unsavedSaid: (shown.text ?? "").includes("unsaved edits"),
+      saveHere: shown.buttons.includes("Save here"), writes: write.mock.calls.length }).toEqual({
       typed: "helloY",
       ended: { missing: true, session: false, push: false, mark: false, line: null, unsaved: false },
-      held: false, writes: 0,
+      unsavedSaid: false, saveHere: true, writes: 0,
     });
   });
 

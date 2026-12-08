@@ -91,6 +91,7 @@
     isClassicSaveRunning,
     isDirty,
     holdsGoneDraftText,
+    holdsMissingFileText,
     holdsUnsavedText,
     openFind,
     overwriteDiskConflict,
@@ -490,11 +491,13 @@
     // edit. Another load's entry that differs from the saved text stays:
     // it is that window's live work or a recovery copy still on offer.
     // A tab whose draft is gone holds the only copy of the text it holds,
-    // read saved or not, so its copy is persisted as a dirty editor's is.
+    // read saved or not, and a tab whose file went may, so its copy is
+    // persisted as a dirty editor's is.
     const content = tab.content;
     const saved = tab.saved;
     if (saved === undefined || tab.loading) return;
-    const dirty = isDirty(tab) || tab.doc?.firstAttachChoice === true || holdsGoneDraftText(tab);
+    const dirty = isDirty(tab) || tab.doc?.firstAttachChoice === true || holdsGoneDraftText(tab) ||
+      holdsMissingFileText(tab);
     setBufferOwnerContent(tab.path, bufferOwner, dirty ? content : null);
     if (!dirty) {
       cancelPendingBufferWrite(tab.path, bufferOwner);
@@ -1262,6 +1265,11 @@
   /// panel asks whether it holds unsaved text, which a loading tab answers
   /// too, not whether it reads dirty, which a loading tab never does.
   const missingHoldsEdits = $derived(tab.fileMissing !== null && holdsUnsavedText(tab));
+  /// A missing file's tab that reads saved and holds text may hold the only
+  /// copy of it, since the file was deleted or moved where the tab does not
+  /// follow: Save here writes it to the tab's path again, beside the
+  /// re-opens.
+  const missingHoldsText = $derived(holdsMissingFileText(tab));
   /// Save here passes the gate every classic write passes, so where the gate
   /// holds (a push of the tab's last session has no answer, and no session
   /// takes a missing file to judge it) it writes nothing, and the state says
@@ -1848,6 +1856,10 @@
         <div class="missing-suggest">
           The unsaved edits are still in this tab. Save here writes them to this path again.
         </div>
+      {:else if missingHoldsText}
+        <div class="missing-suggest">
+          This tab may hold the only copy of the file's text. Save here writes it to this path again.
+        </div>
       {/if}
       {#if tab.fileMissing.suggestedPath}
         <div class="missing-suggest">
@@ -1856,12 +1868,13 @@
         </div>
       {/if}
       <div class="missing-actions">
-        {#if missingHoldsEdits}
+        {#if missingHoldsEdits || missingHoldsText}
           <button type="button" onclick={doSaveMissingHere}>
             <Save size={15} strokeWidth={1.75} aria-hidden="true" />
             <span>Save here</span>
           </button>
-        {:else}
+        {/if}
+        {#if !missingHoldsEdits}
           {#if tab.fileMissing.suggestedPath}
             <button
               type="button"
