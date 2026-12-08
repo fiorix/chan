@@ -19,7 +19,11 @@
 //   doubled    no text is in the server's document or the file twice by the
 //              page's hand;
 //   saved      a tab that reads saved, once every channel has gone quiet,
-//              shows text the file has held, and its file is there.
+//              shows text the file has held, and its file is there;
+//   avail      a tab missing its file, once every channel has gone quiet,
+//              can write its text by Save here unless a push it sent got no
+//              answer, and hearing that the file went is no reason to stop
+//              listening for one.
 //
 // The model server delivers nothing by itself. Its socket frames, its HTTP
 // answers and its watcher frames each wait in a queue of their own, and a
@@ -86,7 +90,7 @@ import { resetDocSyncForTests } from "./docSync.svelte";
 import { bufferKey, readEditorBuffer } from "./editorBuffer";
 import {
   cancelMissingFileCheck, cancelPaneMode, chooseFirstAttachForTab, clearRecentlyClosedTabsForTest, closeFileTabAfterMove,
-  closeTab, commitPaneMode, conflictDialog, dismissConflict, enterPaneMode, flagExternalChange, forceReloadFromDisk, isDirty,
+  closeTab, commitPaneMode, conflictDialog, dismissConflict, enterPaneMode, flagExternalChange, forceReloadFromDisk, isDirty, isDocSavePaused,
   overwriteConflictedTab, overwriteDiskConflict, paneMode, reconcileLayout, rekeyTabsForRename, reloadConflictedTab,
   reloadTabFromDisk, saveMissingTabHere, saveTab, scheduleMissingFileCheck, setMode, tabsForPath, type FileTab,
 } from "./tabs.svelte";
@@ -105,7 +109,7 @@ const PANE = "pane-test";
 
 type Frame = Record<string, unknown>;
 type Update = { clientID: string; changes: unknown };
-type Violation = { rule: "kept" | "overwrite" | "doubled" | "saved" | "threw"; detail: string };
+type Violation = { rule: "kept" | "overwrite" | "doubled" | "saved" | "avail" | "threw"; detail: string };
 
 const ns = (n: number) => `${n}000000000`;
 const lf = (s: string) => s.replace(/\r\n?/g, "\n");
@@ -147,11 +151,28 @@ class Sock {
   onerror: (() => void) | null = null;
   inbound: Frame[] = [];
   outbound: Frame[] = [];
+  /// The pushes the page sent on this socket, and the answers to a push the
+  /// page heard on it.
+  pushes = 0;
+  answers = 0;
   constructor(readonly url: string) { w.socks.push(this); }
   param(name: string): string | null { return new URL(this.url, "http://localhost").searchParams.get(name); }
   get path(): string { return this.param("path") ?? ""; }
-  send(data: string) { if (this.readyState === 1) this.outbound.push(JSON.parse(data) as Frame); }
-  close() { this.readyState = 3; }
+  send(data: string) {
+    if (this.readyState !== 1) return;
+    const frame = JSON.parse(data) as Frame;
+    if (frame.type === "push") this.pushes += 1;
+    this.outbound.push(frame);
+  }
+  /// The page closes its socket. Closed in the step that told it the file
+  /// went, with a push unanswered, the page can no longer hear that push's
+  /// answer, which the server sends next.
+  close() {
+    if (this.readyState === 1 && this.pushes > this.answers && w.removedHeard?.sock === this && w.removedHeard.step === w.step) {
+      w.leftAtRemoved = true;
+    }
+    this.readyState = 3;
+  }
 }
 
 /// One document session object of the server.
@@ -208,6 +229,15 @@ class World {
   /// The event being asked about is one the walks leave out, which a replay
   /// lets through (`replay`).
   unheld = false;
+  /// The steps taken: an event, a frame or an answer the quiesce delivers, a
+  /// stretch of time.
+  step = 0;
+  /// The socket the page last heard `removed` on with nothing heard on it
+  /// since, and the step it was heard in.
+  removedHeard: { sock: Sock; step: number } | null = null;
+  /// The page closed a socket in the step that told it the file went, with a
+  /// push it had sent on it unanswered.
+  leftAtRemoved = false;
   violation: Violation | null = null;
   constructor(readonly tabId: string) {}
 }
@@ -687,6 +717,8 @@ function deliverWatch(): void {
 function deliverFrame(sock: Sock): void {
   const frame = sock.inbound.shift()!;
   if (sock.readyState !== 1) return;
+  if (frame.type === "push-ok" || frame.type === "push-stale" || frame.type === "error") sock.answers += 1;
+  w.removedHeard = frame.type === "removed" ? { sock, step: w.step } : w.removedHeard?.sock === sock ? null : w.removedHeard;
   if (frame.type === "__close") {
     sock.readyState = 3;
     sock.onclose?.();
@@ -985,13 +1017,18 @@ async function quiesce(): Promise<void> {
       else return;
       await settle(1);
       checkStep();
+      w.step += 1;
     }
+  };
+  const pass = async (ms: number): Promise<void> => {
+    w.step += 1;
+    await vi.advanceTimersByTimeAsync(ms);
   };
   for (let round = 0; round < 3 && w.violation === null; round += 1) {
     await pump();
-    await vi.advanceTimersByTimeAsync(1000);
+    await pass(1000);
     await pump();
-    await vi.advanceTimersByTimeAsync(35_000);
+    await pass(35_000);
     await pump();
   }
   await settle();
@@ -1019,6 +1056,23 @@ function checkSaved(): void {
   }
   if (editor !== undefined && editor !== lf(t.content)) {
     violate("saved", `the tab reads saved holding ${JSON.stringify(t.content)} while its editor shows ${JSON.stringify(editor)}`);
+  }
+}
+
+/// A tab missing its file whose Save here is held, with the file still gone,
+/// holds it for a push in doubt. That is so only where a push the page sent
+/// got no answer the page could hear, and not where the page itself stopped
+/// listening on hearing the file went.
+function checkAvail(): void {
+  const t = live();
+  if (!t || paneMode.active || !t.fileMissing || w.files.has(t.path) || t.loading) return;
+  if (confirmState.open || (conflictDialog.open && conflictDialog.tabId === t.id)) return;
+  if (!isDocSavePaused(t)) return;
+  if (!w.socks.some((s) => s.pushes > s.answers)) {
+    return violate("avail", "the tab is missing its file and Save here is held, though every push the page sent was answered");
+  }
+  if (w.leftAtRemoved) {
+    violate("avail", "the tab is missing its file and Save here is held: the page closed its socket on hearing the file went, with a push it had sent unanswered");
   }
 }
 
@@ -1107,6 +1161,7 @@ async function run(next: (enabled: string[], step: number) => string | null | un
       if (name === null) break;
       if (name === undefined) continue;
       schedule.push(name);
+      w.step += 1;
       await EVENTS[name]!.act();
       await settle();
       checkStep();
@@ -1115,6 +1170,7 @@ async function run(next: (enabled: string[], step: number) => string | null | un
       await quiesce();
       checkStep();
       if (w.violation === null) checkSaved();
+      if (w.violation === null) checkAvail();
     }
   } catch (e) {
     violate("threw", (e as Error).stack ?? String(e));
@@ -1429,6 +1485,15 @@ const SCHEDULES: Record<string, readonly string[]> = {
     "dial wsAll drop type remove t1 dial ws ws srvReadFirst wsAll saveHere http http",
     "dial wsAll type remove srvRead wsAll recreate watch",
     "dial wsAll type rename http srvRead dial revert revert",
+    // Left missing its file: Save here is not held for a push the server
+    // refused, whichever of its two words the page heard first.
+    "dial wsAll type remove srvRead wsAll",
+    "dial wsAll type remove srvReadFirst wsAll",
+    "dial wsAll type remove ws srvRead ws ws",
+    "dial wsAll drop type remove t1 dial ws ws srvRead wsAll",
+    // A push the page never heard answered holds it, as a lost socket does.
+    "dial wsAll type remove srvRead drop",
+    "dial wsAll type remove ws drop",
   ],
   "a rename over text the server holds unwritten carries that text with the file, or is refused and moves nothing": [
     "dial wsAll type srvRead wsAll rename http dial wsAll",
