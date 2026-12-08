@@ -14632,6 +14632,86 @@ mod text_safety_tests {
         );
     }
 
+    /// A move holds the path lock of each session it takes from the write
+    /// of that session through its rename: a classic write of the source
+    /// that arrives between the two, naming the file as the move's write
+    /// left it, waits for the path's lock until the rename is done, and then
+    /// finds no file to write over. The moved file holds the session's text.
+    /// The move route and a transfer's move alike.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_classic_write_of_a_moving_file_waits_for_the_moves_rename() {
+        let mut answers = Vec::new();
+        let mut expected = Vec::new();
+        for (route, uri, body, moved_to) in [
+            (
+                "move",
+                "/api/move",
+                r#"{"from":"a.md","to":"b.md"}"#,
+                "b.md",
+            ),
+            (
+                "transfer",
+                "/api/fs/transfer",
+                r#"{"op":"move","sources":["a.md"],"dest_dir":"shelf"}"#,
+                "shelf/a.md",
+            ),
+        ] {
+            let (_cfg, root, state) = divert_app();
+            let workspace = state.try_workspace().unwrap();
+            workspace.create_dir("shelf").unwrap();
+            let (_page, _frames) = confirmed_unwritten_edit(&state, "a.md").await;
+            let (moving, held) = held_at_rename(&state, "a.md", uri, body.to_string()).await;
+            // The move wrote the session: a tab that reads the file now gets
+            // this time.
+            let token = workspace.stat("a.md").unwrap().mtime_ns.unwrap();
+            let write = tokio::spawn({
+                let state = Arc::clone(&state);
+                let uri = format!("/api/fs/a.md?expected_mtime_ns={token}");
+                async move { http(&state, "PUT", &uri, "helloW").await }
+            });
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let mut waited = true;
+            while state.doc_sessions.path_locks().users("a.md") < 2 {
+                if write.is_finished() || std::time::Instant::now() >= deadline {
+                    waited = false;
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            let answered_while_held = write.is_finished();
+            let (moved, _) = release_move(moving, held).await;
+            let (written, answer) = tokio::time::timeout(std::time::Duration::from_secs(10), write)
+                .await
+                .expect("the write is answered once the move lets go")
+                .unwrap();
+            answers.push((
+                route,
+                waited,
+                answered_while_held,
+                moved,
+                written,
+                answer["code"].as_str().map(str::to_string),
+                root.path().join("a.md").exists(),
+                std::fs::read_to_string(root.path().join(moved_to)).ok(),
+            ));
+            expected.push((
+                route,
+                true,
+                false,
+                StatusCode::OK,
+                StatusCode::CONFLICT,
+                Some("write_conflict".to_string()),
+                false,
+                Some("helloY".to_string()),
+            ));
+        }
+        assert_eq!(
+            answers, expected,
+            "(route, the write waited for the path's lock, it was answered while the move held \
+             it, the move, the write, its code, a file at the source, the moved file)"
+        );
+    }
+
     /// Set `path`'s mtime to a fixed past instant and return it, so a
     /// rewrite, which stamps the present, shows.
     fn stamp_past_mtime(root: &std::path::Path, path: &str) -> i64 {
