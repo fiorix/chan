@@ -436,6 +436,58 @@ describe("a resolution names what the page showed", () => {
     });
   });
 
+  // Overwrite disk's question is asked over the disk side its conflict holds
+  // as the page last heard it, and a yes decides over that side. A side the
+  // conflict takes in while the question is open is a file the person was not
+  // shown: the yes names the side shown, which the server refuses, and the
+  // page asks again over the side it holds, as the dialog's Overwrite is
+  // refused and asked again. The question asked again after a refusal is
+  // asked over the side the read named, and decides over that one.
+  test.each([
+    ["document", "first asked"],
+    ["drawing", "first asked"],
+    ["document", "asked again"],
+    ["drawing", "asked again"],
+  ] as const)("a %s, the banner's Overwrite disk %s, a frame naming another disk side while the question is open: the yes names the side shown, is refused, and is asked again over the new side", async (kind, when) => {
+    resetLayout([conflicted(kind)]);
+    diskAt.set(TAB, { mtimeNs: "700", side: "side@700a" });
+    // The side the server's conflict holds.
+    let held = when === "first asked" ? "side@700a" : "side@700b";
+    resolveSpy = vi.spyOn(api, "resolveSessionConflict").mockImplementation(judgingSide(kind, () => held));
+    const readOf = (side: string) => ({ ...moved(kind), authority_version: 3, conflict_disk_mtime_ns: "700", conflict_disk_side: side });
+    readSpy = vi.spyOn(api, "read").mockResolvedValueOnce(readOf("side@700b")).mockResolvedValueOnce(readOf("side@700c"));
+    /// Another program rewrites the file while the question is open, and the
+    /// session's conflict frame names the side the conflict took in.
+    const frameNames = (side: string) => {
+      held = side;
+      diskAt.set(TAB, { mtimeNs: "700", side });
+    };
+    const overwriting = overwriteDiskConflict(TAB);
+    await vi.waitFor(() => expect(confirmState.open).toBe(true));
+    if (when === "first asked") {
+      frameNames("side@700b");
+      resolveConfirm(true);
+    } else {
+      // The first yes meets a side the conflict took in before the question,
+      // and the page asks again over the side the read names.
+      resolveConfirm(true);
+      await vi.waitFor(() => expect(readSpy).toHaveBeenCalledTimes(1));
+      await vi.waitFor(() => expect(confirmState.open).toBe(true));
+      frameNames("side@700c");
+      resolveConfirm(true);
+    }
+    // The yes is refused, and the question is asked again over the new side.
+    await vi.waitFor(() => expect(confirmState.open).toBe(true), { timeout: 200 }).catch(() => {});
+    const askedAgain = confirmState.open;
+    if (confirmState.open) resolveConfirm(true);
+    await overwriting;
+    const named = resolveSpy.mock.calls.map((call) => (call[2] as { diskSide?: string }).diskSide);
+
+    expect({ named, askedAgain, reads: readSpy.mock.calls.length, asking: confirmState.open }).toEqual(when === "first asked"
+      ? { named: ["side@700a", "side@700b"], askedAgain: true, reads: 1, asking: false }
+      : { named: ["side@700a", "side@700b", "side@700c"], askedAgain: true, reads: 2, asking: false });
+  });
+
   // A disk side whose name the page was not told (a time alone) is no side
   // shown: the Overwrite reads the path first and names the side that read
   // names, as where it was told no time.

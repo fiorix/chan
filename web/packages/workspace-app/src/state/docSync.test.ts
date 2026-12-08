@@ -3671,28 +3671,35 @@ describe("conflicts", () => {
       cleanup();
     });
 
-    // The question asked again decides over the freshest word of the side:
-    // the read that asked it names one, and a conflict frame heard after
-    // that read, while the question is open, names a later one, which the
-    // yes names.
-    test("a conflict frame heard after the read that asked again is what the yes names", async () => {
+    // The question asked again decides over the side the read that asked it
+    // named. A conflict frame heard while that question is open names a side
+    // the person was not shown: the yes names the read's side, which the
+    // server refuses, and the question is asked again over the frame's.
+    test("a conflict frame heard while the question asked again is open: the yes names the read's side, is refused, and is asked again over the frame's", async () => {
       const tab = fileTab();
       resetLayout([tab]);
       const { sock, cleanup } = await attached(tab);
       sock.frame({ type: "conflict", active: true, disk_mtime_ns: MTIME, disk_side: "aaaaaaaaaaaaaaaa" });
       const error = "the document changed since this choice was asked; nothing was resolved";
+      const stale = new ApiError(409, error, { error, code: "stale_resolution" });
       const resolve = vi.spyOn(api, "resolveSessionConflict")
-        .mockRejectedValueOnce(new ApiError(409, error, { error, code: "stale_resolution" }))
+        .mockRejectedValueOnce(stale)
+        .mockRejectedValueOnce(stale)
         .mockRejectedValue(new Error("offline"));
       const live = readTab(tab.id)!;
-      vi.spyOn(api, "read").mockResolvedValue({ path: live.path, content: live.content, mtime: 1, mtime_ns: "100",
+      const readOf = (mtimeNs: string, side: string) => ({ path: live.path, content: live.content, mtime: 1, mtime_ns: "100",
         authority_version: live.authorityVersion ?? null, authority_epoch: live.authorityEpoch ?? null, disk_conflicted: true,
-        conflict_disk_mtime_ns: "1751234567890200000", conflict_disk_side: "bbbbbbbbbbbbbbbb", writable: true });
+        conflict_disk_mtime_ns: mtimeNs, conflict_disk_side: side, writable: true });
+      vi.spyOn(api, "read").mockResolvedValueOnce(readOf("1751234567890200000", "bbbbbbbbbbbbbbbb"))
+        .mockResolvedValueOnce(readOf("1751234567890300000", "cccccccccccccccc"));
       const done = overwriteDiskConflict(tab.id);
       await vi.waitFor(() => expect(confirmState.open).toBe(true));
       resolveConfirm(true);
       await vi.waitFor(() => expect(confirmState.open && confirmState.message.includes("changed after")).toBe(true));
       sock.frame({ type: "conflict", active: true, disk_mtime_ns: "1751234567890300000", disk_side: "cccccccccccccccc" });
+      resolveConfirm(true);
+      await vi.waitFor(() => expect(resolve).toHaveBeenCalledTimes(2));
+      await vi.waitFor(() => expect(confirmState.open && confirmState.message.includes("changed after")).toBe(true));
       resolveConfirm(true);
       await done;
       const named = resolve.mock.calls.map((call) => {
@@ -3700,7 +3707,8 @@ describe("conflicts", () => {
         return [over.diskMtimeNs, over.diskSide];
       });
 
-      expect(named).toEqual([[MTIME, "aaaaaaaaaaaaaaaa"], ["1751234567890300000", "cccccccccccccccc"]]);
+      expect(named).toEqual([[MTIME, "aaaaaaaaaaaaaaaa"], ["1751234567890200000", "bbbbbbbbbbbbbbbb"],
+        ["1751234567890300000", "cccccccccccccccc"]]);
       cleanup();
     });
 
