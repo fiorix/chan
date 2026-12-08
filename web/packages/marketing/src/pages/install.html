@@ -23,7 +23,7 @@
     <h3>macOS <span class="group-note">Apple Silicon</span></h3>
     <p class="minor">Requires macOS 14.4 (Sonoma) or later.</p>
     <div class="command-copy" data-copy-block>
-      <code><span>$</span><b data-copy-value>brew install --cask fiorix/tap/chan-desktop</b></code>
+      <code><span>$</span><b data-copy-value>brew install --cask {{homebrewTap}}/chan-desktop</b></code>
       {{copyButton}}
     </div>
     <p class="minor">Or the disk image (the app keeps itself updated either way):</p>
@@ -72,7 +72,7 @@
         <h4>Ubuntu</h4>
         <p class="package-note">24.04 LTS + 26.04 LTS, amd64 + aarch64</p>
         <div class="command-copy multiline" data-copy-block>
-          <code><span>$</span><b data-copy-value>sudo add-apt-repository ppa:fiorix/chan
+          <code><span>$</span><b data-copy-value>sudo add-apt-repository {{launchpadPpa}}
 sudo apt install chan-desktop</b></code>
           {{copyButton}}
         </div>
@@ -81,7 +81,7 @@ sudo apt install chan-desktop</b></code>
         <h4>Fedora</h4>
         <p class="package-note">Current releases + rawhide, amd64 + aarch64</p>
         <div class="command-copy multiline" data-copy-block>
-          <code><span>$</span><b data-copy-value>sudo dnf copr enable fiorix/chan
+          <code><span>$</span><b data-copy-value>sudo dnf copr enable {{coprProject}}
 sudo dnf install chan-desktop</b></code>
           {{copyButton}}
         </div>
@@ -160,7 +160,7 @@ sudo dnf install chan-desktop</b></code>
         <h4>macOS</h4>
         <p class="package-note">Homebrew, Apple Silicon</p>
         <div class="command-copy" data-copy-block>
-          <code><span>$</span><b data-copy-value>brew install fiorix/tap/chan</b></code>
+          <code><span>$</span><b data-copy-value>brew install {{homebrewTap}}/chan</b></code>
           {{copyButton}}
         </div>
       </article>
@@ -168,7 +168,7 @@ sudo dnf install chan-desktop</b></code>
         <h4>Ubuntu</h4>
         <p class="package-note">24.04 LTS + 26.04 LTS, amd64 + aarch64</p>
         <div class="command-copy multiline" data-copy-block>
-          <code><span>$</span><b data-copy-value>sudo add-apt-repository ppa:fiorix/chan
+          <code><span>$</span><b data-copy-value>sudo add-apt-repository {{launchpadPpa}}
 sudo apt install chan</b></code>
           {{copyButton}}
         </div>
@@ -177,7 +177,7 @@ sudo apt install chan</b></code>
         <h4>Fedora</h4>
         <p class="package-note">Current releases + rawhide, amd64 + aarch64</p>
         <div class="command-copy multiline" data-copy-block>
-          <code><span>$</span><b data-copy-value>sudo dnf copr enable fiorix/chan
+          <code><span>$</span><b data-copy-value>sudo dnf copr enable {{coprProject}}
 sudo dnf install chan</b></code>
           {{copyButton}}
         </div>
@@ -195,13 +195,13 @@ sudo dnf install chan</b></code>
 
   <div class="download-group">
     <h3>Docker</h3>
-    <p class="minor">Run the headless devserver from the <code>fiorix/chan</code> image:</p>
+    <p class="minor">Run the headless devserver from the <code>{{dockerNamespace}}/chan</code> image:</p>
     <div class="command-copy multiline" data-copy-block>
       <code><span>$</span><b data-copy-value>docker run -p 127.0.0.1:8787:8787 \
   -e CHAN_HOME=/data/chan \
   -v ~/.chan-docker:/data/chan \
   -v ~/projects:/workspaces \
-  fiorix/chan devserver run --bind 0.0.0.0 --port 8787</b></code>
+  {{dockerNamespace}}/chan devserver run --bind 0.0.0.0 --port 8787</b></code>
       {{copyButton}}
     </div>
   </div>
@@ -209,7 +209,7 @@ sudo dnf install chan</b></code>
   <div class="download-group">
     <h3>Chan Gateway <span class="group-note">self-hosting</span></h3>
     <p>You don't need this to use Chan. The gateway is the self-hosted tunnel that fronts remote workspaces; install it only if you run your own.</p>
-    <p class="minor"><a href="https://hub.docker.com/u/fiorix">Browse Chan and gateway images on Docker Hub</a>.</p>
+    <p class="minor"><a href="https://hub.docker.com/u/{{dockerNamespace}}">Browse Chan and gateway images on Docker Hub</a>.</p>
     <details class="package-disclosure">
       <summary>Debian service packages <span class="group-note">amd64 + arm64</span></summary>
       <div class="download-matrix">

@@ -11,7 +11,7 @@ Source packaging for Fedora COPR, Ubuntu Launchpad (PPA), the Arch User Reposito
 | `debian/` | `chan/` and `chan-desktop/` debian source directories, `build-source.sh` (per-series `debuild -S`), `upload.sh` (dput). |
 | `arch/` | Versionless AUR templates, renderer, and the shared clean-container/sdme validation path. |
 | `../nix/` | The root-flake `chan` and `chan-desktop` derivations, package contract, fixed-output maintenance, and Cachix release notes. |
-| `homebrew/` | Versionless cask (`chan-desktop`) and formula (`chan`) templates plus the renderer for the [fiorix/homebrew-tap](https://github.com/fiorix/homebrew-tap) tap. Renders from the published GA release assets (DMG and darwin CLI tarball); no source build. |
+| `homebrew/` | Versionless cask (`chan-desktop`) and formula (`chan`) templates plus the renderer for the `<owner>/homebrew-tap` tap (see [Channel namespaces](#channel-namespaces)). Renders from the published GA release assets (DMG and darwin CLI tarball); no source build. |
 
 `.copr/Makefile` at the repo root is COPR's "make srpm" entry point and delegates to `copr/make-srpm.sh`.
 
@@ -27,9 +27,22 @@ Source packaging for Fedora COPR, Ubuntu Launchpad (PPA), the Arch User Reposito
 - The Homebrew tap repackages the unmarked GitHub Release artifacts, so the self-update surface stays on for both packages. For the cask that is by design: `auto_updates true`, the Tauri updater owns app upgrades, and `brew upgrade` skips it unless `--greedy`. For the formula it is a known drift: `chan upgrade` replaces the binary in place and Homebrew's recorded version lags, so the formula's caveats steer users to `brew upgrade chan`.
 - The packaged user unit lives in `/usr/lib/systemd/user/`; a unit written by `chan devserver start --service=systemd` into `~/.config/systemd/user/` overrides it per the systemd user search order, so both flows coexist.
 
+## Channel namespaces
+
+Each publication channel's owner is a repository variable that `publish-downstream.yml` reads, so one channel can move to another namespace without touching the others. An unset variable keeps the channel in the `fiorix` namespace, except `DOCKERHUB_NAMESPACE`, which a publishing run requires. The install page on chan.app is built with the same variables (`web/packages/marketing/scripts/channels.mjs`), so its commands name the channels the release published to.
+
+| Variable | Channel | Unset |
+|---|---|---|
+| `DOCKERHUB_NAMESPACE` | Docker Hub images `<namespace>/chan` and `<namespace>/chan-gateway-*`; `packaging/docker/check-image-namespace.sh` holds `packaging/compose/compose.yaml` and the `packaging/kube` manifests to the same namespace | publishing fails; the install page shows `fiorix` |
+| `HOMEBREW_TAP_OWNER` | the tap repository `<owner>/homebrew-tap`, tap name `<owner>/tap` | `fiorix` |
+| `LAUNCHPAD_PPA_OWNER` | the PPA `ppa:<owner>/chan`; the owner is the Launchpad person who uploads, so the `LAUNCHPAD_*` secrets hold that person's keys | `fiorix` |
+| `COPR_OWNER` | the COPR project `<owner>/chan`; a Fedora group owner is spelled `@group` | `fiorix` |
+
+The scripts here take the same owners from the environment (`HOMEBREW_TAP_OWNER`, `PPA`, `COPR_OWNER`) with the same defaults, for local runs. The release assets the AUR recipes and the Homebrew definitions download come from the repository running the release (`GITHUB_REPOSITORY`, default `hexcroft/chan` for local runs).
+
 ## Service configuration
 
-COPR (`https://copr.fedorainfracloud.org`, project `fiorix/chan`):
+COPR (`https://copr.fedorainfracloud.org`, project `<COPR_OWNER>/chan`):
 
 - Chroots: the latest stable Fedora plus rawhide on x86_64 and aarch64; `centos-stream+epel-next-9` on x86_64 and aarch64 for `chan`; and `centos-stream-10` on x86_64 and aarch64 for both packages.
 - Two SCM packages, `chan` and `chan-desktop`: Git source pointed at the GitHub repo, build method "make srpm", Spec File `packaging/distros/fedora/<pkg>.spec` (COPR forwards it as `spec=` to `.copr/Makefile`), committish empty (builds main's HEAD). Because the committish is empty, `main` must stay frozen from the GA tag push until both COPR builds complete; the workflow's publication probe asserts the built version matches the tag so a broken freeze reds at release time rather than reaching a user's `dnf upgrade`.
@@ -66,7 +79,7 @@ make copr-check DOCKER='sudo docker'
 
 This is a repository-fidelity and packaging check, not a mock buildroot: `dnf builddep` installs the declared `BuildRequires` into a full CentOS rootfs, so a dependency the rootfs already provides but the spec omits passes here and fails in COPR's minimal buildroot.
 
-Launchpad (`ppa:fiorix/chan`, processors amd64 and arm64; Launchpad defaults to amd64 only, and the checkbox is in the PPA's "Change details"):
+Launchpad (`ppa:<LAUNCHPAD_PPA_OWNER>/chan`, processors amd64 and arm64; Launchpad defaults to amd64 only, and the checkbox is in the PPA's "Change details"):
 
 - The upload signing key is registered with the Launchpad account and lives in the repo secrets for CI (below); locally debsign uses `DEBSIGN_KEY` (or its default key). Local signing needs a tty pinentry: prime gpg-agent from a real terminal first (any one-off `gpg --clearsign`) when driving the build from an agent shell, or `debsign` the staged `*_source.changes` by hand.
 - Host prerequisites for local build, sign and upload: `devscripts`, `debhelper`, `dpkg-dev`, `dput` (`debuild -S` runs `debian/rules clean`, which needs debhelper's `dh`).
@@ -76,12 +89,12 @@ Launchpad (`ppa:fiorix/chan`, processors amd64 and arm64; Launchpad defaults to 
 - `python3 packaging/distros/debian/test-lp-builds.py` checks the reader with a recorded response and a curl stand-in, without a server or network request. The downstream upload job prints the reader command and finishes without waiting for binary builds.
 - The default PPA quota is about 2 GiB; each upstream version stores the orig tarball twice (one per source package). Delete superseded versions or request a quota bump as needed.
 
-Homebrew tap ([fiorix/homebrew-tap](https://github.com/fiorix/homebrew-tap), Apple Silicon macOS only), which chan shares with the maintainer's other macOS packages; chan's workflow writes only its own two files there:
+Homebrew tap (`<HOMEBREW_TAP_OWNER>/homebrew-tap` on GitHub, Apple Silicon macOS only), which chan shares with the maintainer's other macOS packages; chan's workflow writes only its own two files there:
 
-- One cask (`chan-desktop`, installs `Chan.app` from the released DMG) and one binary formula (`chan`, installs the released darwin CLI tarball). Users run `brew install --cask fiorix/tap/chan-desktop` or `brew install fiorix/tap/chan`; the tap is implied by the qualified name.
+- One cask (`chan-desktop`, installs `Chan.app` from the released DMG) and one binary formula (`chan`, installs the released darwin CLI tarball). Users run `brew install --cask <owner>/tap/chan-desktop` or `brew install <owner>/tap/chan`; the tap is implied by the qualified name.
 - chan's part of the tap is two rendered files, `Casks/chan-desktop.rb` and `Formula/chan.rb`. The templates and renderer live here, in `homebrew/`; CI regenerates both files from the templates on every GA, so they are never edited by hand. The tap's README is edited by hand, and its other packages are kept current by the tap's own update workflow, which never touches chan's files.
 - The cask declares `auto_updates true` and no `binary` stanzas: the app's Tauri updater owns upgrades and the app itself maintains the `~/.local/bin/{chan,cs}` shims (`desktop/src-tauri/src/cs_install.rs`). The formula installs `bin/chan` plus the `cs` symlink, matching install.sh.
-- Publication pushes to the tap over SSH with the `HOMEBREW_FIORIX_TAP_DEPLOY_KEY_BASE64` repo secret, the private half of a write deploy key on the tap repo, stored base64-encoded on one line because a multiline key does not survive every paste path. The auth probe expects the deploy-key greeting naming `fiorix/homebrew-tap`, so a key registered any other way fails the chain. The tap's own update workflow commits to the same branch, so a push rejected because another commit landed first is rebased onto the tap's branch and tried again, up to five attempts, never forced; a rebase that stops means a chan file was edited in the tap, and the push fails naming it.
+- Publication pushes to the tap over SSH with the `HOMEBREW_FIORIX_TAP_DEPLOY_KEY_BASE64` repo secret, the private half of a write deploy key on the tap repo, stored base64-encoded on one line because a multiline key does not survive every paste path. The auth probe expects the deploy-key greeting naming `<HOMEBREW_TAP_OWNER>/homebrew-tap`, so a key registered any other way, or on another repository, fails the chain. The tap's own update workflow commits to the same branch, so a push rejected because another commit landed first is rebased onto the tap's branch and tried again, up to five attempts, never forced; a rebase that stops means a chan file was edited in the tap, and the push fails naming it.
 - Local iteration: `make homebrew-check` renders both definitions from the released assets and syntax-checks them with `ruby -c`. There is no local `brew` on Linux hosts; `brew style`, `brew audit`, and the install smoke run in the workflow's macOS job. `HOMEBREW_VERSION=X.Y.Z` renders a version other than the workspace one; `HOMEBREW_LOCAL_ASSET` hashes a local asset instead of the published one.
 - Backfill or repair: dispatch `publish-downstream` with the tag and `targets=homebrew`. The homebrew jobs check out the dispatching ref, not the tag, so template fixes publish without a new chan release. The tag must be an existing GA release: the renderer hashes its published assets.
 

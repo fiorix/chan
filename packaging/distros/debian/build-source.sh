@@ -18,6 +18,8 @@
 #   DEBSIGN_KEY  GPG key id for debsign (default: debsign's default key)
 #   PPA_NOSIGN   set to 1 to skip signing (-us -uc), e.g. for container
 #                build tests
+#   PPA          the archive the changelog names (default ppa:fiorix/chan);
+#                upload.sh reads the same variable for the upload target
 #
 # The host needs devscripts + dpkg-dev, not the rust toolchain: -d skips
 # local build-dep checks (the series chroot on Launchpad resolves them).
@@ -33,6 +35,11 @@ REPO="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 HOST_SERIES="$(. /etc/os-release && echo "${VERSION_CODENAME:-}")"
 PPA_SERIES="${PPA_SERIES:-noble $HOST_SERIES}"
 SERIESREV="${SERIESREV:-1}"
+PPA="${PPA:-ppa:fiorix/chan}"
+[[ "$PPA" =~ ^ppa:[a-zA-Z0-9.+-]+/[a-zA-Z0-9.+-]+$ ]] || {
+    echo "build-source: PPA must look like ppa:owner/name, got $PPA" >&2
+    exit 1
+}
 
 PKGS=("$@")
 [ ${#PKGS[@]} -gt 0 ] || PKGS=(chan chan-desktop)
@@ -75,6 +82,7 @@ for pkg in "${PKGS[@]}"; do
             -e "s/@SERIES@/$series/g" \
             -e "s/@SERIESREV@/$SERIESREV/g" \
             -e "s/@DATE@/$DATE_RFC/g" \
+            -e "s|@PPA@|$PPA|g" \
             "$src/debian/changelog.in" > "$src/debian/changelog"
         rm "$src/debian/changelog.in"
         # First upload of an upstream version includes the orig (-sa); a

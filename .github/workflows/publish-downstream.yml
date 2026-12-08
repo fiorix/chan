@@ -24,20 +24,30 @@
 #   LAUNCHPAD_SSH_PRIVATE_KEY     optional SSH key registered on LP;
 #                                 when present, dput switches from ftp
 #                                 to sftp (authenticated, no anonymous
-#                                 FTP flakiness); absent keeps ftp
+#                                 FTP flakiness); absent keeps ftp.
+#                                 The three LAUNCHPAD_* secrets belong
+#                                 to the Launchpad person owning the PPA
 #   AUR_SSH_PRIVATE_KEY           private half of the key registered
 #                                 on the maintainer's AUR account
 #   CACHIX_AUTH_TOKEN             write token for the public `chan` cache
 #   HOMEBREW_FIORIX_TAP_DEPLOY_KEY_BASE64  base64 (single line) of the
 #                                 private half of the write deploy key on
-#                                 fiorix/homebrew-tap; base64 because a
+#                                 the tap repository; base64 because a
 #                                 multiline key does not survive every
 #                                 paste path (the APPLE_CERTIFICATE_BASE64
 #                                 precedent)
 #   DOCKERHUB_USERNAME            Docker Hub account name
 #   DOCKERHUB_TOKEN               scoped Docker Hub access token
-# Variable:
-#   DOCKERHUB_NAMESPACE           Docker Hub organization/user namespace
+# Variables (each moves one channel; unset keeps the fiorix namespace):
+#   DOCKERHUB_NAMESPACE           Docker Hub organization/user namespace;
+#                                 must match the image prefix default in
+#                                 packaging/compose/compose.yaml
+#   HOMEBREW_TAP_OWNER            owner of the <owner>/homebrew-tap
+#                                 repository, the tap `<owner>/tap`
+#   LAUNCHPAD_PPA_OWNER           Launchpad person owning the PPA
+#                                 `ppa:<owner>/chan`, who also uploads
+#   COPR_OWNER                    COPR owner of `<owner>/chan`; a Fedora
+#                                 group is spelled @group
 #
 # CANONICAL marks a run in chan's own repository, where an absent
 # publication secret is an error rather than a fork's no-op. Both
@@ -92,6 +102,13 @@ on:
 concurrency:
   group: publish-downstream-${{ github.event.workflow_run.head_branch || inputs.tag }}
   cancel-in-progress: false
+
+# The channel namespaces the variables above select, for every step and
+# for the scripts they run.
+env:
+  HOMEBREW_TAP_OWNER: ${{ vars.HOMEBREW_TAP_OWNER || 'fiorix' }}
+  PPA: ppa:${{ vars.LAUNCHPAD_PPA_OWNER || 'fiorix' }}/chan
+  COPR_OWNER: ${{ vars.COPR_OWNER || 'fiorix' }}
 
 # release.yml runs only on tag pushes and workflow_dispatch, so a
 # workflow_run whose triggering event is `push` is necessarily a
@@ -435,7 +452,9 @@ jobs:
       # that has needed manual re-runs) to authenticated sftp. With
       # the secret absent this step configures nothing and the stock
       # ftp stanza stays in effect; upload.sh's skip/retry logic
-      # covers both transports.
+      # covers both transports. The login is the PPA's owner: a person's
+      # PPA takes uploads only from that person, so the LAUNCHPAD_*
+      # secrets hold that account's signing and SSH keys.
       - name: Configure dput sftp
         if: env.SKIP_PPA != '1' && env.PUBLISH == 'true'
         env:
@@ -450,20 +469,22 @@ jobs:
           printf '%s\n' "$LP_SSH_KEY" > ~/.ssh/launchpad
           chmod 600 ~/.ssh/launchpad
           ssh-keyscan -H ppa.launchpad.net >> ~/.ssh/known_hosts 2>/dev/null
-          cat >> ~/.ssh/config <<'SSHEOF'
+          login="${PPA#ppa:}"
+          login="${login%%/*}"
+          cat >> ~/.ssh/config <<SSHEOF
           Host ppa.launchpad.net
-            User fiorix
+            User $login
             IdentityFile ~/.ssh/launchpad
             IdentitiesOnly yes
           SSHEOF
           # Overrides the stock [ppa] stanza (method = ftp) host-wide;
           # dput resolves ppa:owner/name through this section.
-          cat > ~/.dput.cf <<'DPUTEOF'
+          cat > ~/.dput.cf <<DPUTEOF
           [ppa]
           fqdn = ppa.launchpad.net
           method = sftp
           incoming = ~%(ppa)s/ubuntu
-          login = fiorix
+          login = $login
           allow_unsigned_uploads = 0
           DPUTEOF
           echo "dput will use sftp for the [ppa] host."
@@ -1027,7 +1048,7 @@ jobs:
   # The Homebrew tap is a git host for rendered definitions: a push
   # publishes immediately and is only as good as the key behind it. Probe
   # the deploy key in its own short job so a key that is not registered as
-  # a write deploy key on fiorix/homebrew-tap fails here, in a dry run,
+  # a write deploy key on the tap repository fails here, in a dry run,
   # instead of at publication time when the release is already out.
   homebrew-auth:
     if: >-
@@ -1059,7 +1080,7 @@ jobs:
           chmod 600 ~/.ssh/tap
           printf '%s\n' 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > ~/.ssh/tap_known_hosts
           # A deploy key's ssh -T greeting names the repository it is bound
-          # to ("Hi fiorix/homebrew-tap!"); a user key names the account.
+          # to ("Hi <owner>/homebrew-tap!"); a user key names the account.
           # Match the repository so the probe proves the key is the tap's
           # own deploy key, not merely some valid GitHub credential. ssh
           # never echoes key material and -v stays off so it cannot.
@@ -1070,13 +1091,13 @@ jobs:
             git@github.com 2>&1)"
           set -e
           case "$greeting" in
-            *"Hi fiorix/homebrew-tap!"*)
+            *"Hi $HOMEBREW_TAP_OWNER/homebrew-tap!"*)
               echo "GitHub accepted the tap deploy key: $greeting"
               echo "credential=ok" >> "$GITHUB_OUTPUT"
               ;;
             *)
               echo "$greeting"
-              echo "::error::github.com did not accept HOMEBREW_FIORIX_TAP_DEPLOY_KEY_BASE64 as the fiorix/homebrew-tap deploy key; register its public half as a write deploy key on that repository and store the private half base64-encoded"
+              echo "::error::github.com did not accept HOMEBREW_FIORIX_TAP_DEPLOY_KEY_BASE64 as the $HOMEBREW_TAP_OWNER/homebrew-tap deploy key; register its public half as a write deploy key on that repository and store the private half base64-encoded"
               exit 1
               ;;
           esac
@@ -1119,7 +1140,7 @@ jobs:
       - name: Stage as a local tap, style, and audit
         run: |
           set -euo pipefail
-          tap="$(brew --repository)/Library/Taps/fiorix/homebrew-tap"
+          tap="$(brew --repository)/Library/Taps/$HOMEBREW_TAP_OWNER/homebrew-tap"
           mkdir -p "$tap"
           cp -R target/homebrew-out/Casks target/homebrew-out/Formula "$tap/"
           git -C "$tap" init --quiet
@@ -1127,21 +1148,21 @@ jobs:
           git -C "$tap" -c user.name=ci -c user.email=ci@localhost commit --quiet -m render
           # Homebrew loads a third-party tap's casks only once the tap is
           # trusted; the audit below refuses an untrusted one.
-          brew trust fiorix/tap
-          brew style fiorix/tap
-          brew audit --cask fiorix/tap/chan-desktop
-          brew audit --formula fiorix/tap/chan
+          brew trust "$HOMEBREW_TAP_OWNER/tap"
+          brew style "$HOMEBREW_TAP_OWNER/tap"
+          brew audit --cask "$HOMEBREW_TAP_OWNER/tap/chan-desktop"
+          brew audit --formula "$HOMEBREW_TAP_OWNER/tap/chan"
 
       - name: Install and smoke both packages
         run: |
           set -euo pipefail
           version="${RELEASE_TAG#v}"
-          brew install --cask fiorix/tap/chan-desktop
+          brew install --cask "$HOMEBREW_TAP_OWNER/tap/chan-desktop"
           [ -d /Applications/Chan.app ]
-          brew install fiorix/tap/chan
+          brew install "$HOMEBREW_TAP_OWNER/tap/chan"
           "$(brew --prefix)/bin/chan" --version | grep -F "$version"
           [ -x "$(brew --prefix)/bin/cs" ]
-          brew test fiorix/tap/chan
+          brew test "$HOMEBREW_TAP_OWNER/tap/chan"
 
       - name: Retain publishable tap definitions
         uses: actions/upload-artifact@v7
@@ -1224,7 +1245,7 @@ jobs:
           verify_file() {
             path="$1"
             needle="$2"
-            url="https://api.github.com/repos/fiorix/homebrew-tap/contents/$path"
+            url="https://api.github.com/repos/$HOMEBREW_TAP_OWNER/homebrew-tap/contents/$path"
             deadline=$((SECONDS + budget))
             served=""
             while :; do
@@ -1302,6 +1323,22 @@ jobs:
           # the released commit. A publishing retry pins the requested tag;
           # only a dry run builds the selected workflow ref before that tag exists.
           ref: ${{ github.event_name != 'workflow_dispatch' && github.event.workflow_run.head_sha || (inputs.publish && inputs.tag || github.sha) }}
+
+      # compose.yaml and the kube manifests name the namespace an operator
+      # pulls the gateway images from. Pushing elsewhere would leave them
+      # pointing at images this release never published, so a namespace
+      # change and its file change must land together; the dry run checks
+      # it too. A retry of a tag older than the check has nothing to run.
+      - name: Check the deployment files' image namespace
+        if: vars.DOCKERHUB_NAMESPACE != ''
+        env:
+          DOCKERHUB_NAMESPACE: ${{ vars.DOCKERHUB_NAMESPACE }}
+        run: |
+          if [ ! -x packaging/docker/check-image-namespace.sh ]; then
+            echo "this checkout predates check-image-namespace.sh; not checked."
+            exit 0
+          fi
+          packaging/docker/check-image-namespace.sh "$DOCKERHUB_NAMESPACE"
 
       # On a real publish the Docker Hub credentials + namespace must exist
       # before any login/push; fail fast with a pointer if not. The dry run

@@ -13,14 +13,15 @@
 #                     (needs ~/.config/copr; see packaging/distros/README.md).
 #                     chan-desktop excludes the unsupported EL9 chroots.
 #
-# Env: COPR_PROJECT (default fiorix/chan), FEDORA_IMAGE, DOCKER
+# Env: COPR_PROJECT (default <COPR_OWNER>/chan, COPR_OWNER defaulting to
+#      fiorix; a Fedora group owner is spelled @group), FEDORA_IMAGE, DOCKER
 #      (default registry.fedoraproject.org/fedora:latest).
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "$SCRIPT_DIR/../../.." && pwd)"
-COPR_PROJECT="${COPR_PROJECT:-fiorix/chan}"
+COPR_PROJECT="${COPR_PROJECT:-${COPR_OWNER:-fiorix}/chan}"
 FEDORA_IMAGE="${FEDORA_IMAGE:-registry.fedoraproject.org/fedora:latest}"
 DOCKER="${DOCKER:-docker}"
 SOURCE_ROOT="${SOURCE_ROOT:-}"

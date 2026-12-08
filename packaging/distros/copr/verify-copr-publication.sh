@@ -34,10 +34,11 @@
 #   PACKAGE            required, chan|chan-desktop
 #   RELEASE_TAG        required, e.g. v0.74.0 (the provenance target)
 #   WEBHOOK_PRESENT    1 when the webhook was POSTed, 0/empty when absent
-#   CANONICAL          "true" on fiorix/chan; controls the webhook-absent verdict
+#   CANONICAL          "true" in chan's own repository; controls the
+#                      webhook-absent verdict
 #   POSTED_AT          epoch seconds of the webhook POST; builds at/after it are
 #                      candidates. Defaults to 0 (any build) when unset.
-#   COPR_OWNER         default fiorix
+#   COPR_OWNER         default fiorix; a Fedora group is spelled @group
 #   COPR_PROJECT       default chan
 #   COPR_API_BASE      default https://copr.fedorainfracloud.org/api_3
 #   COPR_POLL_INTERVAL default 30 (seconds between polls)
@@ -67,6 +68,12 @@ CANONICAL="${CANONICAL:-false}"
 POSTED_AT="${POSTED_AT:-0}"
 [ -n "$POSTED_AT" ] || POSTED_AT=0
 COPR_OWNER="${COPR_OWNER:-fiorix}"
+# COPR's web pages put a group project under /coprs/g/<group>/, a user's
+# under /coprs/<user>/; the API takes either owner as ownername.
+case "$COPR_OWNER" in
+    @*) copr_web_owner="g/${COPR_OWNER#@}" ;;
+    *) copr_web_owner="$COPR_OWNER" ;;
+esac
 COPR_PROJECT="${COPR_PROJECT:-chan}"
 COPR_API_BASE="${COPR_API_BASE:-https://copr.fedorainfracloud.org/api_3}"
 COPR_POLL_INTERVAL="${COPR_POLL_INTERVAL:-30}"
@@ -127,9 +134,9 @@ report_green() {
 deadline_msg() {
     local id="$1" state="$2"
     if [ -z "$id" ]; then
-        echo "::error::no COPR build for $PACKAGE appeared within ${COPR_POLL_BUDGET}s of the webhook POST; its publication is UNCONFIRMED (not failed). Check https://copr.fedorainfracloud.org/coprs/$COPR_OWNER/$COPR_PROJECT/ by hand."
+        echo "::error::no COPR build for $PACKAGE appeared within ${COPR_POLL_BUDGET}s of the webhook POST; its publication is UNCONFIRMED (not failed). Check https://copr.fedorainfracloud.org/coprs/$copr_web_owner/$COPR_PROJECT/ by hand."
     else
-        echo "::error::COPR build $id for $PACKAGE was still '$state' after ${COPR_POLL_BUDGET}s; its publication is UNCONFIRMED (not failed). Check https://copr.fedorainfracloud.org/coprs/$COPR_OWNER/$COPR_PROJECT/build/$id/ by hand."
+        echo "::error::COPR build $id for $PACKAGE was still '$state' after ${COPR_POLL_BUDGET}s; its publication is UNCONFIRMED (not failed). Check https://copr.fedorainfracloud.org/coprs/$copr_web_owner/$COPR_PROJECT/build/$id/ by hand."
     fi
 }
 

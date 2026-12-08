@@ -56,7 +56,7 @@ docker build -f packaging/docker/chan.Dockerfile --build-arg EMBED_MODEL=1 -t ch
 
 ### Pull from Docker Hub
 
-Every release publishes the six images to `docker.io/fiorix/`. The immutable version tag (`X.Y.Z`) is published on every release and never moves; `latest` is published only on a GA release (skipped for pre-releases), so it always resolves to the newest stable build.
+Every release publishes the six images to `docker.io/fiorix/`, the namespace the `DOCKERHUB_NAMESPACE` repository variable names; `check-image-namespace.sh` fails the publication when `packaging/compose/compose.yaml` or the `packaging/kube` manifests name another. The immutable version tag (`X.Y.Z`) is published on every release and never moves; `latest` is published only on a GA release (skipped for pre-releases), so it always resolves to the newest stable build.
 
 ```sh
 docker pull fiorix/chan:X.Y.Z       # immutable, pinned to one release

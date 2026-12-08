@@ -5,7 +5,7 @@
 #
 # chan renders Formula/chan.rb from the released CLI tarball; chan-desktop
 # renders Casks/chan-desktop.rb from the released DMG. Output paths mirror
-# the fiorix/homebrew-tap tap layout so publication is a plain copy.
+# the tap repository's layout so publication is a plain copy.
 #
 # HOMEBREW_LOCAL_ASSET may name a local copy of the release asset. This is
 # the pre-release path; production leaves it unset and hashes the published
@@ -15,7 +15,9 @@
 #
 # GITHUB_REPOSITORY (owner/name, default hexcroft/chan) names the repository
 # whose release assets the definitions download. Actions sets it to the
-# repository running the release.
+# repository running the release. HOMEBREW_TAP_OWNER (default fiorix) owns
+# the tap the definitions are published to, <owner>/homebrew-tap, and names
+# it in their caveats.
 
 set -euo pipefail
 
@@ -63,6 +65,11 @@ github_repo="${GITHUB_REPOSITORY:-hexcroft/chan}"
     echo "error: GITHUB_REPOSITORY must be owner/name, got '$github_repo'" >&2
     exit 1
 }
+tap_owner="${HOMEBREW_TAP_OWNER:-fiorix}"
+[[ "$tap_owner" =~ ^[A-Za-z0-9-]+$ ]] || {
+    echo "error: HOMEBREW_TAP_OWNER must be a GitHub owner, got '$tap_owner'" >&2
+    exit 1
+}
 
 asset="${asset_pattern//@PKGVER@/$version}"
 url="https://github.com/$github_repo/releases/download/v$version/$asset"
@@ -80,6 +87,7 @@ dest="$outdir/$relpath"
 mkdir -p "$(dirname "$dest")"
 sed -e "s|@PKGVER@|$version|g" \
     -e "s|@GITHUB_REPO@|$github_repo|g" \
+    -e "s|@TAP_OWNER@|$tap_owner|g" \
     -e "s|$sha_placeholder|$sha|g" \
     "$tpl" > "$dest"
 

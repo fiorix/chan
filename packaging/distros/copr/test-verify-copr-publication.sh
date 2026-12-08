@@ -58,6 +58,7 @@ case "$url" in
         cat "$fix/build-chroot.json"
         ;;
     *build/list*)
+        printf '%s\n' "$url" >>"$fix/.urls"
         n=$(( $(cat "$fix/.calls" 2>/dev/null || echo 0) + 1 ))
         echo "$n" >"$fix/.calls"
         if [ -f "$fix/build-list.$n.json" ]; then
@@ -231,6 +232,16 @@ run_probe "$fix" "$WORK/nobuild.log" COPR_POLL_BUDGET=1
 assert_status 1 $? "no matching build past budget fails the probe"
 assert_grep "no COPR build for chan appeared" "$WORK/nobuild.log" "the red says no build appeared"
 assert_grep "UNCONFIRMED (not failed)" "$WORK/nobuild.log" "the absent-build red says unconfirmed, not failed"
+assert_grep "coprs/fiorix/chan/ by hand" "$WORK/nobuild.log" "the red links the default owner's project"
+
+echo "== a Fedora group owner -> the API takes @group, the web link uses /g/group/"
+fix="$(new_fixture groupowner)"
+build_json 10799001 succeeded 0.74.0-1 500 >"$fix/build-list.json"
+chroots_all_ok >"$fix/build-chroot.json"
+run_probe "$fix" "$WORK/groupowner.log" COPR_POLL_BUDGET=1 COPR_OWNER=@hexcroft
+assert_status 1 $? "no matching build in the group project past budget fails the probe"
+assert_grep "ownername=@hexcroft&projectname=chan" "$fix/.urls" "the API query names the group owner"
+assert_grep "coprs/g/hexcroft/chan/ by hand" "$WORK/groupowner.log" "the red links the group project's page"
 
 echo "== a build observed running then succeeding -> green (the poll actually waits)"
 fix="$(new_fixture wait)"

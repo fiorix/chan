@@ -7,10 +7,15 @@ import { fileURLToPath } from "node:url";
 import assert from "node:assert/strict";
 import { JSDOM } from "jsdom";
 
+import { packageChannels } from "./channels.mjs";
+
 const scriptPath = fileURLToPath(import.meta.url);
 const siteRoot = path.resolve(path.dirname(scriptPath), "..");
 const distRoot = path.join(siteRoot, "dist");
 const docsPath = path.join(siteRoot, "src", "docs.json");
+// The same environment as the build, so the expected channels are the
+// ones the build rendered.
+const channels = packageChannels();
 
 const checks = [
   { path: "/product/", status: 404 },
@@ -76,8 +81,12 @@ const checks = [
   { path: "/install/", status: 200, includes: 'data-release-download="desktop-linux-appimage"' },
   { path: "/install/", status: 200, includes: 'data-release-download="gateway-profile-deb-amd64"' },
   { path: "/install/", status: 200, includes: 'data-release-download="gateway-wireguard-agent-deb-amd64"' },
-  { path: "/install/", status: 200, includes: "ppa:fiorix/chan" },
-  { path: "/install/", status: 200, includes: "dnf copr enable fiorix/chan" },
+  { path: "/install/", status: 200, includes: `sudo add-apt-repository ${channels.launchpadPpa}` },
+  { path: "/install/", status: 200, includes: `dnf copr enable ${channels.coprProject}` },
+  { path: "/install/", status: 200, includes: `brew install --cask ${channels.homebrewTap}/chan-desktop` },
+  { path: "/install/", status: 200, includes: `brew install ${channels.homebrewTap}/chan</b>` },
+  { path: "/install/", status: 200, includes: `${channels.dockerNamespace}/chan devserver run` },
+  { path: "/install/", status: 200, includes: `href="https://hub.docker.com/u/${channels.dockerNamespace}"` },
   { path: "/install/", status: 200, includes: "paru -S chan-desktop-bin</b>" },
   { path: "/install/", status: 200, includes: 'href="/manual/standalone/#default-terminal"' },
   { path: "/manual/standalone/", status: 200, includes: 'id="default-terminal"' },

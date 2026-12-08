@@ -4,8 +4,9 @@
 #
 # Usage: publish-homebrew.sh push <generated dir>
 #
-# Reads RELEASE_TAG and TAP_SSH_KEY_B64 (base64, one line, of the private
-# half of the write deploy key on fiorix/homebrew-tap). <generated dir> holds
+# Reads RELEASE_TAG, HOMEBREW_TAP_OWNER (default fiorix) and TAP_SSH_KEY_B64
+# (base64, one line, of the private half of the write deploy key on
+# <HOMEBREW_TAP_OWNER>/homebrew-tap). <generated dir> holds
 # Casks/chan-desktop.rb and Formula/chan.rb. HOMEBREW_TAP_REMOTE names a
 # remote other than the tap and HOMEBREW_TAP_CLONE an existing clone to reuse
 # instead of cloning; both exist for test-publish-homebrew.sh, and the
@@ -24,7 +25,8 @@ set -euo pipefail
 mode="${1:?usage: publish-homebrew.sh push <generated dir>}"
 release_tag="${RELEASE_TAG:?RELEASE_TAG must name the GA tag}"
 version="${release_tag#v}"
-remote="${HOMEBREW_TAP_REMOTE:-git@github.com:fiorix/homebrew-tap.git}"
+tap_owner="${HOMEBREW_TAP_OWNER:-fiorix}"
+remote="${HOMEBREW_TAP_REMOTE:-git@github.com:$tap_owner/homebrew-tap.git}"
 attempts=5
 
 push() {

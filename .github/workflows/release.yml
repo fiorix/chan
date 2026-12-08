@@ -1417,9 +1417,16 @@ jobs:
 
       - name: Build site and release metadata
         working-directory: chan/web/packages/marketing
+        # The install page names the package channels these variables
+        # select, as publish-downstream.yml publishes to them; see
+        # scripts/channels.mjs.
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.context.outputs.tag }}
+          DOCKERHUB_NAMESPACE: ${{ vars.DOCKERHUB_NAMESPACE }}
+          HOMEBREW_TAP_OWNER: ${{ vars.HOMEBREW_TAP_OWNER }}
+          LAUNCHPAD_PPA_OWNER: ${{ vars.LAUNCHPAD_PPA_OWNER }}
+          COPR_OWNER: ${{ vars.COPR_OWNER }}
         run: |
           set -e
           npm run build

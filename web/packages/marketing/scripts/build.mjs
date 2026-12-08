@@ -5,6 +5,7 @@ import { build as viteBuild } from "vite";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { packageChannels } from "./channels.mjs";
 import { gatewayServices } from "./gateway-services.mjs";
 
 const scriptPath = fileURLToPath(import.meta.url);
@@ -75,6 +76,7 @@ async function main() {
     copyButton: renderCopyButton(),
     layersScene: await fs.readFile(path.join(srcRoot, "templates", "layers-scene.html"), "utf8"),
     githubReleasesUrl: githubRepoUrl + "/releases",
+    ...packageChannels(),
   };
   const launcherDemoHead =
     '<link rel="stylesheet" href="/assets/launcher-demo.css" />\n<script type="module" src="/assets/launcher-demo.js"></script>';

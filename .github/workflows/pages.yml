@@ -25,6 +25,14 @@ jobs:
   build:
     name: build site
     runs-on: ubuntu-latest
+    # The install page names the package channels these variables select,
+    # as publish-downstream.yml publishes to them; see
+    # web/packages/marketing/scripts/channels.mjs.
+    env:
+      DOCKERHUB_NAMESPACE: ${{ vars.DOCKERHUB_NAMESPACE }}
+      HOMEBREW_TAP_OWNER: ${{ vars.HOMEBREW_TAP_OWNER }}
+      LAUNCHPAD_PPA_OWNER: ${{ vars.LAUNCHPAD_PPA_OWNER }}
+      COPR_OWNER: ${{ vars.COPR_OWNER }}
     steps:
       - uses: actions/checkout@v6
         with:
