@@ -2076,7 +2076,7 @@ describe("a live drawing", () => {
     };
   }
   const conflictedOf = (tab: FileTab) => ({
-    ...snapshotOf(tab, { elements: [ON_DISK], appState: {} }), dirty: true, conflicted: true,
+    ...snapshotOf(tab, { elements: [ON_DISK], appState: {} }), dirty: true, conflicted: true, conflict_disk_mtime_ns: "1500000000",
   });
   const versionIn = (elements: unknown[], id: string) =>
     (elements.find((e) => (e as { id: string }).id === id) as { version?: number } | undefined)?.version ?? null;

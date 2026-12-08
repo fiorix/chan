@@ -189,6 +189,10 @@ type ServerFrame =
       files: WireFiles;
       dirty: boolean;
       conflicted?: boolean;
+      /// While `conflicted`, the disk file's time the conflict holds: what an
+      /// Overwrite names, and null for a gone file. Absent from a server
+      /// that names none.
+      conflict_disk_mtime_ns?: string | null;
       mtime_ns: string | null;
       size?: number;
       cursors: ScenePeerCursorFrame[];
@@ -207,6 +211,12 @@ type ServerFrame =
   | ({ type: "cursor" } & ScenePeerCursorFrame)
   | { type: "cursor-gone"; id: number }
   | { type: "flush"; dirty: boolean; mtime_ns?: string | null; size?: number; error?: string }
+  /// The disk side of the conflict the session holds moved: another program
+  /// wrote, removed or created the file again. `disk_mtime_ns` is the file's
+  /// time the conflict now holds, absent for a gone file. A conflict's start
+  /// and end are a snapshot's `conflicted` and a resolution's frames and
+  /// answer, never this frame.
+  | { type: "conflict"; active: boolean; disk_mtime_ns?: string | null }
   | { type: "removed" }
   | { type: "error"; message: string; reason?: string }
   | { type: "closed"; reason?: string };
@@ -500,6 +510,10 @@ export class SceneSession {
   /// the conflict where a resolution's answer says another
   /// (`takesResolution`).
   private shadowConflicted = false;
+  /// The disk file's time that conflict holds, as the snapshot that told it
+  /// or a later conflict frame named it: null for a gone file, undefined
+  /// where none named it (`diskConflictAt`).
+  private conflictDiskMtimeNs: string | null | undefined = undefined;
   /// The server refused an attach for good: an error frame no redial changes,
   /// which answers no push of this session's. It attached the page to no
   /// session, so none of its is known to hold, or to be about to write, the
@@ -714,6 +728,15 @@ export class SceneSession {
     if (took !== "server" || !this.boardAdopted || !this.ownsSaves()) return false;
     this.tab.diskConflicted = this.shadowConflicted;
     return true;
+  }
+
+  /// The disk file's time the conflict this session heard holds, while it
+  /// holds one: what an Overwrite decides over, which the server refuses
+  /// where the file is another by then. Null over a gone file; undefined with
+  /// no conflict, or one no frame named a time for, where a read's word
+  /// stands instead (`conflictDiskOf`).
+  diskConflictAt(): string | null | undefined {
+    return this.shadowConflicted ? this.conflictDiskMtimeNs : undefined;
   }
 
   /// True when the session is degraded specifically by a CONNECTION-class
@@ -1356,12 +1379,15 @@ export class SceneSession {
   /// And nothing held for the resolution's request is offered again when it
   /// settles, since the board that held it is the one that goes. The
   /// versions and the appState the board offered are forgotten
-  /// (`noteOffer`). A push on the wire is the authority's to answer.
+  /// (`noteOffer`), and so is the conflict this session heard, which the
+  /// Reload ended. A push on the wire is the authority's to answer.
   tookDisk(): void {
     this.endAppStateClaim();
     this.heldForResolution = false;
     this.offeredVersions.clear();
     this.offeredAppState = null;
+    this.shadowConflicted = false;
+    this.conflictDiskMtimeNs = undefined;
     // The disk's scene is the file's: the server holds nothing unwritten of
     // it, whatever an update of the Reload said before its answer.
     this.serverDirty = false;
@@ -1655,6 +1681,10 @@ export class SceneSession {
         // reasons recover through the reconnect + snapshot path.
         return;
       }
+      case "conflict":
+        // The conflict's disk side moved; its start and end come otherwise.
+        if (f.active) this.conflictDiskMtimeNs = f.disk_mtime_ns ?? null;
+        return;
       case "closed":
         // Registry-initiated teardown (storage reset, shutdown): stop
         // for good, classic behaviors resume. No session of the server's is
@@ -1757,10 +1787,12 @@ export class SceneSession {
     if (!f.conflicted) noteSavedStat(this.path, f.mtime_ns, f.size);
     // Every snapshot says whether the authority holds a disk conflict, a
     // socket's first and the one the authority sends every attachment once
-    // an Overwrite of the disk resolved it alike. The tab's conflict mark,
-    // which the conflict's question and the resolve route key on, follows it
-    // either way, over what a read or an earlier snapshot left.
+    // an Overwrite of the disk resolved it alike, and names the disk file's
+    // time a conflict holds. The tab's conflict mark, which the conflict's
+    // question and the resolve route key on, follows it either way, over
+    // what a read or an earlier snapshot left.
     this.shadowConflicted = f.conflicted === true;
+    this.conflictDiskMtimeNs = this.shadowConflicted ? f.conflict_disk_mtime_ns : undefined;
     this.tab.diskConflicted = this.shadowConflicted;
     this.cursors.clear();
     for (const c of f.cursors) {
@@ -2114,6 +2146,9 @@ registerLiveSessionKind({
   },
   tookDisk(tabId: string) {
     registry.get(tabId)?.tookDisk();
+  },
+  diskConflictAt(tabId: string) {
+    return registry.get(tabId)?.diskConflictAt();
   },
   // A session whose board holds its scene takes an Overwrite's answer: the
   // board's scene and the conflict with the disk are the session's word.

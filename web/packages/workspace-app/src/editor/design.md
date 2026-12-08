@@ -132,6 +132,8 @@ A Reload's answer is judged for a drawing by the person's edits of the board (Sa
 
 A mounted drawing that stops being eligible for its session (Source mode, a load, a missing file) releases it at once, as a document does: a session left to linger would read the tab as attached while no board shows it, and judge a Reload answered meanwhile by the board's edits, of which typing in Source makes none. A load's end takes a new session, whose snapshot the reseeded board adopts. A remount of the board, as at a move to another pane, still lingers.
 
+While a drawing's session holds a disk conflict, its snapshot names the disk file's time that conflict holds (`conflict_disk_mtime_ns`, null for a gone file), and a `conflict` frame names the side the conflict moved to when another program changes the file again (`disk_mtime_ns`, absent for a gone file). Overwrite disk names the last of these as its `disk_mtime_ns`. A snapshot that names none, from a server of the previous release, leaves the Overwrite to name what a read named, and a Reload that takes the disk ends the conflict the session named.
+
 ## Bubbles
 
 A document or selection change recomputes the bubble spec; the host mounts or reuses one popover and commits a range replace through a high-precedence keymap, never stealing focus from the document. A bubble that closes itself is not reopened while the caret stays in the trigger that opened it, since the next keystroke there only changes the query; a new trigger clears that memory. Hiding the editor dismisses its bubble, calendars and previews, and showing it again does not reopen them. The wiki, tag, mention and image bubbles share one keyboard model (arrows, Enter, Escape, click) and each owns its results and preview.
