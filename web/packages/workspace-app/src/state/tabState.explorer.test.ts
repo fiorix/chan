@@ -112,7 +112,7 @@ import { confirmState, resolveConfirm } from "./confirm.svelte";
 import { resetDocSyncForTests } from "./docSync.svelte";
 import { bufferKey, readEditorBuffer } from "./editorBuffer";
 import {
-  activeLayout, allPaneTabs, cancelMissingFileCheck, cancelPaneMode, chooseFirstAttachForTab, clearRecentlyClosedTabsForTest, clearTabError,
+  activeLayout, allPaneTabs, cancelMissingFileCheck, cancelPaneMode, chooseFirstAttachForTab, clearMovedTabMissing, clearRecentlyClosedTabsForTest,
   closeFileTabAfterMove, closeTab, commitPaneMode, conflictDialog, dismissConflict, enterPaneMode, flagExternalChange, forceReloadFromDisk, isDirty,
   isDocSavePaused, layout, moveTab, openInPane, overwriteConflictedTab, overwriteDiskConflict, ownMoveIsOut, paneMode, paneModeSplit,
   paneModeSwapWith, reconcileLayout,
@@ -967,7 +967,7 @@ const quiet = (p: Promise<unknown>): void => { p.catch(() => {}); };
 /// path it left before the answer came, ends there.
 function followMove(from: string, to: string): void {
   rekeyTabsForRename(from, to);
-  for (const { tabId } of tabsForPath(to)) clearTabError(tabId);
+  for (const { tabId } of tabsForPath(to)) clearMovedTabMissing(tabId);
 }
 
 /// A move the page asks for, as the file browser makes one: the source is
@@ -1933,6 +1933,11 @@ const SCHEDULES: Record<string, readonly string[]> = {
     // A check asked before the tab followed a rename away and one back, and
     // answered after: it read a path the tab has left and come back to.
     "dial srvClosed wsAll typeInLine rename close slow http rename http",
+  ],
+  "a move's answer ends a word that the file went, and a tab whose load failed still reads as failed": [
+    // A second tab's first load got no answer and failed, holding no text,
+    // before the page's own move of the file was answered.
+    "t35 sibling t35 dial drop rename",
   ],
   "a move whose answer the page gave up on leaves the tab at its path, told whether its file is there": [
     // The move still waits at the server, its session written and marked,

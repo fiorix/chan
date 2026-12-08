@@ -34,8 +34,8 @@ import { ApiError } from "../api/errors";
 import {
   beginMissingFileReopen,
   cancelPaneMode,
+  clearMovedTabMissing,
   clearRecentlyClosedTabsForTest,
-  clearTabError,
   closeTab,
   commitPaneMode,
   conflictDialog,
@@ -1073,10 +1073,10 @@ describe("a classic write that holds no token creates only, missing or not", () 
     });
   });
 
-  test("a missing tab a move takes out of its missing state (the rename, then the clear of its error): its save meets the file at the new path as the write conflict, not replaced", async () => {
+  test("a missing tab a move takes out of its missing state (the rename, then the clear of that state): its save meets the file at the new path as the write conflict, not replaced", async () => {
     resetLayout([missingTab({ savedMtime: null, savedMtimeNs: null })]);
     rekeyTabsForRename(PATH, "notes/b.md");
-    clearTabError(TAB);
+    clearMovedTabMissing(TAB);
     const t = readTab(TAB)!;
     const moved = { path: t.path, missing: t.fileMissing, token: t.savedMtimeNs ?? null };
     file = { text: "theirs", token: "300" };

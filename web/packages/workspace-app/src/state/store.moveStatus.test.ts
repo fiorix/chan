@@ -11,7 +11,7 @@ import { ApiError, UncertainOutcomeError } from "../api/errors";
 import type { MoveResponse, TransferResponse } from "../api/types";
 import { fileTab, readTab, resetLayout } from "../__tests__/tabs";
 import { dismissStatus, fileOps, setTransientStatus, ui } from "./store.svelte";
-import { leavesByOwnMove, ownMoveIsOut, registerLiveSessionKind } from "./tabs.svelte";
+import { leavesByOwnMove, ownMoveIsOut, registerLiveSessionKind, reloadTabFromDisk } from "./tabs.svelte";
 
 /// Every release of a tab's live session, as the session kinds are told.
 const releases: { tabId: string; leavingPath: boolean }[] = [];
@@ -246,6 +246,54 @@ describe("a move's sources are leaving by this page's own move while its request
     expect({ afterFirst, leaving: leavesByOwnMove("notes/a.md"), told }).toEqual({
       afterFirst: { leaving: true, told: [] }, leaving: false, told: ["ended notes/a.md"],
     });
+  });
+});
+
+// At a move's answer the file browser ends a word that the file went, heard
+// from the path it left while the move was on its way: the file is where the
+// move put it. A read that failed is no such word. Its tab holds none of the
+// file, and reads as failed until a load gives it the file's text.
+describe("a move's answer ends a word that the file went, and not a load's failure", () => {
+  /// A rename of the file, and a move of it into a folder: each answered.
+  const MOVES = [
+    ["a rename of the file", "notes/b.md", () => {
+      vi.spyOn(api, "move").mockResolvedValue(moved({ renamed: [["notes/a.md", "notes/b.md"]] }));
+      return fileOps.moveTo("notes/a.md", "notes/b.md");
+    }],
+    ["a move of the file into a folder", "docs/a.md", () => {
+      vi.spyOn(api, "fsTransfer").mockResolvedValue({ moved: [{ from: "notes/a.md", to: "docs/a.md" }], skipped: [], conflicts: [] });
+      return fileOps.moveManyTo(["notes/a.md"], "docs");
+    }],
+  ] as const;
+  const FAILURE = "the server sent nothing for 30 s";
+
+  test.each(MOVES)("%s: a tab whose first read failed keeps that failure at the new path, until a load gives it the file's text", async (_what, landed, move) => {
+    resetLayout([fileTab({ id: "doc", path: "notes/a.md", content: "", saved: "", savedMtime: null })]);
+    const stream = vi.spyOn(api, "readStream").mockRejectedValueOnce(new Error(FAILURE));
+    await reloadTabFromDisk("doc");
+    const failed = readTab("doc")?.error;
+    await move();
+    const t = readTab("doc")!;
+    const followed = { path: t.path, error: t.error, missing: t.fileMissing, text: t.content };
+    stream.mockResolvedValueOnce({ path: landed, content: "hello", mtime: 1, mtime_ns: "1000000000", writable: true });
+    await reloadTabFromDisk("doc");
+    const r = readTab("doc")!;
+
+    expect({ failed, followed, loaded: { error: r.error, text: r.content, saved: r.saved } }).toEqual({
+      failed: FAILURE,
+      followed: { path: landed, error: FAILURE, missing: null, text: "" },
+      loaded: { error: null, text: "hello", saved: "hello" },
+    });
+  });
+
+  // A guard: a tab the word that the file went had marked missing at the
+  // source is not missing the file the move took it with.
+  test.each(MOVES)("%s: a tab marked missing at the source is not missing its file at the new path", async (_what, landed, move) => {
+    resetLayout([fileTab({ id: "doc", path: "notes/a.md", content: "hello", saved: "hello", fileMissing: { path: "notes/a.md", fragment: null } })]);
+    await move();
+    const t = readTab("doc")!;
+
+    expect({ path: t.path, missing: t.fileMissing, error: t.error, text: t.content }).toEqual({ path: landed, missing: null, error: null, text: "hello" });
   });
 });
 

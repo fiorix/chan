@@ -35,7 +35,7 @@ import { resetDocSyncForTests } from "./docSync.svelte";
 import {
   activeLayout,
   cancelPaneMode,
-  clearTabError,
+  clearMovedTabMissing,
   closePane,
   closeTab,
   commitPaneMode,
@@ -2623,7 +2623,7 @@ describe("a move this page asked for, whose server says removed at the path the 
   /// and the move is no longer on its way.
   function moveAnswered(f: Moving): void {
     rekeyTabsForRename(FROM, TO);
-    clearTabError(f.id);
+    clearMovedTabMissing(f.id);
     moveEnded();
   }
 

@@ -29,7 +29,7 @@ import {
   isDocSyncEligible, releaseDocSession, resetDocSyncForTests, type DocSession,
 } from "./docSync.svelte";
 import {
-  activeLayout, cancelMissingFileCheck, cancelPaneMode, chooseFirstAttachForTab, clearRecentlyClosedTabsForTest, clearTabError, closeTab, commitPaneMode, conflictDialog,
+  activeLayout, cancelMissingFileCheck, cancelPaneMode, chooseFirstAttachForTab, clearMovedTabMissing, clearRecentlyClosedTabsForTest, closeTab, commitPaneMode, conflictDialog,
   dismissConflict, DOC_SAVE_SENTENCES, enterPaneMode, forceReloadFromDisk, isDirty, isDocSavePaused, isDocUnflushed,
   liveFileTabById, overwriteConflictedTab, overwriteDiskConflict, ownMoveIsOut, refreshTabFromDisk, registerPendingEditFlush,
   reconcileLayout, rekeyTabsForRename, reloadConflictedTab, reloadTabFromDisk, reorderTab, saveMissingTabHere, saveTab,
@@ -10569,7 +10569,7 @@ describe("a move this page asked for, whose server says removed at the path the 
   function moveAnswered() {
     for (const view of editors.splice(0)) view.destroy();
     rekeyTabsForRename(FROM, TO);
-    for (const id of ["writer", "observer"]) clearTabError(id);
+    for (const id of ["writer", "observer"]) clearMovedTabMissing(id);
     ownMoveIsOut([FROM], false);
   }
   /// The writer at its new path, taken by a session whose server object was

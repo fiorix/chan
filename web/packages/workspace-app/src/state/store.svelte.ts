@@ -187,7 +187,7 @@ import {
   applyFsWritable,
   applyTerminalRoster,
   bumpTabFocusPulse,
-  clearTabError,
+  clearMovedTabMissing,
   findTeamWorkPendingLead,
   flagExternalChange,
   followPromotedDraft,
@@ -7011,12 +7011,12 @@ async function performMove(
     forgetLinkKinds();
     await refreshTree();
     rekeyTabsForRename(path, target);
-    // Defensive: if a watcher event slipped through before the Set
-    // was populated (or in any future code path that bypasses it),
-    // clear any "file not found" error sitting on the moved tab so
-    // the user doesn't keep staring at a stale message.
+    // A word that the file went, heard from the path it left while the
+    // move was on its way (a watcher event that slipped past `movingPaths`,
+    // a read of that path), is not of the file the tab went with. A load's
+    // error is the tab's own and stays (`clearMovedTabMissing`).
     for (const { tabId } of tabsForPath(target)) {
-      clearTabError(tabId);
+      clearMovedTabMissing(tabId);
     }
     revealAndSelect(target, selection);
     // Nudge open tabs to re-check their underlying file. Server-side
@@ -7187,7 +7187,7 @@ async function performTransferInto(
     if (op === "move") {
       for (const { from, to } of resp.moved) {
         rekeyTabsForRename(from, to);
-        for (const { tabId } of tabsForPath(to)) clearTabError(tabId);
+        for (const { tabId } of tabsForPath(to)) clearMovedTabMissing(tabId);
       }
     }
     // What the server did that the caller did not ask for. `moved[].to` is the

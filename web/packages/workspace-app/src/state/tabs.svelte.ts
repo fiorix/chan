@@ -10499,14 +10499,15 @@ export async function saveTab(t: Tab): Promise<void> {
   await performSave(t);
 }
 
-/// Clear the transient error banner on a file tab. Used after a
-/// rename completes so a watcher race that briefly set "no such
-/// file" doesn't linger past the rekey. No-op if no tab matches.
-export function clearTabError(tabId: string): void {
+/// End the missing state of a tab a move of the page's took to the path its
+/// file went to, at the move's answer: a word that the file went, heard from
+/// the path it left while the move was on its way, is not of the file the
+/// tab went with. A load's error stays: a tab whose read failed holds none of
+/// the file, and reads as failed until a load gives it the file's text.
+/// No-op if no tab matches.
+export function clearMovedTabMissing(tabId: string): void {
   const found = findFileTabById(tabId);
-  if (!found) return;
-  if (found.tab.error) found.tab.error = null;
-  if (found.tab.fileMissing) found.tab.fileMissing = null;
+  if (found?.tab.fileMissing) found.tab.fileMissing = null;
 }
 
 export function markTabFileMissing(tabId: string): void {

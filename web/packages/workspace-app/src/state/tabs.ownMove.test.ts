@@ -12,7 +12,7 @@ import { ApiError } from "../api/errors";
 import { draftClientPath } from "../api/fileIdentity";
 import { fileTab, readTab, resetLayout } from "../__tests__/tabs";
 import {
-  clearTabError,
+  clearMovedTabMissing,
   followPromotedDraft,
   ownMoveIsOut,
   rekeyTabsForRename,
@@ -31,7 +31,7 @@ async function micro(): Promise<void> {
 /// What the file browser does at a move's answer, then at its end.
 function moveAnswered(): void {
   rekeyTabsForRename(FROM, TO);
-  clearTabError("doc");
+  clearMovedTabMissing("doc");
   ownMoveIsOut([FROM], false);
 }
 
