@@ -354,6 +354,14 @@ function storedElementWins(stored: WireElement, incoming: WireElement): boolean 
   return nonce(stored) < nonce(incoming);
 }
 
+/// Whether the authority a snapshot comes from holds no file: it says it is
+/// clean, with no conflict, and names no file time, as a chan-server session
+/// does once its file went, which says `removed` after the answer that says
+/// so.
+function holdsNoFile(f: Extract<ServerFrame, { type: "snapshot" }>): boolean {
+  return f.mtime_ns == null && !f.dirty && f.conflicted !== true;
+}
+
 export class SceneSession {
   readonly tabId: string;
   readonly path: string;
@@ -1287,6 +1295,17 @@ export class SceneSession {
     // over the snapshot's, and a claim no push carries is pushed once the
     // snapshot has been applied.
     const later = this.ws !== null && this.snapshotSocket === this.ws;
+    // A socket's first snapshot from an authority that holds no file
+    // (`holdsNoFile`) carries the scene that authority let go when its file
+    // went, which no file and no record holds, and `removed` follows it. A
+    // clean drawing's scene is the one its base names, which a file held when
+    // the tab named it (Save here's write, a load's or a resolution's
+    // install). So the session takes nothing of that snapshot: the board
+    // keeps its scene and the tab its tokens, and the socket still counts as
+    // having no snapshot, so nothing is replayed to a board and nothing is
+    // pushed. The `removed` that follows marks the tab missing, and a later
+    // snapshot is taken as the socket's first.
+    if (!later && holdsNoFile(f) && this.tab.content === this.tab.saved && this.allLocalConfirmed()) return;
     this.shadowElements = new Map();
     for (const el of f.elements) this.foldIntoShadow(el);
     this.shadowAppState = f.appState;

@@ -1331,6 +1331,72 @@ describe("lifecycle", () => {
   });
 });
 
+describe("an authority that holds no file, met at a socket's first snapshot", () => {
+  /// A session for `tab` with a board bound, its socket open and greeted and
+  /// no snapshot yet. `pending` are elements the board holds that no
+  /// authority has taken.
+  function greeted(tab: FileTab, pending: WireElement[] = []) {
+    const session = acquireSceneSession(tab)!;
+    const sock = lastSocket();
+    const binding = new FakeBinding();
+    binding.session = session;
+    binding.pending = pending;
+    session.bindCanvas(binding);
+    sock.open();
+    hello(sock);
+    return { session, sock, binding };
+  }
+  /// What chan-server answers an attach to a session whose file went: the
+  /// scene it let go, clean, with no conflict and no file time. `removed`
+  /// follows it.
+  const letGo = () => snap([elem("let-go")], { mtime_ns: null });
+  const handed = (binding: FakeBinding) => binding.snapshots.map((s) => s.elements.map((el) => el.id));
+
+  test("a clean drawing: the board is handed nothing of the scene the session let go and the tab keeps its token, and the removed that follows leaves the tab missing its file with its own scene", () => {
+    const [tab] = installTabs([sceneTab()]);
+    const { sock, binding } = greeted(tab);
+    sock.frame(letGo());
+    const waiting = { handed: handed(binding), state: tab.doc?.state, token: tab.savedMtimeNs ?? null };
+    sock.frame({ type: "removed" });
+
+    expect({ waiting, handed: handed(binding), pushes: sock.frames("push").length, missing: tab.fileMissing !== null,
+      token: tab.savedMtimeNs ?? null, scene: tab.content === SCENE_BUFFER && tab.saved === SCENE_BUFFER }).toEqual({
+      waiting: { handed: [], state: "connecting", token: "1000000000" },
+      handed: [], pushes: 0, missing: true, token: null, scene: true,
+    });
+  });
+
+  test("a clean drawing whose next snapshot on that socket names the file: the board is handed that scene and the session attaches", () => {
+    const [tab] = installTabs([sceneTab()]);
+    const { sock, binding } = greeted(tab);
+    sock.frame(letGo());
+    sock.frame(snap([elem("theirs")]));
+
+    expect({ handed: handed(binding), state: tab.doc?.state, token: tab.savedMtimeNs ?? null, missing: tab.fileMissing !== null })
+      .toEqual({ handed: [["theirs"]], state: "attached", token: MTIME, missing: false });
+  });
+
+  test("a snapshot that names no file time on a socket that had its own: the board is handed it, as it is any later snapshot", () => {
+    const [tab] = installTabs([sceneTab()]);
+    const { sock, binding } = greeted(tab);
+    sock.frame(snap([elem("first")]));
+    sock.frame(snap([elem("later")], { mtime_ns: null }));
+
+    expect({ handed: handed(binding), state: tab.doc?.state }).toEqual({ handed: [["first"], ["later"]], state: "attached" });
+  });
+
+  test.each([
+    ["holds scene it has not written", { dirty: true }],
+    ["holds a disk conflict", { conflicted: true }],
+  ])("a clean drawing whose first snapshot names no file time from an authority that %s: the board is handed that scene", (_what, word) => {
+    const [tab] = installTabs([sceneTab()]);
+    const { sock, binding } = greeted(tab);
+    sock.frame(snap([elem("theirs")], { mtime_ns: null, ...word }));
+
+    expect({ handed: handed(binding), state: tab.doc?.state }).toEqual({ handed: [["theirs"]], state: "attached" });
+  });
+});
+
 describe("a snapshot's word of a disk conflict", () => {
   /// A session for `tab` with a canvas bound and its socket open, waiting
   /// for its first snapshot.
