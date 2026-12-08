@@ -10,6 +10,9 @@
 //! edit. Both take this path's lock: an attach from before its disk read
 //! through its insert, a write from its registry re-check through its rename,
 //! and the open-time loader of recovery records around each record it loads.
+//! A move takes the lock of every live session's path it moves, all in one
+//! sorted order, from before it writes those sessions through its rename, so
+//! no classic write or attach of those paths lands between the two.
 //!
 //! The map holds an entry only while a holder or a waiter has the path: each
 //! one is counted in before it waits and counted out when its guard drops,

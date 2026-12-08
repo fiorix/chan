@@ -2515,6 +2515,42 @@ impl SceneRegistry {
         unwritten
     }
 
+    /// The paths of the live sessions at `at` or under it as a folder: those
+    /// a move of `at` takes.
+    pub(crate) fn paths_at_or_under(&self, at: &str) -> Vec<String> {
+        self.lock_sessions()
+            .iter()
+            .filter(|(path, session)| {
+                !session.closed.load(Ordering::Relaxed)
+                    && crate::collab_sessions::at_or_under(path, at)
+            })
+            .map(|(path, _)| path.clone())
+            .collect()
+    }
+
+    /// Flush the live session at `path` now, closing none, as
+    /// [`flush_all`](Self::flush_all) flushes each, and say whether its scene
+    /// is still not on disk: a write that failed, or a scene taken after it.
+    /// A session in a conflict holds a scene its file lacks and writes
+    /// nothing, so it is not asked to write, which would tell its pages of a
+    /// failed write nobody asked them for.
+    pub(crate) async fn flush_path(
+        &self,
+        path: &str,
+        workspace: &Arc<Workspace>,
+        self_writes: &SelfWrites,
+    ) -> bool {
+        let Some(session) = self.get(path) else {
+            return false;
+        };
+        if session.conflict_baseline().is_some() {
+            return true;
+        }
+        session.lock_state().flush_now = true;
+        flush_session(&session, workspace, self_writes).await;
+        session.holds_unwritten_text()
+    }
+
     /// Route one raw watcher event into the affected session, if any.
     /// Every path-bearing event reconciles stat-first, `Removed`
     /// included: the flusher's atomic temp+rename surfaces a watcher

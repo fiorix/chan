@@ -19,6 +19,13 @@ pub(crate) enum FlushWrite {
     Failed { committed: bool },
 }
 
+/// Whether the session path `path` is `at` or lies under it as a folder:
+/// the sessions a move of `at` takes.
+pub(crate) fn at_or_under(path: &str, at: &str) -> bool {
+    path.strip_prefix(at)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
 use crate::self_writes::LiveAuthority;
 
 #[derive(Debug)]

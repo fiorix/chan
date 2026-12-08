@@ -8545,6 +8545,82 @@ fn file_not_empty_response(kept_as: Option<String>) -> Response {
     )
 }
 
+/// Write every live document and drawing session at one of `sources`, or
+/// under one of them as a folder, before a move renames them, each under its
+/// path's lock; the answer holds those locks, for the caller to keep through
+/// its rename. A session that still holds text its file lacks after that (a
+/// conflict, a conflict over its file's removal, a write that failed)
+/// refuses the whole move ([`unwritten_edits_refusal`]), so a moved file
+/// never leaves behind an edit its pages were told was taken.
+///
+/// A push takes no path lock, so an edit pushed between this write and the
+/// rename stays in the old path's session.
+async fn write_sessions_a_move_takes(
+    state: &AppState,
+    workspace: &Arc<chan_workspace::Workspace>,
+    sources: &[&str],
+) -> Result<Vec<crate::path_locks::PathGuard>, Response> {
+    let mut paths = Vec::new();
+    for source in sources {
+        // A path the workspace refuses holds no session; the move refuses it.
+        let Ok(source) = session_path(source) else {
+            continue;
+        };
+        paths.extend(state.doc_sessions.paths_at_or_under(&source));
+        paths.extend(state.scene_sessions.paths_at_or_under(&source));
+    }
+    // Every move takes its locks in one order, so two moves never each hold
+    // a lock the other waits for.
+    paths.sort();
+    paths.dedup();
+    let mut held = Vec::with_capacity(paths.len());
+    for path in &paths {
+        held.push(state.doc_sessions.path_locks().lock(path).await);
+    }
+    let mut unwritten = Vec::new();
+    for path in &paths {
+        let doc_unwritten = state
+            .doc_sessions
+            .flush_path(path, workspace, &state.self_writes)
+            .await;
+        let scene_unwritten = state
+            .scene_sessions
+            .flush_path(path, workspace, &state.self_writes)
+            .await;
+        if doc_unwritten || scene_unwritten {
+            unwritten.push(path.clone());
+        }
+    }
+    if unwritten.is_empty() {
+        Ok(held)
+    } else {
+        Err(unwritten_edits_refusal(&unwritten))
+    }
+}
+
+/// The `409 unwritten_edits` refusal of a move over `paths`, whose live
+/// sessions hold edits their files lack: nothing was moved.
+fn unwritten_edits_refusal(paths: &[String]) -> Response {
+    let error = match paths.split_last() {
+        Some((only, [])) => format!(
+            "nothing was moved: {only} holds edits not yet written to its file; move again once \
+             they are saved or its conflict is resolved"
+        ),
+        Some((last, first)) => format!(
+            "nothing was moved: {} and {last} hold edits not yet written to their files; move \
+             again once they are saved or their conflicts are resolved",
+            first.join(", ")
+        ),
+        None => "nothing was moved: edits not yet written to their files are held".into(),
+    };
+    err_code(
+        StatusCode::CONFLICT,
+        error,
+        "unwritten_edits",
+        serde_json::json!({ "paths": paths }),
+    )
+}
+
 #[derive(Deserialize)]
 pub struct MoveBody {
     pub(crate) from: String,
@@ -8569,6 +8645,13 @@ pub async fn api_move(
         Ok(workspace) => workspace,
         Err(e) => return err_state(&e),
     };
+    // The sessions the move takes write first, so the file moves with every
+    // edit its pages were told was taken; their path locks are held through
+    // the rename.
+    let held = match write_sessions_a_move_takes(&state, &workspace, &[body.from.as_str()]).await {
+        Ok(held) => held,
+        Err(refusal) => return refusal,
+    };
     let from = body.from.clone();
     let to = body.to.clone();
     // Rename emits two notify events on most kernels (a Removed at
@@ -8587,6 +8670,7 @@ pub async fn api_move(
     ];
     let self_writes = Arc::clone(&state.self_writes);
     let outcome = match run_blocking("move", move || {
+        let _held = held;
         let outcome = workspace.rename_with_link_rewrite(&from, &to)?;
         for path in &outcome.rewritten {
             self_writes.note(path);
@@ -8747,7 +8831,19 @@ pub async fn api_fs_transfer(
             }
         }
         TransferOp::Move => {
+            // As a move does: the sessions of every source the batch moves
+            // write first, and any that cannot refuses the whole batch.
+            let moving: Vec<&str> = sources
+                .iter()
+                .map(String::as_str)
+                .filter(|src| parent_dir(src) != dest_dir)
+                .collect();
+            let held = match write_sessions_a_move_takes(&state, &workspace, &moving).await {
+                Ok(held) => held,
+                Err(refusal) => return refusal,
+            };
             match run_blocking("transfer", move || {
+                let _held = held;
                 fs_transfer_batch_sync(
                     &workspace,
                     &self_writes,
@@ -13423,15 +13519,13 @@ mod text_safety_tests {
         );
     }
 
-    /// A move does not touch the document sessions under the moved path. A
-    /// session whose confirmed edit the flusher has not written yet stays
-    /// at the old path, and the page that follows the file attaches at the
-    /// new path as a first attach, to a session built from the disk, which
-    /// never had the edit.
+    /// A move writes the document session at the moved path before its
+    /// rename: a confirmed edit the flusher has not written yet goes into the
+    /// file first, so the page that follows the file attaches at the new
+    /// path, a first attach to a session built from the disk, and finds the
+    /// edit there.
     #[tokio::test]
-    #[ignore = "known defect: a move does not flush or close the sessions under its source, \
-                so a confirmed edit not yet written stays at the old path"]
-    async fn known_defect_a_move_within_the_flush_delay_leaves_a_confirmed_edit_at_the_old_path() {
+    async fn a_move_within_the_flush_delay_takes_the_confirmed_edit_with_the_file() {
         let (_cfg, root, state) = divert_app();
         let workspace = state.try_workspace().unwrap();
         workspace.write_text("a.md", "hello").unwrap();
@@ -13477,6 +13571,231 @@ mod text_safety_tests {
              a.md on disk: {}",
             old.map(|old| old.http_read_view().content),
             root.path().join("a.md").exists()
+        );
+    }
+
+    /// A page's edit of `path`, written "hello" first, to "helloY", which
+    /// the session confirmed and has not written yet: the page and its
+    /// frames.
+    async fn confirmed_unwritten_edit(
+        state: &Arc<AppState>,
+        path: &str,
+    ) -> (DocAttachHandle, UnboundedReceiver<String>) {
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text(path, "hello").unwrap();
+        let (page, mut frames, snapshot) = attach_page(state, path, "w-page").await;
+        let epoch = snapshot["epoch"].as_str().unwrap().to_string();
+        page.push(0, Some(&epoch), vec![update("page", json!([5, [0, "Y"]]))])
+            .unwrap();
+        assert_eq!(
+            (
+                drain(&mut frames)
+                    .iter()
+                    .any(|frame| frame["type"] == "push-ok"),
+                workspace.read_text(path).unwrap(),
+            ),
+            (true, "hello".to_string()),
+            "fixture: {path}'s edit is confirmed and not yet written"
+        );
+        (page, frames)
+    }
+
+    /// A folder's move writes every document session under it first, at any
+    /// depth, so each file the move takes holds the edit its page was told
+    /// was taken. The move route and the file browser's transfer alike.
+    #[tokio::test]
+    async fn a_folder_move_takes_the_confirmed_edits_under_it_with_its_files() {
+        let (_cfg, root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.create_dir("shelf").unwrap();
+        let _pages = [
+            confirmed_unwritten_edit(&state, "notes/a.md").await,
+            confirmed_unwritten_edit(&state, "notes/deep/b.md").await,
+            confirmed_unwritten_edit(&state, "papers/c.md").await,
+        ];
+        let (moved, moved_answer) = http(
+            &state,
+            "POST",
+            "/api/move",
+            r#"{"from":"notes","to":"archive"}"#,
+        )
+        .await;
+        let (transferred, transferred_answer) = http(
+            &state,
+            "POST",
+            "/api/fs/transfer",
+            r#"{"op":"move","sources":["papers"],"dest_dir":"shelf"}"#,
+        )
+        .await;
+        let read = |path: &str| std::fs::read_to_string(root.path().join(path)).ok();
+        assert_eq!(
+            (
+                moved,
+                transferred,
+                read("archive/a.md"),
+                read("archive/deep/b.md"),
+                read("shelf/papers/c.md"),
+            ),
+            (
+                StatusCode::OK,
+                StatusCode::OK,
+                Some("helloY".to_string()),
+                Some("helloY".to_string()),
+                Some("helloY".to_string()),
+            ),
+            "(the move, the transfer, the moved files): {moved_answer} {transferred_answer}"
+        );
+    }
+
+    /// A drawing moved within the flush delay takes its confirmed elements
+    /// with it, as a document does: the move writes the drawing's session
+    /// before its rename.
+    #[tokio::test]
+    async fn a_drawing_moved_within_the_flush_delay_takes_its_confirmed_elements_with_it() {
+        let (_cfg, root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("d.excalidraw", BOARD).unwrap();
+        let mut canvas = state
+            .scene_sessions
+            .attach(&workspace, "d.excalidraw", "w-page")
+            .await
+            .unwrap();
+        let mut frames = canvas.take_frames();
+        canvas.push(vec![element("drawn", 1)], None, None).unwrap();
+        let confirmed = drain(&mut frames)
+            .iter()
+            .any(|frame| frame["type"] == "push-ok");
+        let (moved, answer) = http(
+            &state,
+            "POST",
+            "/api/move",
+            r#"{"from":"d.excalidraw","to":"e.excalidraw"}"#,
+        )
+        .await;
+        let file = std::fs::read_to_string(root.path().join("e.excalidraw")).unwrap_or_default();
+        assert_eq!(
+            (confirmed, moved, file.contains("drawn")),
+            (true, StatusCode::OK, true),
+            "(the push confirmed, the move, the moved file holds the element): {answer} {file}"
+        );
+    }
+
+    /// A move over a session that still holds text its file lacks after the
+    /// move's write of it is refused, and nothing moves: a session in a
+    /// conflict, one whose write fails, and, under a moved folder, one whose
+    /// file a delete took while it held unwritten text (its conflict over
+    /// the removal). The answer is 409 `unwritten_edits`, naming those
+    /// files. A transfer's move is refused whole, a clean file it names
+    /// first included.
+    #[tokio::test]
+    async fn a_move_over_edits_it_cannot_write_is_refused_and_moves_nothing() {
+        let (_cfg, root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.create_dir("shelf").unwrap();
+        workspace.write_text("t.md", "plain").unwrap();
+        workspace.write_text("gone/keep.md", "kept").unwrap();
+
+        let (conflicted, _conflicted_frames) = confirmed_unwritten_edit(&state, "c.md").await;
+        let stat = workspace.stat("c.md").unwrap();
+        conflicted
+            .session()
+            .test_force_conflict("theirs\n".to_string(), &stat);
+
+        let (_unwritable, _unwritable_frames) = confirmed_unwritten_edit(&state, "ro.md").await;
+        let ro = root.path().join("ro.md");
+        let writable = std::fs::metadata(&ro).unwrap().permissions();
+        let mut permissions = writable.clone();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&ro, permissions).unwrap();
+
+        let (removed, _removed_frames) = confirmed_unwritten_edit(&state, "gone/r.md").await;
+        std::fs::remove_file(root.path().join("gone/r.md")).unwrap();
+        let event = WatchEvent::file(
+            WatchKind::Removed,
+            "gone/r.md",
+            WorkspaceGeneration::default(),
+        );
+        state.doc_sessions.reconcile_event(&workspace, event).await;
+        removed.session().test_backdate_pending_removal();
+        state.doc_sessions.reconcile_pending(&workspace).await;
+        assert_eq!(
+            (
+                conflicted.session().http_write_view().conflict_mtime_ns,
+                removed.session().http_write_view().conflict_mtime_ns,
+            ),
+            (Some(stat.mtime_ns), Some(None)),
+            "fixture: c.md's session is in a conflict, gone/r.md's in one over its removal"
+        );
+
+        let mut answers = Vec::new();
+        for (uri, body, kept, absent) in [
+            (
+                "/api/move",
+                r#"{"from":"c.md","to":"c2.md"}"#,
+                vec!["c.md"],
+                vec!["c2.md"],
+            ),
+            (
+                "/api/move",
+                r#"{"from":"ro.md","to":"ro2.md"}"#,
+                vec!["ro.md"],
+                vec!["ro2.md"],
+            ),
+            (
+                "/api/move",
+                r#"{"from":"gone","to":"went"}"#,
+                vec!["gone/keep.md"],
+                vec!["went"],
+            ),
+            (
+                "/api/fs/transfer",
+                r#"{"op":"move","sources":["t.md","c.md","ro.md"],"dest_dir":"shelf"}"#,
+                vec!["t.md", "c.md", "ro.md"],
+                vec!["shelf/t.md", "shelf/c.md", "shelf/ro.md"],
+            ),
+        ] {
+            let (status, answer) = http(&state, "POST", uri, body).await;
+            let stayed = kept.iter().all(|path| root.path().join(path).exists())
+                && absent.iter().all(|path| !root.path().join(path).exists());
+            answers.push((status, answer, stayed));
+        }
+        // A move that went ahead took ro.md away; the answers below say so.
+        if ro.exists() {
+            std::fs::set_permissions(&ro, writable).unwrap();
+        }
+
+        let refused = |error: &str, paths: &[&str]| {
+            (
+                StatusCode::CONFLICT,
+                json!({ "error": error, "code": "unwritten_edits", "paths": paths }),
+                true,
+            )
+        };
+        assert_eq!(
+            answers,
+            vec![
+                refused(
+                    "nothing was moved: c.md holds edits not yet written to its file; move \
+                     again once they are saved or its conflict is resolved",
+                    &["c.md"],
+                ),
+                refused(
+                    "nothing was moved: ro.md holds edits not yet written to its file; move \
+                     again once they are saved or its conflict is resolved",
+                    &["ro.md"],
+                ),
+                refused(
+                    "nothing was moved: gone/r.md holds edits not yet written to its file; \
+                     move again once they are saved or its conflict is resolved",
+                    &["gone/r.md"],
+                ),
+                refused(
+                    "nothing was moved: c.md and ro.md hold edits not yet written to their \
+                     files; move again once they are saved or their conflicts are resolved",
+                    &["c.md", "ro.md"],
+                ),
+            ],
+            "(the answer, its body, nothing moved) of each move"
         );
     }
 
