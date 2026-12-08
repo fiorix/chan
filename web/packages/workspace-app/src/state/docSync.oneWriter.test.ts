@@ -10936,6 +10936,79 @@ describe("a Reload from disk whose own update reaches the editor before its answ
   });
 });
 
+// The session's own changes to the editor while a Reload's request is out
+// (its replace of the editor's text at an attach, its replay of an edit over
+// the text it attached at) are not the person's edits: the answer is
+// adopted all the same. The server is built again while the request is out,
+// so the page's redial meets another object and takes its snapshot.
+describe("a Reload from disk whose redial attaches while its request is out", () => {
+  async function alone(initial: string) {
+    resetLayout([fileTab({ id: "writer", mode: "source", content: initial, saved: initial })]);
+    const authority = new Authority(initial);
+    server = authority;
+    const tab = readTab("writer")!;
+    const session = acquireDocSession(tab)!;
+    const socket = last();
+    const view = mount(tab, session);
+    await micro();
+    authority.attach(socket); await socket.drain();
+    return { authority, session, socket, view };
+  }
+  /// Reload from disk, answered yes, whose request the server, built again
+  /// from the file `restarted` with the disk holding `disk`, takes once the
+  /// page's redial has attached to it.
+  async function reloadAcrossRestart(restarted: string, disk: string) {
+    let fresh: Authority | null = null;
+    vi.spyOn(api, "resolveSessionConflict").mockImplementation(async () => {
+      fresh = new Authority(restarted);
+      fresh.disk = disk;
+      server = fresh;
+      await vi.advanceTimersByTimeAsync(500);
+      const next = last();
+      fresh.attach(next); await next.drain();
+      return fresh.resolveReload();
+    });
+    const notice = vi.spyOn(notifications, "notify");
+    const reloading = forceReloadFromDisk("writer");
+    await micro();
+    if (confirmState.open) resolveConfirm(true);
+    await reloading;
+    await micro();
+    // The host's value sync brings the tab's text to the editor.
+    const view = editors.at(-1)!;
+    if (text(view) !== writer().content) {
+      view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: writer().content }, annotations: externalValue.of(true) });
+    }
+    await micro();
+    await fresh!.settle();
+    return { fresh: fresh!, notApplied: notice.mock.calls.some(([m]) => String(m).includes("was not applied")) };
+  }
+
+  test("the snapshot replaces the editor's text, which is no edit of the person's: the answer is adopted", async () => {
+    const f = await alone("hello");
+    f.authority.lose(f.socket);
+    f.socket.drop();
+    const { fresh, notApplied } = await reloadAcrossRestart("DISK", "DISK");
+
+    expect({ editor: text(f.view), tab: writer().content, epoch: writer().authorityEpoch, notApplied }).toEqual({
+      editor: "DISK", tab: "DISK", epoch: fresh.epoch, notApplied: false,
+    });
+  });
+
+  test("an edit the person gave up, its push lost with the socket, is replayed at the snapshot of the text it was built on, and is no edit since: the answer is adopted and the edit never sent", async () => {
+    const f = await alone("hello\nworld");
+    append(f.view, "Z"); await micro();
+    expect(f.socket.pushes()).toHaveLength(1);
+    f.authority.lose(f.socket);
+    f.socket.drop();
+    const { fresh, notApplied } = await reloadAcrossRestart("hello\nworld", "DISK\nworld");
+
+    expect({ editor: text(f.view), tab: writer().content, server: fresh.text.toString(), taken: fresh.accepted.length, notApplied }).toEqual({
+      editor: "DISK\nworld", tab: "DISK\nworld", server: "DISK\nworld", taken: 0, notApplied: false,
+    });
+  });
+});
+
 describe("what a Reload from disk names for a tab that holds no version of its own", () => {
   /// The writer with Z typed over text it read from the files route, which
   /// named no session's version, meets a session whose text another writer
