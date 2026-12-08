@@ -2963,6 +2963,61 @@ describe("a drawing's pushes while a resolution of its path is out", () => {
       });
     });
   });
+
+  // A Reload answered at the version its own update brought, with no later
+  // writer: the tab takes the answer's scene, and the session's own copy of
+  // the authority's scene gives up the queued push's parts, which the
+  // authority never had. A board bound later in that session, as at a
+  // remount inside its linger, is replayed the session's scene without
+  // them, so nothing the person gave up comes back on it.
+  describe("a plain Reload with a push queued as it was chosen", () => {
+    const held = (el: WireElement) => `${String(el.id)}@${String(el.version)}${el.isDeleted === true ? " deleted" : ""}`;
+
+    /// Stroke `a` on the wire, and stroke `b` and an edit of e1 queued
+    /// behind it, as Reload is chosen; the server takes `a`, then the
+    /// Reload, which deletes it and brings the disk's element.
+    async function queuedThenReloaded() {
+      const said: string[] = [];
+      setNotifyHandler((msg) => said.push(msg));
+      const f = conflictedBoard();
+      f.binding.pending = [elem("a", 2)];
+      f.binding.flushPendingLocal();
+      f.binding.pending = [elem("b", 2), elem("e1", 3)];
+      f.binding.flushPendingLocal();
+      const chosen = await resolutionChosen(f.tab, "reload");
+      f.sock.frame({ type: "push-ok", version: 2, changed: true });
+      f.sock.frame({ type: "update", version: 3, elements: [elem("a", 3, { isDeleted: true }), elem("on-disk", 2)] });
+      const from = f.sock.frames("push").length;
+      return { f, said, chosen, from };
+    }
+
+    test.each([
+      ["a board bound at the answer, then bound again", true],
+      ["no board bound at the answer, then one bound", false],
+    ] as const)("%s: the board is replayed the session's scene without the queued push's parts, and nothing is said or sent", async (_how, boundAtAnswer) => {
+      const { f, said, chosen, from } = await queuedThenReloaded();
+      if (!boundAtAnswer) f.session.unbindCanvas(f.binding);
+      chosen.answer(answered(DISK, 3));
+      await chosen.done;
+      const at = { content: f.tab.content === DISK, version: f.tab.authorityVersion ?? null };
+      let next: FakeBinding;
+      if (boundAtAnswer) {
+        next = rebind(f.session, f.binding);
+      } else {
+        next = new FakeBinding();
+        next.session = f.session;
+        f.session.bindCanvas(next);
+      }
+      next.flushPendingLocal();
+      await flushMicro();
+
+      expect({ said, at, replayed: next.snapshots.map((s) => s.elements.map(held).sort()),
+        sent: f.sock.frames("push").slice(from).length }).toEqual({
+        said: [], at: { content: true, version: 3 },
+        replayed: [["a@3 deleted", "e1@2", "on-disk@2"]], sent: 0,
+      });
+    });
+  });
 });
 
 // The disk file's time a drawing's conflict holds is what Overwrite disk

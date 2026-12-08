@@ -1416,20 +1416,22 @@ export class SceneSession {
   /// it. The appState claim ends (`endAppStateClaim`). The queued push is
   /// dropped: its elements are of the scene the person gave up, and sent
   /// after the Reload they would come back on the server alone, on no board.
-  /// Nothing held for the resolution's request is offered again when it
-  /// settles. The versions and the appState the board offered are forgotten
-  /// (`noteOffer`), and so is the conflict this session heard, which the
-  /// Reload ended. A push on the wire is the authority's to answer.
+  /// Its parts come back out of the session's own copy of the authority's
+  /// scene, which the authority never had: a board bound later in this
+  /// session is replayed that copy, and would get them back. Nothing held for
+  /// the resolution's request is offered again when it settles. The versions
+  /// and the appState the board offered are forgotten (`noteOffer`), and so
+  /// is the conflict this session heard, which the Reload ended. A push on
+  /// the wire is the authority's to answer.
   ///
   /// Mostly the tab's buffer is the answer's and its board is seeded again
   /// from it, which drops what the board held, and the server holds nothing
   /// unwritten of the disk's scene, whatever an update of the Reload said
   /// before its answer. With `keepsScene` the session has heard another
   /// writer's change past the answer, and the tab keeps the scene the session
-  /// heard instead of the answer's older one: the shadow gives up the queued
-  /// push's parts, a bound board takes that scene in place of its own, and
-  /// the server's dirty state stays as the frames said it, the later change
-  /// unwritten until its flush.
+  /// heard instead of the answer's older one: a bound board takes that scene
+  /// in place of its own, and the server's dirty state stays as the frames
+  /// said it, the later change unwritten until its flush.
   tookDisk(keepsScene = false): void {
     this.endAppStateClaim();
     this.heldForResolution = false;
@@ -1437,8 +1439,8 @@ export class SceneSession {
     this.offeredAppState = null;
     this.shadowConflicted = false;
     this.conflictDiskMtimeNs = undefined;
-    if (keepsScene) this.unshadowQueued();
-    else this.serverDirty = false;
+    this.unshadowQueued();
+    if (!keepsScene) this.serverDirty = false;
     if (this.queued !== null) {
       this.queued = null;
       if (!this.pushInFlight) this.clearPushInFlight("settled");
