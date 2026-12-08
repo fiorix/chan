@@ -4738,9 +4738,10 @@ function draftFileStays(tab: Tab): boolean {
 
 /// Whether a draft's tab holds text that is not a new draft's: some text
 /// other than the seed chan-server writes into a new draft, which a close
-/// discards with nothing asked.
+/// discards with nothing asked. Whitespace is text, as it is for the close
+/// that discards an empty file: spaces and line ends are what the tab holds.
 function holdsDraftText(t: FileTab): boolean {
-  return t.content.trim().length > 0 && t.content !== NEW_DRAFT_SEED && t.content !== NEW_DIAGRAM_SEED;
+  return t.content.length > 0 && t.content !== NEW_DRAFT_SEED && t.content !== NEW_DIAGRAM_SEED;
 }
 
 /// Whether the close of a tab whose draft is gone goes on. The draft was the

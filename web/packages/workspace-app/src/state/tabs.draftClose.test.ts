@@ -539,7 +539,20 @@ describe("the close of a draft that is gone", () => {
       discarded: routes.discard.mock.calls.length }).toEqual({ asked: null, open: false, dialog: false, discarded: 0 });
   });
 
-  test.each([["no text", ""], ["only blank lines", "\n\n"]])("a draft whose tab is marked missing, holding %s: it closes with nothing asked", async (_what, content) => {
+  test("a draft whose tab is marked missing, holding no text: it closes with nothing asked", async () => {
+    draftRoutes();
+    resetLayout([fileTab({ id: GONE_TAB, path: DRAFT_PATH, content: "", saved: "",
+      fileMissing: { path: DRAFT_PATH, fragment: null } })], { id: PANE_ID });
+    const { close, asked } = await closing();
+    if (confirmState.open) resolveConfirm(false);
+    await close;
+
+    expect({ asked, open: liveTab(GONE_TAB) !== undefined }).toEqual({ asked: null, open: false });
+  });
+
+  // Whitespace is text, as it is for the close that discards an empty file:
+  // a tab that holds only line ends or spaces holds the only copy of them.
+  test.each([["only blank lines", "\n\n"], ["only spaces", "   "], ["a line end", "\n"]])("a draft whose tab is marked missing, holding %s: the close asks, and Keep editing keeps them", async (_what, content) => {
     draftRoutes();
     resetLayout([fileTab({ id: GONE_TAB, path: DRAFT_PATH, content, saved: content,
       fileMissing: { path: DRAFT_PATH, fragment: null } })], { id: PANE_ID });
@@ -547,7 +560,10 @@ describe("the close of a draft that is gone", () => {
     if (confirmState.open) resolveConfirm(false);
     await close;
 
-    expect({ asked, open: liveTab(GONE_TAB) !== undefined }).toEqual({ asked: null, open: false });
+    const t = liveTab(GONE_TAB);
+    expect({ asked, kept: t?.content ?? null, missing: t ? t.fileMissing !== null : null }).toEqual({
+      asked: question("saved text", "draft.md"), kept: content, missing: true,
+    });
   });
 
   // The close saves a document's unsaved text before it inspects the draft.
