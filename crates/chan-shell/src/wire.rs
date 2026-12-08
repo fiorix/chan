@@ -665,7 +665,8 @@ pub enum PaneOp {
         other_pane_id: String,
     },
     /// Close one tab: `tab_id` in `pane_id` (each defaults to the active
-    /// tab / pane). `force` closes past a dirty file / live terminal.
+    /// tab / pane). `force` closes past unsaved or only-copy text and a live
+    /// terminal.
     CloseTab {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pane_id: Option<String>,

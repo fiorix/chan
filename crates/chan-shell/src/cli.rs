@@ -831,7 +831,7 @@ pub enum PaneAction {
     Close {
         /// The pane id to close (default: the active pane).
         pane_id: Option<String>,
-        /// Close past dirty files / live terminals.
+        /// Close past unsaved or only-copy text and live terminals.
         #[arg(long)]
         force: bool,
     },
@@ -843,7 +843,7 @@ pub enum PaneAction {
         /// The tab id to close (default: the pane's active tab).
         #[arg(long = "tab")]
         tab: Option<String>,
-        /// Close past a dirty file / live terminal.
+        /// Close past unsaved or only-copy text or a live terminal.
         #[arg(long)]
         force: bool,
     },
@@ -853,13 +853,13 @@ pub enum PaneAction {
         /// The pane id to close (default: the active pane).
         #[arg(long = "pane")]
         pane: Option<String>,
-        /// Close past dirty files / live terminals.
+        /// Close past unsaved or only-copy text and live terminals.
         #[arg(long)]
         force: bool,
     },
     /// Close every tab in every pane.
     CloseAll {
-        /// Close past dirty files / live terminals.
+        /// Close past unsaved or only-copy text and live terminals.
         #[arg(long)]
         force: bool,
     },
@@ -1956,8 +1956,8 @@ fn pane_target(
 /// control socket (the server pushes a `pane_query` / `pane_exec` to the SPA,
 /// which replies). Bare = the layout report; a subcommand = a mutation. The
 /// target is the caller's own window or `--tab-name`. Markdown by default;
-/// `--json [--pretty]` for machine output. A close blocked by a dirty file /
-/// live terminal (without `--force`) exits non-zero.
+/// `--json [--pretty]` for machine output. A close blocked by an unsaved or
+/// only-copy file tab or a live terminal (without `--force`) exits non-zero.
 async fn cmd_pane(
     window: Option<String>,
     tab_name: Option<String>,
@@ -2010,9 +2010,10 @@ async fn cmd_pane(
     } else {
         print!("{}", render_pane_exec_markdown(&raw)?);
     }
-    // An exec that was blocked (a dirty file / live terminal without --force)
-    // completed the round-trip but did not fully apply; surface it as a
-    // non-zero exit so scripts can react. The detail is already on stdout.
+    // An exec that was blocked (an unsaved or only-copy file tab, or a live
+    // terminal, without --force) completed the round-trip but did not fully
+    // apply; surface it as a non-zero exit so scripts can react. The detail
+    // is already on stdout.
     if !is_query {
         let value: serde_json::Value =
             serde_json::from_str(&raw).context("parsing pane exec reply")?;
@@ -2025,8 +2026,9 @@ async fn cmd_pane(
 
 /// Render a `cs pane <exec>` result. Shape (the SPA builds it):
 /// `{ ok, summary, blocked: [{ tab, reason }] }`. Prints the summary, then a
-/// `blocked:` list when a close hit a dirty file / live terminal. Falls back
-/// to a bare `ok` / `blocked` line if the SPA omitted a summary.
+/// `blocked:` list when a close hit an unsaved or only-copy file tab or a
+/// live terminal. Falls back to a bare `ok` / `blocked` line if the SPA
+/// omitted a summary.
 fn render_pane_exec_markdown(raw: &str) -> Result<String> {
     let value: serde_json::Value = serde_json::from_str(raw).context("parsing pane exec JSON")?;
     let ok = value.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);

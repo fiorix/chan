@@ -543,10 +543,11 @@ CAUTIONS:
   Every call blocks on the exact target window's reply and gives up
   after 5s with "no reply from the window (is it open in a browser?)" --
   which is what a window whose browser tab was closed looks like.
-  A close blocked by an unsaved file or a live terminal still
-  prints its summary and the blocked tabs, then exits non-zero.
-  `--force` closes past unsaved edits and live terminals; no UI
-  confirm dialog is raised on either path.
+  A close blocked by an unsaved file, a tab that may hold the only
+  copy of a missing file's or a gone draft's text, or a live terminal
+  still prints its summary and the blocked tabs, then exits non-zero.
+  `--force` closes past all three; no UI confirm dialog is raised on
+  either path.
 
 CAVEATS:
   With no --window, $CHAN_WINDOW_ID, or `--tab-name` the command

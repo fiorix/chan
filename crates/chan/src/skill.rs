@@ -1117,6 +1117,54 @@ mod tests {
         );
     }
 
+    /// An unforced pane close is blocked by every tab the page will not
+    /// drop unasked: a file with unsaved text, a tab that may hold the only
+    /// copy of a missing file's or a gone draft's text, and a live
+    /// terminal. The `cs pane` help names all three, and so does the
+    /// `--force` of each close command.
+    #[test]
+    fn pane_help_names_every_close_blocker() {
+        fn normalized(text: &str) -> String {
+            text.split_whitespace().collect::<Vec<_>>().join(" ")
+        }
+        let mut problems = Vec::new();
+        let page = normalized(&render_topic("cs-pane").unwrap());
+        for blocker in [
+            "an unsaved file",
+            "the only copy of a missing file's or a gone draft's text",
+            "a live terminal",
+        ] {
+            if !page.contains(blocker) {
+                problems.push(format!("cs pane: does not name {blocker:?}"));
+            }
+        }
+        let pane = Root::Cs
+            .command()
+            .find_subcommand("pane")
+            .expect("cs pane")
+            .clone();
+        for close in pane.get_subcommands() {
+            for force in close.get_arguments().filter(|arg| arg.get_id() == "force") {
+                let help = normalized(
+                    &force
+                        .get_help()
+                        .map(ToString::to_string)
+                        .unwrap_or_default(),
+                );
+                if !["unsaved", "only-copy", "live terminal"]
+                    .iter()
+                    .all(|blocker| help.contains(blocker))
+                {
+                    problems.push(format!(
+                        "cs pane {} --force: {help:?} does not name every blocker",
+                        close.get_name()
+                    ));
+                }
+            }
+        }
+        assert!(problems.is_empty(), "{}", problems.join("\n"));
+    }
+
     /// A command's `about` is one row of its parent's command list, so it
     /// has to be a single short line. clap derives it from the doc
     /// comment's first PARAGRAPH, not its first line, which is why a
