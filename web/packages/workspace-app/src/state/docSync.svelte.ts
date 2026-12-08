@@ -97,6 +97,8 @@ import {
   endCreateOnly,
   endUnsavedMark,
   clearFirstAttachConflict,
+  isAtOrUnder,
+  leavesByOwnMove,
   markTabFileMissing,
   noteSavedStat,
   registerLiveSessionKind,
@@ -786,6 +788,15 @@ export class DocSession {
   /// past the bound its snapshot is judged as any other.
   private noFileTimer: ReturnType<typeof setTimeout> | null = null;
   private noFileWaited = false;
+  /// The server said this session's file went while a move this page asked
+  /// for was taking the path away (`leavesByOwnMove`): the word of that
+  /// move's own rename, which chan-server says before it answers the move.
+  /// The file is where the move put it and the answer takes the tab there, so
+  /// nothing is marked and nothing the tab names is dropped. Nothing more is
+  /// sent here either, where a push would be refused, and a move that ends
+  /// with the tab still at this path has the server asked again
+  /// (`ownMoveEnded`).
+  private removedHeld = false;
 
   private cursors = new Map<number, PeerCursor>();
   private cursorTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1798,7 +1809,7 @@ export class DocSession {
     if (!this.view || !this.collabInstalled) return;
     if (this.awaitingInitialSnapshot || this.firstAttachChoice) return;
     // The session said its file went: nothing more is sent into it.
-    if (this.removedTimer !== null) return;
+    if (this.removedTimer !== null || this.removedHeld) return;
     // A resolution's request for this path is on its way to the server.
     if (resolutionsOut.has(this.path)) return;
     // A degraded or off session has no socket the server answered, or has
@@ -2286,6 +2297,10 @@ export class DocSession {
     this.clearRemovedTimer();
     // The `removed` a wait was for has come: the bound says nothing more.
     this.endNoFileWait();
+    if (leavesByOwnMove(this.path)) {
+      this.removedHeld = true;
+      return;
+    }
     this.forgetFileTokens();
     markTabFileMissing(this.tabId);
   }
@@ -2293,6 +2308,19 @@ export class DocSession {
   private clearRemovedTimer(): void {
     if (this.removedTimer !== null) clearTimeout(this.removedTimer);
     this.removedTimer = null;
+  }
+
+  /// A move of this page's that was taking this session's path away has
+  /// ended and left the tab here: refused, failed, or answered where the page
+  /// could not hear it. A word that the file went, held meanwhile
+  /// (`removedHeld`), was of a moment that has passed, so the session asks
+  /// again, for a snapshot: a session whose file did go says so once more,
+  /// and the tab is then missing its file; one a failed rename left as it was
+  /// answers as before the move, and takes the edits it refused meanwhile.
+  ownMoveEnded(): void {
+    if (!this.removedHeld) return;
+    this.removedHeld = false;
+    if (this.ownsSaves()) this.hardResync();
   }
 
   /// Wait for the `removed` a server object that names no file time says
@@ -3563,6 +3591,9 @@ registerLiveSessionKind({
   },
   resolving(path: string, out: boolean) {
     resolutionOutAt(path, out);
+  },
+  ownMoveEnded(source: string) {
+    for (const session of [...registry.values()]) if (isAtOrUnder(session.path, source)) session.ownMoveEnded();
   },
   // True in every state of a session that has not stopped for good,
   // whatever its socket's state.

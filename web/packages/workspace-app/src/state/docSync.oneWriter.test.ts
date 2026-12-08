@@ -29,9 +29,9 @@ import {
   isDocSyncEligible, releaseDocSession, resetDocSyncForTests, type DocSession,
 } from "./docSync.svelte";
 import {
-  activeLayout, cancelMissingFileCheck, cancelPaneMode, clearRecentlyClosedTabsForTest, closeTab, commitPaneMode, conflictDialog,
+  activeLayout, cancelMissingFileCheck, cancelPaneMode, clearRecentlyClosedTabsForTest, clearTabError, closeTab, commitPaneMode, conflictDialog,
   dismissConflict, DOC_SAVE_SENTENCES, enterPaneMode, forceReloadFromDisk, isDirty, isDocSavePaused, isDocUnflushed,
-  liveFileTabById, overwriteConflictedTab, overwriteDiskConflict, refreshTabFromDisk, registerPendingEditFlush,
+  liveFileTabById, overwriteConflictedTab, overwriteDiskConflict, ownMoveIsOut, refreshTabFromDisk, registerPendingEditFlush,
   reconcileLayout, rekeyTabsForRename, reloadConflictedTab, reloadTabFromDisk, reorderTab, saveMissingTabHere, saveTab,
   scheduleAutosave, scheduleMissingFileCheck, serializeLayout, type FileTab, type SerLeaf, type Tab,
 } from "./tabs.svelte";
@@ -149,6 +149,10 @@ class Authority {
   /// name `removed`. `false` is the server before that rule, which took the
   /// push as text its file lacks.
   refusesRemoved = true;
+  /// A move has written this session and marked it as leaving its path
+  /// (chan-server's `write_for_move`): from here to the end of the move's
+  /// rename it takes no push, each refused as `removed`.
+  leaving = false;
   /// The file's time, which every write of the file moves: the token a
   /// write over the files route names and the disk path compares.
   mtimeNs = "1000000000";
@@ -282,7 +286,7 @@ class Authority {
     // A session that let its file go takes no push, whatever version it
     // names (chan-server's `PushError::Removed`, checked before the version):
     // the error, then the socket's close, which a test makes with `drop`.
-    if (this.gone && this.refusesRemoved) {
+    if ((this.gone || this.leaving) && this.refusesRemoved) {
       this.refused.push(push);
       socket.inbound.push({ type: "error", reason: "removed",
         message: "the file is gone; the edit was not applied, and none is until the file is back" });
@@ -317,6 +321,25 @@ class Authority {
     this.lastFlushError = null;
     this.disk = this.text.toString();
     this.broadcast({ type: "flush", dirty: false, mtime_ns: this.touch(), size: this.disk.length });
+  }
+  /// A move of the file begins: the server writes what this session holds,
+  /// says so with a flush, and marks the session as leaving. It says nothing
+  /// of the mark.
+  moveWrites() {
+    this.flush();
+    this.leaving = true;
+  }
+  /// The move's rename is done: the session lets its file go and says
+  /// `removed` to every attachment, before the move's own answer goes out.
+  moveRenamed() {
+    this.leaving = false;
+    this.gone = true;
+    this.broadcast({ type: "removed" });
+  }
+  /// The move's rename failed: the session is as it was before the move, and
+  /// says nothing.
+  moveFailed() {
+    this.leaving = false;
   }
   /// The server closes the session (`close_sessions` in
   /// doc_sessions/mod.rs, which a workspace-mode reset reaches through
@@ -10395,6 +10418,239 @@ describe("a rename that takes a tab from a session holding text the server has n
     releaseDocSession("writer", { immediate: true });
 
     expect(reads()).toEqual({ path: "notes/a.md", tab: "helloY", unsaved: false, mark: false, line: null });
+  });
+});
+
+describe("a move this page asked for, whose server says removed at the path the file leaves before the move is answered", () => {
+  const FROM = "notes/a.md";
+  const TO = "notes/b.md";
+  /// What the file browser does at a move's answer: its tabs follow the file,
+  /// and the move is no longer on its way.
+  function moveAnswered() {
+    for (const view of editors.splice(0)) view.destroy();
+    rekeyTabsForRename(FROM, TO);
+    for (const id of ["writer", "observer"]) clearTabError(id);
+    ownMoveIsOut([FROM], false);
+  }
+  /// The writer at its new path, taken by a session whose server object was
+  /// built from the file the move put there, which holds `moved`.
+  async function takenAt(moved: string) {
+    const tab = readTab("writer")!;
+    const authority = new Authority(moved);
+    server = authority;
+    const session = acquireDocSession(tab)!;
+    const socket = last();
+    const view = mount(tab, session);
+    await micro();
+    authority.attach(socket); await socket.drain();
+    await authority.settle();
+    return { authority, session, socket, view };
+  }
+  const reads = (id = "writer") => {
+    const t = readTab(id)!;
+    return { path: t.path, tab: t.content, missing: t.fileMissing !== null, unsaved: isDirty(t), mark: t.unresolvedLiveSave === true,
+      line: t.saveError ?? null, token: t.savedMtimeNs ?? null };
+  };
+
+  test("the removed reaches a clean tab first: the tab is not missing its file and keeps what it names, and at the answer the session at the new path takes it with nothing asked or sent", async () => {
+    const f = await setup();
+    ownMoveIsOut([FROM], true);
+    f.authority.moveWrites();
+    f.authority.moveRenamed();
+    await f.socket.drain(); await f.observerSocket.drain();
+    await vi.advanceTimersByTimeAsync(DOC_FLUSH_TIMEOUT_MS + 1);
+    const during = { writer: reads(), observer: reads("observer"), version: writer().authorityVersion ?? null,
+      redials: sockets.length - 2 };
+    moveAnswered();
+    const next = await takenAt("hello");
+
+    expect({ during, after: reads(), out: { editor: text(next.view), asks: next.session.firstAttachChoicePending(),
+      pushes: next.socket.pushes().length, state: writer().doc?.state } }).toEqual({
+      during: {
+        writer: { path: FROM, tab: "hello", missing: false, unsaved: false, mark: false, line: null, token: "1000000000" },
+        observer: { path: FROM, tab: "hello", missing: false, unsaved: false, mark: false, line: null, token: "1000000000" },
+        version: 0, redials: 0,
+      },
+      after: { path: TO, tab: "hello", missing: false, unsaved: false, mark: false, line: null, token: "1000000000" },
+      out: { editor: "hello", asks: false, pushes: 0, state: "attached" },
+    });
+  });
+
+  test("text the server took before the move's write goes with the file: the removed marks nothing, and the tab reads saved at its new path", async () => {
+    const f = await setup();
+    await confirmed(f, "Y");
+    ownMoveIsOut([FROM], true);
+    f.authority.moveWrites();
+    f.authority.moveRenamed();
+    await f.socket.drain(); await f.observerSocket.drain();
+    const during = reads();
+    moveAnswered();
+    const renamed = reads();
+    const next = await takenAt("helloY");
+
+    expect({ during: { missing: during.missing, unsaved: during.unsaved, mark: during.mark, tab: during.tab },
+      renamed: { path: renamed.path, missing: renamed.missing, unsaved: renamed.unsaved, mark: renamed.mark, line: renamed.line },
+      after: { ...reads(), editor: text(next.view), asks: next.session.firstAttachChoicePending(), pushes: next.socket.pushes().length } }).toEqual({
+      during: { missing: false, unsaved: false, mark: false, tab: "helloY" },
+      renamed: { path: TO, missing: false, unsaved: false, mark: false, line: null },
+      after: { path: TO, tab: "helloY", missing: false, unsaved: false, mark: false, line: null, token: next.authority.mtimeNs,
+        editor: "helloY", asks: false, pushes: 0 },
+    });
+  });
+
+  test("Z typed while the move is on its way, its push read after the move's write and refused as removed: Z stays the tab's, the tab is not missing its file, and the session at the new path sends Z once", async () => {
+    const f = await setup();
+    ownMoveIsOut([FROM], true);
+    f.authority.moveWrites();
+    append(f.view, "Z"); await micro();
+    f.authority.process(f.socket);
+    await f.socket.drain();
+    f.socket.drop();
+    f.authority.moveRenamed();
+    await f.observerSocket.drain();
+    await vi.advanceTimersByTimeAsync(DOC_FLUSH_TIMEOUT_MS + 1);
+    const during = { ...reads(), editor: text(f.view), refused: f.authority.refused.length, pushUnanswered: writer().unresolvedLivePush === true,
+      redials: sockets.length - 2 };
+    moveAnswered();
+    const next = await takenAt("hello");
+    await vi.advanceTimersByTimeAsync(SETTLE_MS);
+
+    expect({ during, after: { ...reads(), token: null }, out: { editor: text(next.view), asks: next.session.firstAttachChoicePending(),
+      pushes: next.socket.pushes().length, taken: next.authority.accepted.length, server: next.authority.text.toString(),
+      disk: next.authority.disk, writes } }).toEqual({
+      during: { path: FROM, tab: "helloZ", missing: false, unsaved: true, mark: false, line: null, token: "1000000000",
+        editor: "helloZ", refused: 1, pushUnanswered: false, redials: 0 },
+      after: { path: TO, tab: "helloZ", missing: false, unsaved: false, mark: false, line: null, token: null },
+      out: { editor: "helloZ", asks: false, pushes: 1, taken: 1, server: "helloZ", disk: "helloZ", writes: [] },
+    });
+  });
+
+  test("Z typed after the removed was heard is not sent to the session that said it, and the session at the new path sends it once", async () => {
+    const f = await setup();
+    ownMoveIsOut([FROM], true);
+    f.authority.moveWrites();
+    f.authority.moveRenamed();
+    await f.socket.drain(); await f.observerSocket.drain();
+    append(f.view, "Z"); await micro();
+    await vi.advanceTimersByTimeAsync(SETTLE_MS);
+    const during = { ...reads(), sent: f.socket.pushes().length, redials: sockets.length - 2 };
+    moveAnswered();
+    const next = await takenAt("hello");
+    await vi.advanceTimersByTimeAsync(SETTLE_MS);
+
+    expect({ during, after: { ...reads(), token: null }, out: { asks: next.session.firstAttachChoicePending(),
+      pushes: next.socket.pushes().length, taken: next.authority.accepted.length, server: next.authority.text.toString() } }).toEqual({
+      during: { path: FROM, tab: "helloZ", missing: false, unsaved: true, mark: false, line: null, token: "1000000000", sent: 0, redials: 0 },
+      after: { path: TO, tab: "helloZ", missing: false, unsaved: false, mark: false, line: null, token: null },
+      out: { asks: false, pushes: 1, taken: 1, server: "helloZ" },
+    });
+  });
+
+  // The rename failed after the move's write: the server's session is as it
+  // was, and said nothing but the refusal of the push it read meanwhile.
+  test("a push refused as removed by a move whose rename then failed: at the move's failure the session takes a snapshot and sends the edit to the session it was refused by, once", async () => {
+    const f = await setup();
+    ownMoveIsOut([FROM], true);
+    f.authority.moveWrites();
+    append(f.view, "Z"); await micro();
+    f.authority.process(f.socket);
+    await f.socket.drain();
+    f.socket.drop();
+    f.authority.moveFailed();
+    const during = { ...reads(), redials: sockets.length - 2 };
+    ownMoveIsOut([FROM], false);
+    await micro();
+    const redial = last();
+    const asked = { another: redial !== f.socket && redial !== f.observerSocket, resumes: redial.query("version") };
+    f.authority.attach(redial); await redial.drain();
+    await f.authority.settle();
+    await vi.advanceTimersByTimeAsync(SETTLE_MS);
+
+    expect({ during, asked, after: reads(), out: { editor: text(f.view), taken: f.authority.accepted.length,
+      server: f.authority.text.toString(), disk: f.authority.disk, state: writer().doc?.state, writes } }).toEqual({
+      during: { path: FROM, tab: "helloZ", missing: false, unsaved: true, mark: false, line: null, token: "1000000000", redials: 0 },
+      asked: { another: true, resumes: null },
+      after: { path: FROM, tab: "helloZ", missing: false, unsaved: false, mark: false, line: null, token: f.authority.mtimeNs },
+      out: { editor: "helloZ", taken: 1, server: "helloZ", disk: "helloZ", state: "attached", writes: [] },
+    });
+  });
+
+  // The file moved and the page never heard the move's answer: the tab did
+  // not follow, so the word that its file went stands.
+  test("the removed heard, then the move ends with no answer the page could follow: the session asks the server again, and the tab is missing its file with its text", async () => {
+    const f = await setup();
+    append(f.view, "Z"); await micro();
+    ownMoveIsOut([FROM], true);
+    f.authority.moveWrites();
+    f.authority.process(f.socket);
+    await f.socket.drain();
+    f.socket.drop();
+    f.authority.moveRenamed();
+    await f.observerSocket.drain();
+    const during = { writer: reads().missing, observer: reads("observer").missing };
+    ownMoveIsOut([FROM], false);
+    await micro();
+    // Each session's answer is the text the server's session let go, then
+    // `removed`. The writer's editor still carries Z, and the push it sends
+    // at the snapshot is refused as the first was.
+    for (const socket of sockets.slice(2)) {
+      f.authority.attach(socket); await socket.drain();
+      while (socket.outbound.length) f.authority.process(socket);
+      await socket.drain();
+    }
+    for (const id of ["writer", "observer"]) if (readTab(id)!.fileMissing !== null) releaseDocSession(id, { immediate: true });
+    await vi.advanceTimersByTimeAsync(DOC_FLUSH_TIMEOUT_MS + SETTLE_MS);
+
+    expect({ during, redials: sockets.length - 2, asked: sockets.slice(2).map(socket => socket.query("version")),
+      writer: { ...reads(), token: null }, observer: reads("observer").missing, pushUnanswered: writer().unresolvedLivePush === true,
+      taken: f.authority.accepted.length, writes }).toEqual({
+      during: { writer: false, observer: false }, redials: 2, asked: [null, null],
+      writer: { path: FROM, tab: "helloZ", missing: true, unsaved: true, mark: false, line: null, token: null },
+      observer: true, pushUnanswered: false, taken: 0, writes: [],
+    });
+  });
+
+  // A guard: the server refused the move (409 `unwritten_edits`) and marked
+  // nothing, so no session heard of it.
+  test("a move the server refused leaves the tab as it was: its session goes on, and what is typed is sent to it", async () => {
+    const f = await setup();
+    ownMoveIsOut([FROM], true);
+    append(f.view, "Z"); await micro();
+    ownMoveIsOut([FROM], false);
+    await f.authority.settle();
+
+    expect({ ...reads(), redials: sockets.length - 2, taken: f.authority.accepted.length, server: f.authority.text.toString(),
+      state: writer().doc?.state }).toEqual({
+      path: FROM, tab: "helloZ", missing: false, unsaved: false, mark: false, line: null, token: f.authority.mtimeNs,
+      redials: 0, taken: 1, server: "helloZ", state: "attached",
+    });
+  });
+
+  // The tab's dial is answered only once the move has let go of the path,
+  // where no session and no file are left.
+  test.each([
+    ["the move is answered", true],
+    ["the move ends with no answer the page could follow", false],
+  ])("an attach refused for good while the move is on its way asks the files route nothing until %s", async (_how, answered) => {
+    resetLayout([fileTab({ id: "writer", mode: "source", content: "hello", saved: "hello", savedMtimeNs: "1000000000" })]);
+    const read = vi.spyOn(api, "read").mockRejectedValue(new ApiError(404, "not found: notes/a.md"));
+    const session = acquireDocSession(writer())!;
+    const socket = last();
+    mount(writer(), session);
+    await micro();
+    ownMoveIsOut([FROM], true);
+    socket.open();
+    socket.inbound.push({ type: "hello" }, { type: "error", reason: "attach-failed", message: "not found" });
+    await socket.drain();
+    await vi.advanceTimersByTimeAsync(SETTLE_MS);
+    const during = { missing: reads().missing, asked: read.mock.calls.length };
+    if (answered) moveAnswered();
+    else ownMoveIsOut([FROM], false);
+    await vi.advanceTimersByTimeAsync(SETTLE_MS);
+
+    expect({ during, path: writer().path, missing: reads().missing, asked: read.mock.calls.map(call => call[0]) }).toEqual({
+      during: { missing: false, asked: 0 }, path: answered ? TO : FROM, missing: !answered, asked: answered ? [] : [FROM],
+    });
   });
 });
 

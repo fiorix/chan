@@ -8,16 +8,24 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { api } from "../api/client";
 import { ApiError } from "../api/errors";
-import type { MoveResponse } from "../api/types";
+import type { MoveResponse, TransferResponse } from "../api/types";
 import { fileTab, readTab, resetLayout } from "../__tests__/tabs";
 import { dismissStatus, fileOps, setTransientStatus, ui } from "./store.svelte";
-import { registerLiveSessionKind } from "./tabs.svelte";
+import { leavesByOwnMove, ownMoveIsOut, registerLiveSessionKind } from "./tabs.svelte";
 
 /// Every release of a tab's live session, as the session kinds are told.
 const releases: { tabId: string; leavingPath: boolean }[] = [];
+/// What the session kinds are told of a move, in order: a tab's session
+/// released, and a move of this page's ended, with whether its source still
+/// read as leaving at that moment.
+const told: string[] = [];
 registerLiveSessionKind({
   save: async () => "classic",
-  release: (tabId, _immediate, leavingPath) => { releases.push({ tabId, leavingPath: leavingPath === true }); },
+  release: (tabId, _immediate, leavingPath) => {
+    releases.push({ tabId, leavingPath: leavingPath === true });
+    told.push(`released ${tabId}`);
+  },
+  ownMoveEnded: (source) => { told.push(`ended ${source}${leavesByOwnMove(source) ? ", still leaving" : ""}`); },
   savePaused: () => false,
   unflushed: () => false,
   fallbackSaved: () => {},
@@ -33,6 +41,7 @@ beforeEach(() => {
   vi.useFakeTimers();
   vi.spyOn(api, "list").mockResolvedValue([]);
   releases.length = 0;
+  told.length = 0;
 });
 
 afterEach(() => {
@@ -113,6 +122,69 @@ describe("a move the server refuses over edits not yet written", () => {
     await fileOps.moveTo("a.md", "b.md");
 
     expect({ path: readTab("doc")?.path, releases }).toEqual({ path: "b.md", releases: [{ tabId: "doc", leavingPath: true }] });
+  });
+});
+
+describe("a move's sources are leaving by this page's own move while its request is out", () => {
+  const open = () => resetLayout([fileTab({ id: "doc", path: "notes/a.md", content: "hello", saved: "hello" })]);
+  /// A rename of the file, and a move of its folder into another: the
+  /// request held until `answer` or `fail` ends it.
+  const MOVES = [
+    ["a rename of the file", "notes/a.md", "notes/b.md", () => {
+      let answer: (response: MoveResponse) => void = () => {};
+      let fail: (reason: Error) => void = () => {};
+      vi.spyOn(api, "move").mockReturnValue(new Promise((resolve, reject) => { answer = resolve; fail = reject; }));
+      const done = fileOps.moveTo("notes/a.md", "notes/b.md");
+      return { done, answer: () => answer(moved({ renamed: [["notes/a.md", "notes/b.md"]] })), fail: (e: Error) => fail(e) };
+    }],
+    ["a move of its folder", "notes", "docs/notes/a.md", () => {
+      let answer: (response: TransferResponse) => void = () => {};
+      let fail: (reason: Error) => void = () => {};
+      vi.spyOn(api, "fsTransfer").mockReturnValue(new Promise((resolve, reject) => { answer = resolve; fail = reject; }));
+      const done = fileOps.moveManyTo(["notes"], "docs");
+      return { done, answer: () => answer({ moved: [{ from: "notes", to: "docs/notes" }], skipped: [], conflicts: [] }),
+        fail: (e: Error) => fail(e) };
+    }],
+  ] as const;
+
+  test.each(MOVES)("%s: from the request to the tabs' following of its answer, and the session kinds hear the move's end after the tab left", async (_what, source, landed, send) => {
+    open();
+    const before = leavesByOwnMove("notes/a.md");
+    const move = send();
+    await vi.advanceTimersByTimeAsync(0);
+    const during = { tab: leavesByOwnMove("notes/a.md"), source: leavesByOwnMove(source), other: leavesByOwnMove("notesx/a.md"), told: [...told] };
+    move.answer();
+    await move.done;
+
+    expect({ before, during, after: leavesByOwnMove("notes/a.md"), path: readTab("doc")?.path, told }).toEqual({
+      before: false, during: { tab: true, source: true, other: false, told: [] }, after: false, path: landed,
+      told: ["released doc", `ended ${source}`],
+    });
+  });
+
+  test.each(MOVES)("%s the server refused or that failed: until that is heard, and the session kinds hear the move's end with the tab where it was", async (_what, source, _landed, send) => {
+    open();
+    const move = send();
+    await vi.advanceTimersByTimeAsync(0);
+    const during = leavesByOwnMove("notes/a.md");
+    move.fail(new Error("permission denied"));
+    await move.done;
+
+    expect({ during, after: leavesByOwnMove("notes/a.md"), path: readTab("doc")?.path, told }).toEqual({
+      during: true, after: false, path: "notes/a.md", told: [`ended ${source}`],
+    });
+  });
+
+  test("two moves of one source out at once: the source leaves until the last has ended, and the session kinds hear the end then", () => {
+    ownMoveIsOut(["notes/a.md"], true);
+    ownMoveIsOut(["notes/a.md"], true);
+    ownMoveIsOut(["notes/a.md"], false);
+    const afterFirst = { leaving: leavesByOwnMove("notes/a.md"), told: [...told] };
+    ownMoveIsOut(["notes/a.md"], false);
+
+    expect({ afterFirst, leaving: leavesByOwnMove("notes/a.md"), told }).toEqual({
+      afterFirst: { leaving: true, told: [] }, leaving: false, told: ["ended notes/a.md"],
+    });
   });
 });
 

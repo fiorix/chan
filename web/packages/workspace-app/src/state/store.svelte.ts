@@ -192,6 +192,7 @@ import {
   flagExternalChange,
   followPromotedDraft,
   hasWorkspaceDraftTab,
+  ownMoveIsOut,
   refreshTabFromDisk,
   type RefreshEnd,
   rekeyTabsForRename,
@@ -7000,6 +7001,11 @@ async function performMove(
   // this rename while the move is in flight (see `movingPaths`).
   movingPaths.add(path);
   movingPaths.add(target);
+  // The server's session at the path the file leaves says `removed` once the
+  // rename is done, before this request is answered: until the tabs have
+  // followed the answer, or its failure is heard, that word marks none of
+  // them missing (`ownMoveIsOut`).
+  ownMoveIsOut([path], true);
   try {
     const resp = await api.move(path, target);
     forgetLinkKinds();
@@ -7052,6 +7058,7 @@ async function performMove(
     if (ui.status === "Moving...") ui.status = null;
     movingPaths.delete(path);
     movingPaths.delete(target);
+    ownMoveIsOut([path], false);
   }
 }
 
@@ -7155,6 +7162,7 @@ async function performTransferInto(
     ? sources.filter((source) => parentDir(source) !== destDir)
     : [];
   for (const source of movingSources) movingPaths.add(source);
+  ownMoveIsOut(movingSources, true);
   try {
     let resp: TransferResponse;
     try {
@@ -7220,6 +7228,7 @@ async function performTransferInto(
     return resp.moved.map((m) => m.to);
   } finally {
     for (const source of movingSources) movingPaths.delete(source);
+    ownMoveIsOut(movingSources, false);
   }
 }
 

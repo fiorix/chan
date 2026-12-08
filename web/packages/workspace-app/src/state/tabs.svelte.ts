@@ -7576,6 +7576,12 @@ export type LiveSessionKind = {
   /// that sends edits holds those of every session it has at that path
   /// meanwhile.
   resolving?: (path: string, out: boolean) => void;
+  /// A move this page asked for, which was taking `source` (a file, or a
+  /// folder with what is under it) away, has ended: followed, refused or
+  /// failed (`ownMoveIsOut`). A kind whose session held the server's word
+  /// that its file went while that move was on its way asks the server again
+  /// where the session is still at a path under `source`.
+  ownMoveEnded?: (source: string) => void;
   /// Does `tabId`'s session hold the tab's classic save? A document
   /// session answers true in every state until it has stopped for good,
   /// whatever its socket's state: it is the tab's one writer, and a write
@@ -7622,6 +7628,7 @@ const docUnflushedQueries: ((tabId: string) => boolean)[] = [];
 const docFallbackSavedHooks: ((tabId: string) => void)[] = [];
 const docTookDiskHooks: ((tabId: string) => void)[] = [];
 const docResolvingHooks: ((path: string, out: boolean) => void)[] = [];
+const ownMoveEndedHooks: ((source: string) => void)[] = [];
 const docResolutionHooks: ((tabId: string, answer: ResolvedText, took: ResolutionTook) => boolean)[] = [];
 const docFirstAttachChoices: ((tabId: string, action: "reload" | "overwrite") => boolean)[] = [];
 
@@ -7636,6 +7643,7 @@ export function registerLiveSessionKind(kind: LiveSessionKind): void {
   docFallbackSavedHooks.push(kind.fallbackSaved);
   docTookDiskHooks.push(kind.tookDisk);
   if (kind.resolving) docResolvingHooks.push(kind.resolving);
+  if (kind.ownMoveEnded) ownMoveEndedHooks.push(kind.ownMoveEnded);
   docResolutionHooks.push(kind.tookResolution);
   if (kind.firstAttachChoice) docFirstAttachChoices.push(kind.firstAttachChoice);
 }
@@ -10504,15 +10512,76 @@ export function cancelMissingFileCheck(tabId: string): void {
   pendingMissingChecks.delete(tabId);
 }
 
+/// The paths, files and folders, that a move this page asked for is taking
+/// away, each with the number of such moves: from the request's send until
+/// the page has followed its answer (`rekeyTabsForRename`) or heard that it
+/// was refused or failed.
+///
+/// chan-server writes the sessions at a move's sources, renames, and then has
+/// each of those sessions let its file go and say `removed` on the path the
+/// file left, before it answers the move; a push it reads after that write is
+/// refused as `removed`, and an attach that waited for the move finds no file.
+/// The page that asked for the move hears those words first, and they are not
+/// of a file that went: the file is where the move put it, and the answer
+/// takes the tab there. So while a tab's path is leaving by such a move,
+/// nothing marks the tab missing, drops what it names or withholds its save
+/// on those words (`leavesByOwnMove`). A move that ends without taking the
+/// tab (refused, failed, or answered where the page could not hear it) has
+/// each such word asked for again, of the server as it is then.
+const ownMovesOut = new Map<string, number>();
+
+/// The checks a refused attach asked for while a move of this page's was
+/// taking its path away, by tab id (`checkFileAfterRefusedAttach`).
+const refusedAttachChecksHeld = new Map<string, string>();
+
+/// A move this page asked for of `sources` is on its way (`out`), or has
+/// ended: its answer followed, or its refusal or failure heard.
+export function ownMoveIsOut(sources: readonly string[], out: boolean): void {
+  for (const source of sources) {
+    const n = (ownMovesOut.get(source) ?? 0) + (out ? 1 : -1);
+    if (n > 0) ownMovesOut.set(source, n);
+    else ownMovesOut.delete(source);
+  }
+  if (out) return;
+  for (const source of sources) {
+    if (ownMovesOut.has(source)) continue;
+    for (const hook of ownMoveEndedHooks) hook(source);
+  }
+  for (const [tabId, path] of [...refusedAttachChecksHeld]) {
+    if (leavesByOwnMove(path)) continue;
+    refusedAttachChecksHeld.delete(tabId);
+    checkFileAfterRefusedAttach(tabId, path);
+  }
+}
+
+/// Whether `path` is one a move this page asked for is taking away: a source
+/// of such a move, or a path under a folder that is one (`ownMovesOut`).
+export function leavesByOwnMove(path: string): boolean {
+  for (const source of ownMovesOut.keys()) if (isAtOrUnder(path, source)) return true;
+  return false;
+}
+
+/// Whether `path` is `root` or a path under the folder `root`.
+export function isAtOrUnder(path: string, root: string): boolean {
+  return path === root || path.startsWith(`${root}/`);
+}
+
 /// A live session's attach was refused for good. The refusal does not say
 /// why, and one reason is that the file is gone with no session left to say
 /// so: the files route is asked whether the file is there, and a tab whose
 /// file is not is marked missing. Nothing is loaded: a file that is there
 /// was refused for another reason, which a load would only meet again at the
-/// attach it leads to.
+/// attach it leads to. A refusal heard while a move of this page's takes the
+/// path away is the move's own (no file is left there, and the answer takes
+/// the tab to where it is), so the check waits for that move's end and runs
+/// only for a tab the move left at the path.
 export function checkFileAfterRefusedAttach(tabId: string, path: string): void {
   const before = findFileTabById(tabId);
   if (!before || before.tab.path !== path || before.tab.fileMissing || before.tab.loading) return;
+  if (leavesByOwnMove(path)) {
+    refusedAttachChecksHeld.set(tabId, path);
+    return;
+  }
   void api.read(path).catch((e: unknown) => {
     if (!isMissingFileError(e)) return;
     const found = findFileTabById(tabId);
