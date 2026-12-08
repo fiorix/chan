@@ -10302,7 +10302,7 @@ describe("text typed while a Reload's request to the resolve route is on its way
     let arrive: (() => void) | undefined;
     vi.spyOn(api, "resolveSessionConflict").mockImplementation(async () => {
       await new Promise<void>((resolve) => { arrive = resolve; });
-      return f.authority.resolveReload() as Awaited<ReturnType<typeof api.resolveSessionConflict>>;
+      return f.authority.resolveReload();
     });
     const reloading = forceReloadFromDisk("writer");
     await micro();
