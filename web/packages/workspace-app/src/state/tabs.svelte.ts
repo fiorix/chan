@@ -7467,9 +7467,15 @@ function adoptDiskResolution(tab: FileTab, response: FileResponse, over: string,
       noteSessionRetake(tab.id);
     } else if (heardPastAnswer(asked, response) && keptPastReloadHooks.some((kept) => kept(asked.id, response.content))) {
       // The conflict's end is the answer's word, as a Reload that changes the
-      // scene sends no snapshot.
-      asked.diskConflicted = response.disk_conflicted ?? false;
-      takeConflictDisk(asked, response);
+      // scene sends no snapshot. The tab took the Reload, if not the
+      // answer's scene: the changed-on-disk banner ends, as at an adopted
+      // answer, and a clean tab of the path in this window takes the scene
+      // the tab ends on, as it takes an adopted answer's text.
+      const kept = liveFileTabById(tab.id) ?? asked;
+      kept.diskConflicted = response.disk_conflicted ?? false;
+      takeConflictDisk(kept, response);
+      kept.externalChange = false;
+      mirrorToSiblings(kept.path, kept.content, kept.id);
       return;
     } else {
       for (const hook of docTookDiskHooks) hook(tab.id);

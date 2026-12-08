@@ -115,6 +115,28 @@ registerLiveSessionKind({
   tookResolution: () => false,
 });
 
+/// The tabs whose live session keeps the scene it heard past a Reload's
+/// answer (`keptPastReload`), each with the scene its board then puts on the
+/// tab, as a board's `replaceScene` mirrors it at once.
+const keepsHeard = new Map<string, string>();
+registerLiveSessionKind({
+  save: async () => "classic",
+  release: () => {},
+  savePaused: () => false,
+  unflushed: () => false,
+  fallbackSaved: () => {},
+  tookDisk: () => {},
+  tookResolution: () => false,
+  keptPastReload: (tabId) => {
+    const kept = keepsHeard.get(tabId);
+    if (kept === undefined) return false;
+    const t = readTab(tabId)!;
+    t.content = kept;
+    t.saved = kept;
+    return true;
+  },
+});
+
 beforeEach(() => {
   notes = [];
   setNotifyHandler((msg) => notes.push(msg));
@@ -122,6 +144,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  keepsHeard.clear();
   sessionHeld.clear();
   tookDisk.length = 0;
   setNotifyHandler(() => {});
@@ -478,5 +501,39 @@ describe("a Reload's answer over text typed while its request was out", () => {
     await press();
 
     expect(seen()).toMatchObject({ content: "the disk's", saved: "the disk's", token: "2000000000", dirty: false, notes: [] });
+  });
+});
+
+// A drawing's Reload answered at a version older than another writer's change
+// its session heard, with no edit of the person's since the choice: the tab
+// keeps the scene its session heard and takes from the answer only the end
+// of its conflict. That is the tab's adoption of the Reload all the same:
+// the changed-on-disk banner ends, as an adopted answer ends it, and a clean
+// tab of the path in this window takes the scene the tab ends on, as it takes
+// the text of an answer the tab adopts.
+describe("a drawing's Reload answered past by another writer, its session keeping the scene it heard", () => {
+  test("the banner ends, and a clean sibling tab of the path takes the kept scene", async () => {
+    const k = KINDS.drawing;
+    const KEPT = scene("the scene the session heard");
+    resetLayout([
+      { ...conflicted("drawing", k.base), authorityEpoch: null, externalChange: true },
+      fileTab({ id: "sibling", path: k.path, fileKind: "text", mode: "source", content: k.base, saved: k.base }),
+    ]);
+    keepsHeard.set(TAB, KEPT);
+    vi.spyOn(api, "resolveSessionConflict").mockImplementation(async () => {
+      // The session heard another writer's change past the Reload's version.
+      readTab(TAB)!.authorityVersion = 5;
+      return { ...answer("drawing", scene("the disk's")), authority_epoch: null };
+    });
+    const reloading = forceReloadFromDisk(TAB);
+    await vi.waitFor(() => expect(confirmState.open).toBe(true));
+    resolveConfirm(true);
+    await reloading;
+
+    const t = readTab(TAB)!;
+    expect({ content: t.content, version: t.authorityVersion, banner: t.externalChange === true, conflicted: t.diskConflicted,
+      sibling: readTab("sibling")!.content, notes }).toEqual({
+      content: KEPT, version: 5, banner: false, conflicted: false, sibling: KEPT, notes: [],
+    });
   });
 });
