@@ -1605,10 +1605,17 @@ impl SceneSession {
         st.set_session_state(SessionState::Clean);
         st.flush_now = false;
         st.clear_flush_failures();
-        if !changed {
-            let frame = snapshot_frame(&self.path, &st);
-            st.fan(&frame);
-        }
+        // A page reads an update as a scene the file lacks, so the update
+        // alone would leave every page, the one that asked included,
+        // waiting for a write that never comes; the flush frame says the
+        // file holds the scene and names its time, as a document's reload
+        // does. A reload that changed nothing sends the whole state.
+        let frame = if changed {
+            flush_frame(&st)
+        } else {
+            snapshot_frame(&self.path, &st)
+        };
+        st.fan(&frame);
         Resolution::Resolved
     }
 
@@ -4146,7 +4153,17 @@ mod tests {
                 .value["x"],
             30
         );
-        assert_eq!(types(&drain(&mut rx)), ["update"]);
+        let reloaded = drain(&mut rx);
+        assert_eq!(types(&reloaded), ["update", "flush"]);
+        assert_eq!(
+            reloaded[1],
+            json!({
+                "type": "flush",
+                "dirty": false,
+                "mtime_ns": stat.mtime_ns.expect("the file's time").to_string(),
+            }),
+            "the reload leaves the session clean at the disk's time"
+        );
     }
 
     #[tokio::test]

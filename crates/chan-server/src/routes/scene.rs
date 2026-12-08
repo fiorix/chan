@@ -1375,6 +1375,197 @@ mod tests {
         );
     }
 
+    // ---- a reload of a conflict, over a real route --------------------------
+
+    /// The frames a socket hears until it is silent for 300 ms.
+    async fn frames_until_quiet(client: &mut Client) -> Vec<Value> {
+        let mut heard = Vec::new();
+        while let Some(text) = text_within(client, std::time::Duration::from_millis(300)).await {
+            heard.push(serde_json::from_str(&text).expect("server frames are JSON"));
+        }
+        heard
+    }
+
+    /// What a drawing page reads of its session from the frames it hears
+    /// after its opening `snapshot`, folded as the page folds them: whether
+    /// the server holds a scene its file lacks, and the file time the page
+    /// keeps as its token. A `push-ok` that changed the scene and an `update`
+    /// leave the server dirty until a `flush` or a `snapshot` says otherwise;
+    /// a `flush` names the file's time where it has one, a `snapshot` always.
+    fn page_read(opening: &Value, heard: &[Value]) -> (bool, Option<String>) {
+        let token = |frame: &Value| frame["mtime_ns"].as_str().map(str::to_string);
+        let mut read = (opening["dirty"] == true, token(opening));
+        for frame in heard {
+            match frame["type"].as_str() {
+                Some("push-ok") if frame["changed"] == true => read.0 = true,
+                Some("update") => read.0 = true,
+                Some("flush") if frame.get("error").is_some() => read.0 |= frame["dirty"] == true,
+                Some("flush") => {
+                    read.0 = frame["dirty"] == true;
+                    if frame.get("mtime_ns").is_some() {
+                        read.1 = token(frame);
+                    }
+                }
+                Some("snapshot") => read = (frame["dirty"] == true, token(frame)),
+                _ => {}
+            }
+        }
+        read
+    }
+
+    /// One of two pages attached to a drawing holds an edit the file lacks
+    /// when another program writes the file, and the session holds the
+    /// conflict. That page reloads from disk, which changes the scene: every
+    /// page, the one that asked included, hears the disk's scene in an
+    /// `update` and then a `flush` that says the session is clean at the
+    /// file's time, so each reads the board as written, with nothing
+    /// unwritten on the server and the file's time as its token, as a
+    /// document's reload leaves its pages. The file keeps what the other
+    /// program wrote.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_drawings_reload_that_changes_the_scene_leaves_every_page_reading_it_as_written() {
+        use futures::SinkExt;
+        use tower::ServiceExt;
+        let (_cfg, root, state) = board_state();
+        let workspace = state.try_workspace().unwrap();
+        let (address, server) = serve(state.clone()).await;
+        let mut pages = Vec::new();
+        for window in ["win-1", "win-2"] {
+            let mut page = dial_query(address, &format!("path=b.excalidraw&w={window}")).await;
+            assert_eq!(next_frame(&mut page).await["type"], "hello");
+            let opening = next_frame(&mut page).await;
+            assert_eq!(opening["type"], "snapshot", "{opening}");
+            pages.push((page, opening, Vec::new()));
+        }
+
+        // The page that asks has an edit the file lacks.
+        let push = json!({
+            "type": "push",
+            "elements": [{"id": "mine", "type": "rectangle", "version": 1,
+                          "versionNonce": 1, "index": "a1", "isDeleted": false}],
+        })
+        .to_string();
+        pages[0]
+            .0
+            .send(tokio_tungstenite::tungstenite::Message::text(push))
+            .await
+            .expect("send the push");
+        for (page, _, heard) in &mut pages {
+            heard.extend(frames_until_quiet(page).await);
+        }
+        let pushed = pages[0].2.first().cloned().unwrap_or_default();
+        assert_eq!(pushed["type"], "push-ok", "fixture: the edit is taken");
+        let shown_version = pushed["version"].as_u64().expect("a version");
+
+        // Another program writes the file meanwhile, at a time no write of the
+        // test had, and the session holds the conflict.
+        let disk = json!({
+            "type": "excalidraw",
+            "version": 2,
+            "source": "another program",
+            "elements": [{"id": "theirs", "type": "rectangle", "version": 1,
+                          "versionNonce": 2, "index": "a2", "isDeleted": false}],
+            "appState": {},
+            "files": {},
+        })
+        .to_string();
+        workspace.write_text("b.excalidraw", &disk).unwrap();
+        let file_time = 1_700_000_000_000_000_123_i64;
+        std::fs::File::options()
+            .write(true)
+            .open(root.path().join("b.excalidraw"))
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::new(1_700_000_000, 123))
+            .unwrap();
+        let stat = workspace.stat("b.excalidraw").unwrap();
+        assert_eq!(stat.mtime_ns, Some(file_time), "fixture: the file's time");
+        let session = state
+            .scene_sessions
+            .get("b.excalidraw")
+            .expect("the session lives");
+        session.test_force_conflict(disk.clone(), &stat);
+        assert!(
+            pages
+                .iter()
+                .all(|(_, opening, heard)| page_read(opening, heard).0),
+            "fixture: every page reads the server dirty before the reload"
+        );
+
+        let body = json!({
+            "path": "b.excalidraw",
+            "action": "reload",
+            "authority_version": shown_version,
+        })
+        .to_string();
+        let answer = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            crate::router(state.clone()).oneshot(
+                axum::http::Request::post("/api/session-conflicts/resolve")
+                    .header(axum::http::header::CONTENT_TYPE, "application/json")
+                    .body(axum::body::Body::from(body))
+                    .unwrap(),
+            ),
+        )
+        .await
+        .expect("the reload is answered within the deadline")
+        .unwrap();
+        let status = answer.status();
+        let answer: Value = serde_json::from_slice(
+            &axum::body::to_bytes(answer.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .expect("the answer is JSON");
+
+        let file_token = Some(file_time.to_string());
+        let mut outcomes = Vec::new();
+        for (mut page, opening, mut heard) in pages {
+            let after = frames_until_quiet(&mut page).await;
+            let types: Vec<String> = after
+                .iter()
+                .map(|frame| frame["type"].as_str().unwrap_or_default().to_string())
+                .collect();
+            let update_has_theirs = after.first().is_some_and(|frame| {
+                frame["type"] == "update"
+                    && frame["elements"]
+                        .as_array()
+                        .is_some_and(|all| all.iter().any(|e| e["id"] == "theirs"))
+            });
+            let flush = after.iter().find(|frame| frame["type"] == "flush").cloned();
+            heard.extend(after);
+            outcomes.push((types, update_has_theirs, flush, page_read(&opening, &heard)));
+        }
+        server.abort();
+        let flush = json!({"type": "flush", "dirty": false, "mtime_ns": file_time.to_string()});
+        let every_page = (
+            vec!["update".to_string(), "flush".to_string()],
+            true,
+            Some(flush),
+            (false, file_token.clone()),
+        );
+        assert_eq!(
+            (
+                status,
+                answer["disk_conflicted"].clone(),
+                answer["mtime_ns"].clone(),
+                outcomes,
+                std::fs::read_to_string(root.path().join("b.excalidraw")).unwrap() == disk,
+            ),
+            (
+                axum::http::StatusCode::OK,
+                json!(false),
+                json!(file_time.to_string()),
+                vec![every_page.clone(), every_page],
+                true,
+            ),
+            "(the reload's status, its answer's disk_conflicted and mtime_ns, then for the \
+             page that asked and the other: the frames it heard after the reload, whether \
+             the first is an update with the disk's element, its flush frame, and what it \
+             reads (the server dirty, its file token); whether the file holds what the other \
+             program wrote)"
+        );
+    }
+
     // ---- a dial that names a file root ------------------------------------
 
     /// The path a draft drawing's primary file has in its own root. A user
