@@ -5004,6 +5004,27 @@ describe("a drawing released at once with its push on the wire", () => {
     expect(state(tab, sock)).toEqual({ closed: true, held: false, line: null, version: 0, mtimeNs: MTIME });
   });
 
+  // Another writer's change handed to the board before it left, which the
+  // server has not written, may not be in the buffer the board left with: the
+  // board puts a handed change there at its next render only. The answer and
+  // the flush stamp nothing then, so the save names what the tab had and is
+  // asked; with nothing handed they stamp the tab.
+  test.each([
+    ["another writer's change handed to the board", true, { closed: true, held: false, line: null, version: 1, mtimeNs: MTIME }],
+    ["nothing handed", false, { closed: true, held: false, line: null, version: 1, mtimeNs: "2000000000" }],
+  ])("%s before it leaves with its push on the wire: the answer and the flush stamp the tab only where nothing was handed", (_name, handed, expected) => {
+    const [tab] = installTabs([sceneTab()]);
+    const { binding, sock } = attached(tab!, [elem("e1")]);
+    binding.pending.push(elem("stroke"));
+    binding.flushPendingLocal();
+    if (handed) sock.frame({ type: "update", version: 1, elements: [elem("peer")] });
+    releaseSceneSession(tab!.id, { immediate: true, untilAnswered: true });
+    sock.frame({ type: "push-ok", version: handed ? 2 : 1, changed: true });
+    sock.frame({ type: "flush", dirty: false, mtime_ns: "2000000000" });
+
+    expect(state(tab!, sock)).toEqual(expected);
+  });
+
   test("a refusal of the push answers it: the wait ends, and the tab names nothing of it", () => {
     const { tab, sock } = releasedWithPush();
     sock.frame({ type: "error", reason: "moving", message: "the session is moving" });

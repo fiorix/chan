@@ -2619,6 +2619,48 @@ describe("a live drawing", () => {
       });
     });
 
+    // A peer's change the board was handed a task before it left, with the
+    // board's stroke still on the wire: the buffer it leaves with lacks the
+    // change, which the flush after the stroke's answer writes. The answer
+    // and the flush stamp nothing then: the save names the time the tab had
+    // and the server's refusal is asked, where a save naming the flush's time
+    // would put the peer's element out with nothing said. With nothing
+    // handed they stamp the tab, and the save lands.
+    test.each([
+      ["a peer's change handed to the board", true],
+      ["nothing handed", false],
+    ])("a stroke on the wire as the board leaves for Source, %s a task before: the answer and the flush stamp the tab only where nothing was handed", async (_what, handed) => {
+      const refusal = new ApiError(409, "file changed on disk since it was read", {
+        error: "file changed on disk since it was read", code: "write_conflict",
+        current_mtime: 2, current_mtime_ns: "2000000000", current_authority_version: 3,
+      });
+      const { tab, board, socket, write } = await sourceDrawing(handed ? refusal : undefined);
+      board.stroke(STROKE);
+      await vi.advanceTimersByTimeAsync(250);
+      // As in the test above: no serialize the real clock delayed is left
+      // to run over the peer's change at the switch.
+      vi.advanceTimersByTime(250);
+      if (handed) socket.frame({ type: "update", version: 2, elements: [PEER] });
+      setMode(tab, "source");
+      await tick();
+      const left = { buffer: textOf(tab.content), open: socket.readyState !== 3 };
+      await typeInSource(relabel);
+      socket.frame({ type: "push-ok", version: handed ? 3 : 2, changed: true });
+      socket.frame({ type: "flush", dirty: false, mtime_ns: "2000000000" });
+      await vi.advanceTimersByTimeAsync(0);
+      await saveTab(tab).catch(() => {});
+      const asked = conflictDialog.open;
+      dismissConflict();
+      vi.useRealTimers();
+
+      expect({ left, writes: write.mock.calls.map((call) => ({ text: textOf(String(call[1])), mtimeNs: call[2], version: call[4] })),
+        asked }).toEqual({
+        left: { buffer: ["label:old label", "on-disk", "stroke"], open: true },
+        writes: [{ text: ["label:new label", "on-disk", "stroke"], mtimeNs: handed ? "1000000000" : "2000000000", version: 2 }],
+        asked: handed,
+      });
+    });
+
     test.each([
       ["a relabel", relabel, ["label:new label", "on-disk"]],
       ["a delete", remove, ["on-disk"]],

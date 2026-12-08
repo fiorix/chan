@@ -638,7 +638,9 @@ export class SceneSession {
   /// as the release left them, which alone an answer stamps over, whether the
   /// push is answered, whether the tab names the version its ack gave (by
   /// the answer, or by the session before the release), and whether another
-  /// writer's frame came meanwhile. Null otherwise.
+  /// writer's change the buffer may lack is in the scene: one handed to the
+  /// board before the release and not yet written, or a frame that came
+  /// meanwhile. Null otherwise.
   private answerWait: {
     timer: ReturnType<typeof setTimeout>;
     version: number | null | undefined;
@@ -2270,7 +2272,14 @@ export class SceneSession {
   /// it. The answer ends the wait, and the push's ack and the flush after it
   /// stamp the tab with the version and the file time its write must name,
   /// over what the release left only and only where no other writer's frame
-  /// came on the socket, whose change the buffer lacks. A refusal, or the
+  /// came on the socket, whose change the buffer lacks. Nor where the board
+  /// was handed another writer's change the authority has not written
+  /// (`handedUnwritten`): the board puts a handed change in the buffer only
+  /// at the render it schedules for a later task, so a board that left in
+  /// between left a buffer without it, and a save naming the flush's time
+  /// would write over that change with nothing said. The save names what the
+  /// tab had then, and is asked; so is one whose buffer already holds the
+  /// change, as the safe side of not knowing which. A refusal, or the
   /// session's word that the file went, answers the push too, and stamps
   /// nothing. With no answer within the bound, or a socket that closes
   /// first, the push stays in doubt, as at a release with no wait, and the
@@ -2298,7 +2307,7 @@ export class SceneSession {
       mtimeNs: tab.savedMtimeNs,
       answered: acked,
       stamped: acked,
-      heardOther: false,
+      heardOther: this.handedUnwritten,
     };
   }
 
