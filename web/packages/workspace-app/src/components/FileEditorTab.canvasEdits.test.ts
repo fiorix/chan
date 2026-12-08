@@ -1865,6 +1865,60 @@ describe("a live drawing", () => {
     });
   });
 
+  // The server discards what its session holds unwritten when a Reload
+  // reaches it, which can be after a push the page sent later.
+  test("a stroke drawn while Reload from disk's request is out is pushed only once the answer is in, and the board and the server end with the disk's scene and the stroke", async () => {
+    const THEIRS = { id: "theirs", type: "rectangle", version: 1, versionNonce: 9, isDeleted: false };
+    const pushedIds = (socket: SceneSocket) =>
+      socket.pushes().map((p) => (p.elements as { id: string }[]).map((el) => el.id));
+    const shown = (board: ReturnType<typeof excalidrawBoard>) =>
+      board.elements.filter((e) => (e as { isDeleted?: boolean }).isDeleted !== true).map((e) => (e as { id: string }).id).sort();
+    const { tab, board, socket } = await attachedDrawing();
+    // Another program wrote the file, and the authority holds that as a
+    // conflict.
+    socket.frame({ ...snapshotOf(tab, { elements: [ON_DISK], appState: {} }), dirty: true, conflicted: true });
+    let answer!: (response: Awaited<ReturnType<typeof api.resolveSessionConflict>>) => void;
+    vi.spyOn(api, "resolveSessionConflict").mockImplementation(() => new Promise((resolve) => { answer = resolve; }));
+    vi.useFakeTimers();
+    const reload = forceReloadFromDisk(tab.id);
+    await vi.advanceTimersByTimeAsync(0);
+    resolveConfirm(true);
+    await vi.advanceTimersByTimeAsync(0);
+    board.stroke(STROKE);
+    await vi.advanceTimersByTimeAsync(250);
+    const whileOut = { pushed: pushedIds(socket), board: shown(board), dirty: isDirty(tab) };
+    // The Reload reaches the server, whose session never held the stroke: it
+    // takes the disk's scene and says so to every attachment.
+    socket.frame({ type: "update", version: 2, elements: [{ ...ON_DISK, version: 2, isDeleted: true }, THEIRS] });
+    await vi.advanceTimersByTimeAsync(250);
+    const heard = pushedIds(socket);
+    answer({
+      path: tab.path, content: JSON.stringify({ elements: [THEIRS], appState: {}, files: {} }), mtime: 2, mtime_ns: "2000000000",
+      authority_version: 2, disk_conflicted: false, writable: true,
+    } as Awaited<ReturnType<typeof api.resolveSessionConflict>>);
+    await reload;
+    await vi.advanceTimersByTimeAsync(250);
+    // What the server holds once it has taken every push: the disk's scene,
+    // and what this window sent since.
+    const server = ["theirs", ...pushedIds(socket).flat()].sort();
+    socket.frame({ type: "push-ok", version: 3, changed: true });
+    socket.frame({ type: "flush", dirty: false, mtime_ns: "3000000000" });
+    await vi.advanceTimersByTimeAsync(0);
+    vi.useRealTimers();
+
+    expect({ whileOut, heard, pushed: pushedIds(socket), board: shown(board), server, buffer: tab.content.includes("stroke"),
+      dirty: isDirty(tab), conflicted: tab.diskConflicted ?? false }).toEqual({
+      whileOut: { pushed: [], board: ["on-disk", "stroke"], dirty: true },
+      heard: [],
+      pushed: [["stroke"]],
+      board: ["stroke", "theirs"],
+      server: ["stroke", "theirs"],
+      buffer: true,
+      dirty: false,
+      conflicted: false,
+    });
+  });
+
   test("a background picked on a degraded session and reloaded away stays away", async () => {
     const { tab, board, socket, reads } = await attachedDrawing({ shown: true });
     vi.useFakeTimers();

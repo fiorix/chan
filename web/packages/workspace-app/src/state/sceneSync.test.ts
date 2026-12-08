@@ -55,6 +55,7 @@ import {
   type LeafNode,
 } from "./tabs.svelte";
 import { confirmState, resolveConfirm } from "./confirm.svelte";
+import { setNotifyHandler } from "./notify.svelte";
 import { fileTab, readTab, resetLayout as harnessResetLayout } from "../__tests__/tabs";
 
 // ---- fake socket ------------------------------------------------------------
@@ -816,8 +817,11 @@ describe("a session's authority, for its board", () => {
   });
 });
 
-describe("a tab that took the disk through a conflict's resolution", () => {
-  test("a push queued behind one on the wire sends no appState once the tab took the disk", () => {
+// Restore over a board that adopted no live scene ends the claim and leaves
+// the queued push its elements. A resolution that takes the disk's scene
+// drops that push whole (below).
+describe("an appState claim ended with the board it was picked on", () => {
+  test("a push queued behind one on the wire sends its elements and no appState once the claim has ended", () => {
     const tab = sceneTab();
     const { session, sock } = attached(tab);
     session.pushScene([elem("a", 1)]);
@@ -1888,78 +1892,91 @@ describe("a snapshot's word of a disk conflict", () => {
   });
 });
 
+// ---- a drawing in conflict with the disk, and the resolve route ---------------
+
+const E1 = bufferOf("e1");
+const WRITTEN = "2000000000";
+
+/// A snapshot of the scene `ids` at `version`, as the authority holds it in
+/// conflict with the disk or, with a file time, written.
+const scene = (ids: string[], version: number, word: { conflicted: boolean; mtime_ns?: string }) => ({
+  ...snap(ids.map((id) => elem(id, 2)), { dirty: word.conflicted, ...word }),
+  version,
+});
+
+/// What the resolve route answers a resolution the server made at
+/// `version`, which left the scene `content`.
+const answered = (content: string, version: number) => ({
+  path: "boards/b.excalidraw", content, mtime: 2, mtime_ns: WRITTEN, authority_version: version,
+  disk_conflicted: false, writable: true,
+}) as Awaited<ReturnType<typeof api.resolveSessionConflict>>;
+
+/// A resolve request that stays out until it is answered or fails.
+function heldResolve() {
+  let answer: (response: Awaited<ReturnType<typeof api.resolveSessionConflict>>) => void = () => {};
+  let refuse: (failure: Error) => void = () => {};
+  const sent = vi.spyOn(api, "resolveSessionConflict").mockImplementation(() => new Promise((resolve, reject) => {
+    answer = resolve;
+    refuse = reject;
+  }));
+  return {
+    sent,
+    answer: (response: Awaited<ReturnType<typeof api.resolveSessionConflict>>) => answer(response),
+    refuse: (failure: Error) => refuse(failure),
+  };
+}
+
+/// A board attached over e1, which the authority holds at version 1 in
+/// conflict with the disk.
+function conflictedBoard() {
+  const [tab] = installTabs([sceneTab({ content: E1, saved: E1 })]);
+  const session = acquireSceneSession(tab!)!;
+  const sock = lastSocket();
+  const binding = new FakeBinding();
+  binding.session = session;
+  session.bindCanvas(binding);
+  sock.open();
+  sock.frame(scene(["e1"], 1, { conflicted: true }));
+  return { tab: tab!, session, sock, binding };
+}
+
+/// What the socket hears of an Overwrite the server made at version 1: the
+/// flush of its write, then the snapshot it sends every attachment.
+function overwriteHeard(sock: FakeSocket): void {
+  sock.frame({ type: "flush", dirty: false, mtime_ns: WRITTEN });
+  sock.frame(scene(["e1"], 1, { conflicted: false, mtime_ns: WRITTEN }));
+}
+
+type Board = ReturnType<typeof conflictedBoard>;
+/// The board's flush: the buffer takes the board's scene and the session is
+/// told.
+const mirror = (f: Board, buffer: string) => {
+  f.tab.content = buffer;
+  f.session.bufferMirrored();
+};
+
+/// A resolution chosen on `tab` and answered yes, its request out: Reload
+/// from disk, or Overwrite disk.
+async function resolutionChosen(tab: FileTab, action: "reload" | "overwrite") {
+  const held = heldResolve();
+  const done = action === "reload" ? forceReloadFromDisk(tab.id) : overwriteDiskConflict(tab.id);
+  await vi.waitFor(() => expect(confirmState.open).toBe(true));
+  resolveConfirm(true);
+  await vi.waitFor(() => expect(held.sent).toHaveBeenCalledTimes(1));
+  return { ...held, done };
+}
+
 // The resolve route's answer says what the server held when it resolved, and
 // it can reach the page after frames the server sent later. A board that has
 // adopted its session's scene mirrors those frames into the tab, so the tab's
 // scene, its version and its conflict with the disk are the session's word,
 // never the answer's.
 describe("Overwrite disk's answer on a drawing whose board holds its session's scene", () => {
-  const E1 = bufferOf("e1");
   const BOTH = bufferOf("e1", "e2");
-  const WRITTEN = "2000000000";
-
-  /// A snapshot of the scene `ids` at `version`, as the authority holds it in
-  /// conflict with the disk or, with a file time, written.
-  const scene = (ids: string[], version: number, word: { conflicted: boolean; mtime_ns?: string }) => ({
-    ...snap(ids.map((id) => elem(id, 2)), { dirty: word.conflicted, ...word }),
-    version,
-  });
-
-  /// What the resolve route answers a resolution the server made at
-  /// `version`, which left the scene `content`.
-  const answered = (content: string, version: number) => ({
-    path: "boards/b.excalidraw", content, mtime: 2, mtime_ns: WRITTEN, authority_version: version,
-    disk_conflicted: false, writable: true,
-  }) as Awaited<ReturnType<typeof api.resolveSessionConflict>>;
-
-  /// A resolve request that stays out until it is answered.
-  function heldResolve() {
-    let answer: (response: Awaited<ReturnType<typeof api.resolveSessionConflict>>) => void = () => {};
-    const sent = vi.spyOn(api, "resolveSessionConflict").mockImplementation(() => new Promise((resolve) => { answer = resolve; }));
-    return { sent, answer: (response: Awaited<ReturnType<typeof api.resolveSessionConflict>>) => answer(response) };
-  }
-
-  /// Overwrite disk chosen on `tab` and answered yes, its request out.
-  async function overwriteChosen(tab: FileTab) {
-    const held = heldResolve();
-    const done = overwriteDiskConflict(tab.id);
-    await vi.waitFor(() => expect(confirmState.open).toBe(true));
-    resolveConfirm(true);
-    await vi.waitFor(() => expect(held.sent).toHaveBeenCalledTimes(1));
-    return { ...held, done };
-  }
-
-  /// A board attached over e1, which the authority holds at version 1 in
-  /// conflict with the disk.
-  function conflictedBoard() {
-    const [tab] = installTabs([sceneTab({ content: E1, saved: E1 })]);
-    const session = acquireSceneSession(tab!)!;
-    const sock = lastSocket();
-    const binding = new FakeBinding();
-    binding.session = session;
-    session.bindCanvas(binding);
-    sock.open();
-    sock.frame(scene(["e1"], 1, { conflicted: true }));
-    return { tab: tab!, session, sock, binding };
-  }
-
-  /// What the socket hears of an Overwrite the server made at version 1: the
-  /// flush of its write, then the snapshot it sends every attachment.
-  function overwriteHeard(sock: FakeSocket): void {
-    sock.frame({ type: "flush", dirty: false, mtime_ns: WRITTEN });
-    sock.frame(scene(["e1"], 1, { conflicted: false, mtime_ns: WRITTEN }));
-  }
+  const overwriteChosen = (tab: FileTab) => resolutionChosen(tab, "overwrite");
 
   const reads = (tab: FileTab) => ({ content: tab.content, saved: tab.saved, version: tab.authorityVersion ?? null,
     conflicted: tab.diskConflicted ?? false });
-
-  type Board = ReturnType<typeof conflictedBoard>;
-  /// The board's flush: the buffer takes the board's scene and the session is
-  /// told.
-  const mirror = (f: Board, buffer: string) => {
-    f.tab.content = buffer;
-    f.session.bufferMirrored();
-  };
 
   test.each([
     [
@@ -2103,6 +2120,321 @@ describe("Overwrite disk's answer on a drawing whose board holds its session's s
     expect({ state: f.tab.doc?.state, ...reads(f.tab), token: f.tab.savedMtimeNs ?? null }).toEqual({
       state: "attached", content: DISK, saved: DISK, version: 2, conflicted: false, token: WRITTEN,
     });
+  });
+});
+
+// The server discards what its session holds unwritten when a Reload reaches
+// it, and writes it when an Overwrite does, and either can reach it after a
+// push the page sent later: a stroke drawn since the choice would be taken and
+// then discarded, or would move the session past what the choice named. So no
+// session of the page at the path sends a push while such a request is out,
+// and what was held goes once the answer is dealt with.
+describe("a drawing's pushes while a resolution of its path is out", () => {
+  const DISK = bufferOf("on-disk");
+  const REFUSED = () => new ApiError(409, "scene session conflict could not be resolved");
+  const pushed = (sock: FakeSocket) => sock.frames("push").map((p) => (p.elements as WireElement[]).map((el) => el.id));
+
+  /// The board draws `id`: it offers the element to its session and mirrors
+  /// its scene, `buffer`, into the tab.
+  function draw(f: Board, id: string, buffer: string): void {
+    f.binding.pending.push(elem(id, 2));
+    f.binding.flushPendingLocal();
+    mirror(f, buffer);
+  }
+
+  /// A board for `tab`, attached over e1 to an authority in conflict with the
+  /// disk, holding `pending` that no authority has taken.
+  function boardOn(tab: FileTab, pending: WireElement[] = []) {
+    const session = acquireSceneSession(tab)!;
+    const sock = lastSocket();
+    const binding = new FakeBinding();
+    binding.session = session;
+    binding.pending = pending;
+    session.bindCanvas(binding);
+    sock.open();
+    sock.frame(scene(["e1"], 1, { conflicted: true }));
+    return { tab, session, sock, binding };
+  }
+
+  afterEach(() => setNotifyHandler(() => {}));
+
+  test("a stroke drawn while Reload from disk's request is out is not sent, and goes once the answer is dealt with", async () => {
+    const said: string[] = [];
+    setNotifyHandler((msg) => said.push(msg));
+    const f = conflictedBoard();
+    const chosen = await resolutionChosen(f.tab, "reload");
+    draw(f, "stroke", bufferOf("e1", "stroke"));
+    const whileOut = { pushed: pushed(f.sock), unsaved: isDirty(f.tab) };
+    // The Reload reaches the server, whose session never held the stroke. It
+    // takes the disk's scene, which every attachment hears as an update, and
+    // the board mirrors that under its stroke.
+    f.sock.frame({ type: "update", version: 2, elements: [elem("e1", 3, { isDeleted: true }), elem("on-disk", 2)] });
+    mirror(f, bufferOf("on-disk", "stroke"));
+    const heard = pushed(f.sock);
+    chosen.answer(answered(DISK, 2));
+    await chosen.done;
+    const after = { pushed: pushed(f.sock), stillTheBoards: f.binding.pending.map((el) => el.id) };
+    // The server takes the stroke over the disk's scene, and writes it: its
+    // scene is the disk's element and the stroke, as the board's is.
+    f.sock.frame({ type: "push-ok", version: 3, changed: true });
+    f.sock.frame({ type: "flush", dirty: false, mtime_ns: "3000000000" });
+
+    expect({ whileOut, heard, after, said, end: { content: f.tab.content, unsaved: isDirty(f.tab), conflicted: f.tab.diskConflicted ?? false } }).toEqual({
+      whileOut: { pushed: [], unsaved: true },
+      heard: [],
+      after: { pushed: [["stroke"]], stillTheBoards: [] },
+      said: ["Reload of boards/b.excalidraw was not applied: the tab was edited while it read. The tab keeps its text."],
+      end: { content: bufferOf("on-disk", "stroke"), unsaved: false, conflicted: false },
+    });
+  });
+
+  test("a stroke drawn while Overwrite disk's request is out is not sent, not at the snapshot the Overwrite sends either, and goes once its answer is taken", async () => {
+    const f = conflictedBoard();
+    const chosen = await resolutionChosen(f.tab, "overwrite");
+    draw(f, "stroke", bufferOf("e1", "stroke"));
+    const whileOut = pushed(f.sock);
+    overwriteHeard(f.sock);
+    const heard = pushed(f.sock);
+    chosen.answer(answered(E1, 1));
+    await chosen.done;
+
+    expect({ whileOut, heard, after: pushed(f.sock), content: f.tab.content, conflicted: f.tab.diskConflicted ?? false }).toEqual({
+      whileOut: [], heard: [], after: [["stroke"]], content: bufferOf("e1", "stroke"), conflicted: false,
+    });
+  });
+
+  test("a background picked while the request is out is not sent, and goes once the answer is dealt with", async () => {
+    const PICKED = { viewBackgroundColor: "#123456" };
+    const f = conflictedBoard();
+    const chosen = await resolutionChosen(f.tab, "overwrite");
+    f.binding.pendingAppState = PICKED;
+    f.binding.flushPendingLocal();
+    const whileOut = f.sock.frames("push").length;
+    chosen.answer(answered(E1, 1));
+    await chosen.done;
+
+    expect({ whileOut, sent: f.sock.frames("push").map((p) => p.appState) }).toEqual({ whileOut: 0, sent: [PICKED] });
+  });
+
+  test.each([
+    ["a Reload the server refuses", "reload", REFUSED],
+    ["a Reload whose request the transport gives up on", "reload", () => new Error("the request timed out")],
+    ["an Overwrite the server refuses", "overwrite", () => new ApiError(503, "the workspace is busy")],
+  ] as const)("%s: the stroke held while it was out goes", async (_what, action, failure) => {
+    const f = conflictedBoard();
+    const chosen = await resolutionChosen(f.tab, action);
+    draw(f, "stroke", bufferOf("e1", "stroke"));
+    const whileOut = pushed(f.sock);
+    chosen.refuse(failure());
+    await chosen.done;
+
+    expect({ whileOut, after: pushed(f.sock) }).toEqual({ whileOut: [], after: [["stroke"]] });
+  });
+
+  describe("a push queued behind one on the wire as the request goes out", () => {
+    /// Two strokes drawn before the choice: `a` is on the wire and `b` waits
+    /// for its ack.
+    function queued(): Board {
+      const f = conflictedBoard();
+      f.binding.pending.push(elem("a", 2));
+      f.binding.flushPendingLocal();
+      f.binding.pending.push(elem("b", 2));
+      f.binding.flushPendingLocal();
+      mirror(f, bufferOf("e1", "a", "b"));
+      return f;
+    }
+    const ack = (f: Board, version: number) => f.sock.frame({ type: "push-ok", version, changed: true });
+
+    test("is not sent at that push's ack, and goes in its turn once a refusal is dealt with", async () => {
+      const f = queued();
+      const chosen = await resolutionChosen(f.tab, "reload");
+      ack(f, 2);
+      const atTheAck = { pushed: pushed(f.sock), unsaved: isDirty(f.tab), unflushed: isDocUnflushed(f.tab.id) };
+      chosen.refuse(REFUSED());
+      await chosen.done;
+      const after = pushed(f.sock);
+      ack(f, 3);
+
+      expect({ atTheAck, after, unsaved: isDirty(f.tab), pushInDoubt: f.tab.unresolvedLivePush === true }).toEqual({
+        atTheAck: { pushed: [["a"]], unsaved: true, unflushed: true },
+        after: [["a"], ["b"]],
+        unsaved: false,
+        pushInDoubt: false,
+      });
+    });
+
+    test("waits for the push on the wire where the answer comes before its ack", async () => {
+      const f = queued();
+      const chosen = await resolutionChosen(f.tab, "overwrite");
+      chosen.answer(answered(E1, 1));
+      await chosen.done;
+      const atTheAnswer = pushed(f.sock);
+      ack(f, 2);
+
+      expect({ atTheAnswer, atTheAck: pushed(f.sock) }).toEqual({ atTheAnswer: [["a"]], atTheAck: [["a"], ["b"]] });
+    });
+
+    // Held at its turn, it is still a push with no known outcome: a save
+    // that had fallen back waits for it as for one on the wire.
+    test("held at its turn, keeps a save that had fallen back from writing the buffer", async () => {
+      vi.useFakeTimers();
+      const write = vi.spyOn(api, "write").mockResolvedValue({ mtime: 3, mtime_ns: "3000000000" });
+      const f = queued();
+      const saving = saveTab(f.tab);
+      // The flush wait ends, and the save waits for the push on the wire.
+      await vi.advanceTimersByTimeAsync(SCENE_FLUSH_TIMEOUT_MS + 1);
+      const chosen = await resolutionChosen(f.tab, "reload");
+      ack(f, 2);
+      await vi.advanceTimersByTimeAsync(SCENE_FALLBACK_SETTLE_MS + 1);
+      await saving;
+      const held = { writes: write.mock.calls.length, pushed: pushed(f.sock), pushInDoubt: f.tab.unresolvedLivePush === true };
+      chosen.refuse(REFUSED());
+      await chosen.done;
+
+      expect({ held, after: pushed(f.sock) }).toEqual({
+        held: { writes: 0, pushed: [["a"]], pushInDoubt: true },
+        after: [["a"], ["b"]],
+      });
+    });
+
+    // A socket's snapshot comes before anything else on it.
+    test("held at its turn on a socket the session then replaced, goes on the next one once, after that socket's snapshot", async () => {
+      const f = queued();
+      const chosen = await resolutionChosen(f.tab, "reload");
+      ack(f, 2);
+      // The session redials on its own, as after a classic save healed it.
+      f.session.degrade();
+      f.session.healAfterFallbackSave();
+      const next = lastSocket();
+      next.open();
+      chosen.refuse(REFUSED());
+      await chosen.done;
+      const beforeItsSnapshot = pushed(next);
+      next.frame(scene(["e1", "a"], 2, { conflicted: true }));
+
+      expect({ another: next !== f.sock, first: pushed(f.sock), beforeItsSnapshot, after: pushed(next) }).toEqual({
+        another: true, first: [["a"]], beforeItsSnapshot: [], after: [["b"]],
+      });
+    });
+
+    // The person chose the disk's scene over the one that held both strokes,
+    // and the board is seeded again from the answer: a stroke of the scene
+    // that went, sent after the Reload, would come back on the server alone.
+    test.each([
+      ["the ack before the answer", true],
+      ["the answer before the ack", false],
+    ])("is dropped where the tab takes the disk's scene, %s: nothing of the scene that went is sent after the Reload", async (_order, ackFirst) => {
+      const f = queued();
+      const chosen = await resolutionChosen(f.tab, "reload");
+      if (ackFirst) ack(f, 2);
+      chosen.answer(answered(DISK, 3));
+      await chosen.done;
+      if (!ackFirst) ack(f, 2);
+
+      expect({ pushed: pushed(f.sock), content: f.tab.content, unsaved: isDirty(f.tab), pushInDoubt: f.tab.unresolvedLivePush === true }).toEqual({
+        pushed: [["a"]], content: DISK, unsaved: false, pushInDoubt: false,
+      });
+    });
+  });
+
+  // Two requests out at once: the second was asked over the scene that held
+  // the stroke, and its answer puts the disk's scene in its place. The board
+  // is seeded again from that answer, so what it held is not offered again.
+  test("a stroke held for one Reload is not sent where the tab takes the disk's scene at a second, asked over that stroke", async () => {
+    const f = conflictedBoard();
+    const answers: ((response: Awaited<ReturnType<typeof api.resolveSessionConflict>>) => void)[] = [];
+    const sent = vi.spyOn(api, "resolveSessionConflict").mockImplementation(() => new Promise((resolve) => { answers.push(resolve); }));
+    const ask = async (nth: number) => {
+      const done = forceReloadFromDisk(f.tab.id);
+      await vi.waitFor(() => expect(confirmState.open).toBe(true));
+      resolveConfirm(true);
+      await vi.waitFor(() => expect(sent).toHaveBeenCalledTimes(nth));
+      return { done };
+    };
+    const first = await ask(1);
+    draw(f, "stroke", bufferOf("e1", "stroke"));
+    const second = await ask(2);
+    // Not applied: the tab was edited after the first was asked for.
+    answers[0]!(answered(DISK, 2));
+    await first.done;
+    const between = { pushed: pushed(f.sock), content: f.tab.content };
+    answers[1]!(answered(DISK, 2));
+    await second.done;
+
+    expect({ between, pushed: pushed(f.sock), content: f.tab.content }).toEqual({
+      between: { pushed: [], content: bufferOf("e1", "stroke") },
+      pushed: [],
+      content: DISK,
+    });
+  });
+
+  test("a second tab of the drawing is held too, and a drawing at another path is not", async () => {
+    const [first, second, elsewhere] = installTabs([
+      sceneTab({ content: E1, saved: E1 }),
+      sceneTab({ content: E1, saved: E1 }),
+      sceneTab({ path: "boards/other.excalidraw", content: E1, saved: E1 }),
+    ]);
+    boardOn(first!);
+    const sibling = boardOn(second!);
+    const other = boardOn(elsewhere!);
+    const chosen = await resolutionChosen(first!, "reload");
+    for (const board of [sibling, other]) {
+      board.binding.pending.push(elem("stroke", 2));
+      board.binding.flushPendingLocal();
+    }
+    const whileOut = { sibling: pushed(sibling.sock), other: pushed(other.sock) };
+    chosen.refuse(REFUSED());
+    await chosen.done;
+
+    expect({ whileOut, sibling: pushed(sibling.sock) }).toEqual({
+      whileOut: { sibling: [], other: [["stroke"]] },
+      sibling: [["stroke"]],
+    });
+  });
+
+  test("a session that takes the tab at the path while the request is out is held as the first was, at its own first snapshot too", async () => {
+    const f = conflictedBoard();
+    const chosen = await resolutionChosen(f.tab, "reload");
+    releaseSceneSession(f.tab.id, { immediate: true });
+    const next = boardOn(f.tab, [elem("stroke", 2)]);
+    const whileOut = { another: next.session !== f.session, pushed: pushed(next.sock) };
+    chosen.refuse(REFUSED());
+    await chosen.done;
+
+    expect({ whileOut, after: pushed(next.sock) }).toEqual({ whileOut: { another: true, pushed: [] }, after: [["stroke"]] });
+  });
+
+  // A save whose flush cannot complete falls back to a classic write of the
+  // buffer, which would carry the held stroke to the server ahead of the
+  // resolution as a push would.
+  test("a save asked for while the request is out writes the buffer no other way, and its session stays attached", async () => {
+    const write = vi.spyOn(api, "write").mockResolvedValue({ mtime: 3, mtime_ns: "3000000000" });
+    const f = conflictedBoard();
+    const chosen = await resolutionChosen(f.tab, "reload");
+    draw(f, "stroke", bufferOf("e1", "stroke"));
+    vi.useFakeTimers();
+    const saving = saveTab(f.tab);
+    await vi.advanceTimersByTimeAsync(SCENE_FLUSH_TIMEOUT_MS + SCENE_FALLBACK_SETTLE_MS + 1);
+    await saving;
+    const held = { writes: write.mock.calls.length, pushed: pushed(f.sock), state: f.tab.doc?.state, unsaved: isDirty(f.tab) };
+    chosen.refuse(REFUSED());
+    await chosen.done;
+
+    expect({ held, after: pushed(f.sock) }).toEqual({
+      held: { writes: 0, pushed: [], state: "attached", unsaved: true },
+      after: [["stroke"]],
+    });
+  });
+
+  // A guard: the hold is the request's, and ends with it.
+  test("a stroke drawn once the answer is dealt with goes at once", async () => {
+    const f = conflictedBoard();
+    const chosen = await resolutionChosen(f.tab, "overwrite");
+    chosen.answer(answered(E1, 1));
+    await chosen.done;
+    draw(f, "stroke", bufferOf("e1", "stroke"));
+
+    expect(pushed(f.sock)).toEqual([["stroke"]]);
   });
 });
 

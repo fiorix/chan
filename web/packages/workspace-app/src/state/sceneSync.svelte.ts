@@ -289,6 +289,30 @@ export type SceneCanvasBinding = {
 
 const registry = new Map<string, SceneSession>();
 
+/// The paths a resolution's request to the resolve route (a Reload's or an
+/// Overwrite's) is out for, each with the number of such requests. The server
+/// discards what its session at the path holds unwritten at a Reload, and
+/// writes it at an Overwrite, when the request reaches it, and it can reach
+/// it after a push the page sent later: a stroke drawn since the choice would
+/// be taken and then discarded, which comes back to the board as another
+/// writer's delete, or would move the session past the version the choice
+/// named and have it refused. So no session at such a path sends a push
+/// (`pushScene`, `drainQueued`), whichever tab it is for and whenever it took
+/// its tab; what was held goes once the answer is in.
+const resolutionsOut = new Map<string, number>();
+
+/// A resolution's request for `path` is out, or its answer has been dealt
+/// with. The last one in for a path lets the sessions there send again.
+function resolutionOutAt(path: string, out: boolean): void {
+  const n = (resolutionsOut.get(path) ?? 0) + (out ? 1 : -1);
+  if (n > 0) {
+    resolutionsOut.set(path, n);
+    return;
+  }
+  resolutionsOut.delete(path);
+  for (const session of [...registry.values()]) if (session.path === path) session.resolutionSettled();
+}
+
 /// The appState claim a session held when it was torn down, kept for the
 /// session its tab acquires next. A rename releases the session of the old
 /// path at once and the tab's host acquires one for the new path in the same
@@ -489,6 +513,11 @@ export class SceneSession {
   /// by the ack.
   private unacked: QueuedPush | null = null;
   private queued: QueuedPush | null = null;
+  /// Whether a push of this session's was held for a resolution's request
+  /// (`resolutionsOut`): one a canvas offered, which stays the canvas's, or
+  /// the queued one at its turn, which stays queued. What was held goes when
+  /// the last such request for the path is dealt with (`resolutionSettled`).
+  private heldForResolution = false;
   /// Elements and files released without a canvas survive until a new
   /// canvas can replay and offer them after the next socket's snapshot.
   private unboundClaims: QueuedPush | null = null;
@@ -610,11 +639,11 @@ export class SceneSession {
     if (this.canvasAdopted) this.binding?.applyUpdate({ elements: [], appState: this.sceneAppState() });
   }
 
-  /// A conflict resolution can take the disk without loading a new tab;
-  /// Restore can replace a board that adopted no live scene. Either drops
-  /// appState choices made on the scene the tab leaves: its claim ends and
-  /// a push still queued sends no appState. A push on the wire is the
-  /// authority's to answer.
+  /// A conflict resolution can take the disk without loading a new tab
+  /// (`tookDisk`); Restore can replace a board that adopted no live scene.
+  /// Either drops appState choices made on the scene the tab leaves: its
+  /// claim ends and a push still queued sends no appState. A push on the
+  /// wire is the authority's to answer.
   endAppStateClaim(): void {
     this.appStateClaim = null;
     if (this.queued !== null) {
@@ -644,10 +673,10 @@ export class SceneSession {
   /// among them, has no word of its own for the buffer, and one that has
   /// stopped owning the saves has left the tab to the classic path: the
   /// classic adoption stands for both. It stands for a Reload's answer too.
-  /// The board holds strokes no authority took, which no frame removes, so
-  /// the disk's scene reaches it only as the tab's buffer; and a Reload that
-  /// changes the scene sends an update and no snapshot, so only the answer
-  /// says its conflict is over.
+  /// A board can hold strokes no authority took, which no frame removes, so
+  /// the answer's scene goes into the tab's buffer and the board is seeded
+  /// again from it; and a Reload that changes the scene sends an update and
+  /// no snapshot, so only the answer says its conflict is over.
   takesResolution(took: ResolutionTook): boolean {
     if (took !== "server" || !this.boardAdopted || !this.ownsSaves()) return false;
     this.tab.diskConflicted = this.shadowConflicted;
@@ -776,6 +805,13 @@ export class SceneSession {
     // it, and the snapshot that heals also replays what stayed local.
     if (this.status === "degraded" || this.status === "off") return false;
     if (this.isReadOnlyAttach()) return false;
+    // A resolution's request for this path is on its way to the server. The
+    // elements and files stay the caller's, as for any push not taken, and
+    // an offered appState is this window's claim already.
+    if (resolutionsOut.has(this.path)) {
+      this.heldForResolution = true;
+      return false;
+    }
     // The authority replaces its appState with a push's, so a push that
     // offers keys, or takes along a claim no push carries yet, sends the
     // scene's whole appState with them laid over it.
@@ -1165,9 +1201,18 @@ export class SceneSession {
     if (typeof id === "string") this.shadowElements.set(id, el);
   }
 
+  /// Send the queued push in its turn, with nothing of this window's on the
+  /// wire. While a resolution's request for this path is out it stays
+  /// queued: its elements were taken from the canvas before the request went
+  /// out, and it goes when the answer is dealt with, or not at all where the
+  /// tab takes the disk's scene (`tookDisk`).
   private drainQueued(): void {
     const q = this.queued;
     if (!q) return;
+    if (resolutionsOut.has(this.path)) {
+      this.heldForResolution = true;
+      return;
+    }
     this.queued = null;
     if (q.elements.size === 0 && q.appState === null && q.files === null) return;
     // The authority replaces its appState with this push's, and a peer's
@@ -1184,6 +1229,54 @@ export class SceneSession {
       ...(q.appState !== null ? { appState: q.appState } : {}),
       ...(q.files !== null ? { files: q.files } : {}),
     });
+  }
+
+  /// The push on the wire is answered: the queued one takes its turn, and
+  /// with none left every push of this window's has a known outcome. A push
+  /// the drain puts on the wire, or one it holds queued for a resolution's
+  /// request, has none yet, and a fallback save waits for it too.
+  private pumpQueue(): void {
+    this.drainQueued();
+    if (!this.pushInFlight && this.queued === null) this.clearPushInFlight("settled");
+  }
+
+  /// No resolution's request is out for this session's path any more
+  /// (`resolutionsOut`): what was held goes. The queued push takes the turn
+  /// it was held at, on the socket it was queued for, and the canvas offers
+  /// again what it kept, with the appState claim after it. A session that
+  /// held nothing sends nothing.
+  resolutionSettled(): void {
+    if (!this.heldForResolution) return;
+    this.heldForResolution = false;
+    const up = this.ws !== null && this.ws.readyState === WebSocket.OPEN && this.haveSnapshot;
+    if (up && !this.pushInFlight && this.queued !== null) this.pumpQueue();
+    this.binding?.flushPendingLocal();
+    this.finishDeferredReplay();
+    this.offerAppStateClaim();
+    this.checkFlushWaiters();
+  }
+
+  /// Whether a resolution's request for this session's path is out, so that
+  /// the session sends no push.
+  holdsForResolution(): boolean {
+    return resolutionsOut.has(this.path);
+  }
+
+  /// The tab takes the disk's scene through a conflict's resolution, which
+  /// runs no load: its buffer is the answer's, and its board is seeded again
+  /// from it. What this session held of the scene that goes is void with it.
+  /// The appState claim ends (`endAppStateClaim`). The queued push is
+  /// dropped: its elements are of the scene the person gave up, and sent
+  /// after the Reload they would come back on the server alone, on no board.
+  /// And nothing held for the resolution's request is offered again when it
+  /// settles, since the board that held it is the one that goes. A push on
+  /// the wire is the authority's to answer.
+  tookDisk(): void {
+    this.endAppStateClaim();
+    this.heldForResolution = false;
+    if (this.queued === null) return;
+    this.queued = null;
+    if (!this.pushInFlight) this.clearPushInFlight("settled");
   }
 
   /// The backing file vanished on disk. Route into the missing-file
@@ -1363,10 +1456,7 @@ export class SceneSession {
           this.appStateClaim = null;
         }
         this.unacked = null;
-        this.drainQueued();
-        // A push the ack drains from the queue is on the wire in its
-        // turn, and a fallback save waits for it too.
-        if (!this.pushInFlight) this.clearPushInFlight("settled");
+        this.pumpQueue();
         this.confirmSaved();
         this.checkFlushWaiters();
         return;
@@ -1795,6 +1885,7 @@ export function sceneSyncRosterChanged(): void {
 export function resetSceneSyncForTests(): void {
   for (const s of [...registry.values()]) s.release({ immediate: true });
   registry.clear();
+  resolutionsOut.clear();
   for (const tabId of [...handedOnClaims.keys()]) takeHandedOnClaim(tabId);
   serverSupportsSceneSync = null;
 }
@@ -1818,6 +1909,11 @@ registerLiveSessionKind({
     // whatever released it owns the tab's next save.
     if (registry.get(t.id) !== session) return "refused";
     if (session.refusesFallback()) return "refused";
+    // While a resolution's request for the path is out the session holds its
+    // pushes, and the buffer goes no other way: a classic write of it would
+    // carry what was held to the server ahead of the resolution, as the push
+    // would have. The session stays as it is, and sends when the answer is in.
+    if (session.holdsForResolution()) return "refused";
     session.degrade();
     // Degrade stops new pushes. Only an ack of every queued push permits
     // a classic PUT; the finite wait can end with that fallback withheld.
@@ -1826,6 +1922,9 @@ registerLiveSessionKind({
   },
   release(tabId: string, immediate: boolean, leavingPath?: boolean) {
     releaseSceneSession(tabId, { immediate, leavingPath });
+  },
+  resolving(path: string, out: boolean) {
+    resolutionOutAt(path, out);
   },
   savePaused(tabId: string) {
     return registry.get(tabId)?.isOutagePaused() ?? false;
@@ -1837,7 +1936,7 @@ registerLiveSessionKind({
     registry.get(tabId)?.healAfterFallbackSave();
   },
   tookDisk(tabId: string) {
-    registry.get(tabId)?.endAppStateClaim();
+    registry.get(tabId)?.tookDisk();
   },
   // A session whose board holds its scene takes an Overwrite's answer: the
   // board's scene and the conflict with the disk are the session's word.

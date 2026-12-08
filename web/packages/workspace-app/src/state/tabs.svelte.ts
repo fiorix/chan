@@ -7213,9 +7213,9 @@ export type ResolvedText = {
 /// then keeps its text, the base it descends from and its marks, the status
 /// line says its text was not written, and its next save meets the server,
 /// settled now, as a write or a conflict. So does a drawing's tab wherever
-/// its session does not take the answer: on a Reload, whose text reaches a
-/// board only as the tab's buffer, and on an Overwrite while no board has
-/// adopted the session's scene or the session has stopped owning the saves.
+/// its session does not take the answer: on a Reload, whose scene the board
+/// is seeded from again, and on an Overwrite while no board has adopted the
+/// session's scene or the session has stopped owning the saves.
 function adoptConflictResolution(tab: FileTab, response: FileResponse, took: ResolutionTook): void {
   const live = liveFileTabById(tab.id) ?? tab;
   if (resolutionMetNoFile(response)) {
@@ -7708,8 +7708,9 @@ export type LiveSessionKind = {
   /// runs no load: its buffer is the answer's, and the user discarded with
   /// it whatever of this window's the session still held for the buffer
   /// that went. A document session resets itself in every state and takes
-  /// a snapshot, judged from the text the tab then has. A load tells a
-  /// session the same by releasing it while the tab loads.
+  /// a snapshot, judged from the text the tab then has. A drawing's session
+  /// ends its appState claim and drops the push it had queued. A load tells
+  /// a session the same by releasing it while the tab loads.
   tookDisk: (tabId: string) => void;
   /// `tabId` takes the answer of a disk conflict's resolution, which kept the
   /// text `took` names. A session that holds the tab's saves takes what the
