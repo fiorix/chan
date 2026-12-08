@@ -180,6 +180,9 @@ class Sock {
   /// page heard on it.
   pushes = 0;
   answers = 0;
+  /// The session object and version whose text the page last heard on this
+  /// socket, from a snapshot or an `updates` frame.
+  heard: { epoch: string; version: number } | null = null;
   constructor(readonly url: string) { w.socks.push(this); }
   param(name: string): string | null { return new URL(this.url, "http://localhost").searchParams.get(name); }
   get path(): string { return this.param("path") ?? ""; }
@@ -219,8 +222,17 @@ class Sess {
   leaving = false;
   /// When the session last answered an attach with a snapshot (`World.ticks`).
   snapshotAt = 0;
+  /// The text at each version the session has held whole (not those inside
+  /// one push of several updates).
+  texts = new Map<number, string>();
   constructor(readonly path: string, public text: string, public token: string | null) {
     this.epoch = `object-${(w.objects += 1)}`;
+    w.byEpoch.set(this.epoch, this);
+    this.noteText();
+  }
+  /// The session moved to a new version: its text there.
+  noteText(): void {
+    this.texts.set(this.version, this.text);
   }
 }
 
@@ -257,6 +269,12 @@ class World {
   /// question the person answered was about.
   ext = new Map<string, Map<string, "added" | "removed">>();
   decided = new Set<string>();
+  /// The pieces of the server's text as the page had heard it when the
+  /// person answered such a question: what the answer decided over, which
+  /// the server may have changed since unheard (`decided`).
+  decidedShown = new Set<string>();
+  /// Every session object, by id.
+  byEpoch = new Map<string, Sess>();
   /// What the person typed that the page has been told the server took: it
   /// has been in the tab's saved text.
   told = new Set<string>();
@@ -336,6 +354,14 @@ function noteExternal(path: string, before: string, after: string): void {
 /// program's removal of it. The page cannot tell that from a push that never
 /// arrived, so text of the person's that the page was never told had landed
 /// is not counted as brought back.
+///
+/// The other side of the same judgment: an answer decides over the server's
+/// text as the page had heard it (`decidedShown`), which the server may have
+/// changed since, unheard. Where another program then puts that text back,
+/// the page reads its own edit, built over that text, as not landed, and
+/// sends it on the text it was built over, so it takes out what the person
+/// chose to take out. Text the page had shown when the person answered is
+/// not counted as put there by another writer after the answer.
 function guard(path: string, before: string | null, after: string | null, how: string): void {
   if (before === null) return;
   const had = new Set(tokensOf(before));
@@ -346,7 +372,7 @@ function guard(path: string, before: string | null, after: string | null, how: s
     if (did === "removed" && !had.has(x) && has.has(x)) {
       violate("overwrite", `${how} brought back ${x}, which another writer removed: ${JSON.stringify(before)} -> ${JSON.stringify(after)}`);
     }
-    if (did === "added" && had.has(x) && !has.has(x)) {
+    if (did === "added" && had.has(x) && !has.has(x) && !w.decidedShown.has(x)) {
       violate("overwrite", `${how} removed ${x}, which another writer put there: ${JSON.stringify(before)} -> ${JSON.stringify(after)}`);
     }
   }
@@ -371,6 +397,7 @@ function applyUpdate(s: Sess, clientID: string, to: string): void {
   fan(s, { type: "updates", version: s.version, epoch: s.epoch, updates: [{ clientID, changes }] });
   s.version += 1;
   s.text = to;
+  s.noteText();
 }
 
 /// The flusher's write: the session's text into the file, said to every
@@ -487,6 +514,7 @@ function readFrame(sock: Sock): void {
       fan(s, { type: "updates", version: s.version, epoch: s.epoch, updates: push.updates });
       s.version += push.updates.length;
       s.text = next.toString();
+      s.noteText();
       s.dirty = true;
     }
     sock.inbound.push({ type: "push-ok", version: s.version, epoch: s.epoch });
@@ -932,6 +960,10 @@ function decided(): void {
   for (const s of w.sessions.values()) for (const x of tokensOf(s.text)) w.decided.add(x);
   for (const f of w.files.values()) for (const x of tokensOf(f.text)) w.decided.add(x);
   for (const text of w.lastText.values()) for (const x of tokensOf(text)) w.decided.add(x);
+  for (const sock of w.socks) {
+    if (sock.readyState !== 1 || sock.heard === null) continue;
+    for (const x of tokensOf(w.byEpoch.get(sock.heard.epoch)?.texts.get(sock.heard.version))) w.decidedShown.add(x);
+  }
 }
 
 function deliverWatch(): void {
@@ -954,6 +986,10 @@ function deliverFrame(sock: Sock): void {
   if (sock.readyState !== 1) return;
   if (frame.type === "push-ok" || frame.type === "push-stale" || frame.type === "error") sock.answers += 1;
   if (typeof frame.epoch === "string") w.heard.add(frame.epoch);
+  if (frame.type === "snapshot") sock.heard = { epoch: frame.epoch as string, version: frame.version as number };
+  if (frame.type === "updates") {
+    sock.heard = { epoch: frame.epoch as string, version: (frame.version as number) + (frame.updates as unknown[]).length };
+  }
   w.removedHeard = frame.type === "removed" ? { sock, step: w.step } : w.removedHeard?.sock === sock ? null : w.removedHeard;
   if (frame.type === "__close") {
     sock.readyState = 3;
@@ -1208,6 +1244,7 @@ const EVENTS: Record<string, Event> = {
     fan(s, { type: "updates", version: s.version, epoch: s.epoch, updates: [{ clientID: "peer", changes }] });
     s.version += 1;
     s.text = to;
+    s.noteText();
     s.dirty = true;
     // The peer leaves again, and the last attachment's leaving writes.
     if (s.socks.size === 0) flush(s);
@@ -1234,6 +1271,7 @@ const EVENTS: Record<string, Event> = {
     fan(s, { type: "updates", version: s.version, epoch: s.epoch, updates: [{ clientID: "peer", changes }] });
     s.version += 1;
     s.text = to;
+    s.noteText();
     s.dirty = true;
     // The peer leaves again, and the last attachment's leaving writes.
     if (s.socks.size === 0) flush(s);
@@ -2186,6 +2224,16 @@ const SCHEDULES: Record<string, readonly string[]> = {
     "extEdit type peer type dial wsAll overwriteServer extEdit",
     "extEdit type peer type dial wsAll overwriteServer revert srvRead wsAll revert",
     "extEdit type dial peer ws ws overwriteServer wsAll",
+  ],
+  "an Overwrite chosen over text another program changed unheard and then put back takes out what the person chose over, and asks over any other text": [
+    "reload peer type dial ws ws revert overwriteServer revert",
+    "peer type dial ws ws revert overwriteServer revert drop t1 dial wsAll",
+    "peer type dial ws ws revert overwriteServer revert drop reap t1 dial wsAll",
+    "peer type dial ws ws revert overwriteServer drop revert reap t1 dial wsAll",
+    "peer type dial ws ws revert overwriteServer revert wsAll srvClosed wsAll save http",
+    // Another text put there after the answer is asked about.
+    "peer type dial ws ws revert overwriteServer extEdit drop t1 dial wsAll",
+    "peer type dial ws ws revert overwriteServer extEdit drop reap t1 dial wsAll",
   ],
 };
 
