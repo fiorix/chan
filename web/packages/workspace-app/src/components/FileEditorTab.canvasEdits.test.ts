@@ -1579,27 +1579,36 @@ describe("a live drawing", () => {
   const shownIds = (board: ReturnType<typeof excalidrawBoard>) =>
     board.elements.map((e) => (e as { id: string }).id).sort();
 
-  test("a reload within the session's linger shows what the session holds and pushes nothing of the file's", async () => {
+  // A load releases the drawing's session at once, as any end of the tab's
+  // eligibility does, and the tab takes a session again when it ends.
+  test("a reload takes the drawing's session again, whose snapshot shows what the server holds, and pushes nothing of the file's", async () => {
     const { tab, board, socket, reads } = await attachedDrawing();
     socket.frame({ type: "update", version: 2, elements: [PEER], appState: { viewBackgroundColor: BACKGROUND } });
     await vi.waitFor(() => expect(board.appState.viewBackgroundColor).toBe(BACKGROUND));
     vi.useFakeTimers();
     // The read answers the file, which holds neither the peer's element nor
     // its background. The board reseeds from it when the load ends and binds
-    // again after that, and the bind's replay puts the session's scene back.
+    // to the session the tab takes then, whose snapshot puts the server's
+    // scene back.
     const loading = reloadTabFromDisk(tab.id);
     await vi.advanceTimersByTimeAsync(0);
+    const released = socket.readyState === 3;
     await reads.finish(DRAWING);
     await loading;
+    await vi.advanceTimersByTimeAsync(0);
+    const next = sceneSockets.at(-1)!;
+    next.open();
+    next.frame({ ...snapshotOf(tab, { elements: [ON_DISK, PEER], appState: { viewBackgroundColor: BACKGROUND } }), version: 2 });
     await vi.advanceTimersByTimeAsync(400);
     vi.useRealTimers();
 
     expect({
+      released,
       board: shownIds(board),
       background: board.appState.viewBackgroundColor,
-      pushes: socket.pushes(),
+      pushes: [...socket.pushes(), ...next.pushes()],
       sockets: sceneSockets.length,
-    }).toEqual({ board: ["on-disk", "peer"], background: BACKGROUND, pushes: [], sockets: 1 });
+    }).toEqual({ released: true, board: ["on-disk", "peer"], background: BACKGROUND, pushes: [], sockets: 2 });
   });
 
   test("a buffer written without the board, as a conflict's resolution writes it, reseeds a bound board with no replay over it", async () => {
@@ -2051,31 +2060,88 @@ describe("a live drawing", () => {
     });
   });
 
+  /// A Reload of a drawing in conflict with the disk, whose request the test
+  /// answers, with what the status line says meanwhile.
+  function reloadAnswered(tab: FileTab) {
+    let answer!: (response: Awaited<ReturnType<typeof api.resolveSessionConflict>>) => void;
+    vi.spyOn(api, "resolveSessionConflict").mockImplementation(() => new Promise((resolve) => { answer = resolve; }));
+    const said: string[] = [];
+    setNotifyHandler((msg) => said.push(msg));
+    return {
+      said,
+      notApplied: () => said.some((m) => m.includes("was not applied")),
+      answer: (response: Record<string, unknown>) =>
+        answer({ path: tab.path, mtime: 2, disk_conflicted: false, writable: true, ...response } as
+          Awaited<ReturnType<typeof api.resolveSessionConflict>>),
+    };
+  }
+  const conflictedOf = (tab: FileTab) => ({
+    ...snapshotOf(tab, { elements: [ON_DISK], appState: {} }), dirty: true, conflicted: true,
+  });
+
+  // Source shows the drawing's text and holds no live session of its own. A
+  // session the board held, kept through a lingering release, would read the
+  // tab as attached and judge a Reload answered meanwhile by the board's
+  // edits, of which typing in Source makes none.
+  test("a switch to Source releases the drawing's session at once, so text typed there while Reload from disk is out is kept", async () => {
+    const THEIRS = { id: "theirs", type: "rectangle", version: 1, versionNonce: 9, isDeleted: false };
+    const { tab, socket } = await attachedDrawing();
+    socket.frame(conflictedOf(tab));
+    const reloading = reloadAnswered(tab);
+    vi.useFakeTimers();
+    const reload = forceReloadFromDisk(tab.id);
+    await vi.advanceTimersByTimeAsync(0);
+    resolveConfirm(true);
+    await vi.advanceTimersByTimeAsync(0);
+    setMode(tab, "source");
+    await tick();
+    const released = { session: sceneSessionFor(tab.id) === undefined, closed: socket.readyState === 3,
+      state: tab.doc?.state ?? null };
+    const view = EditorView.findFromDOM(document.querySelector<HTMLElement>(".cm-content")!)!;
+    view.dispatch({ changes: { from: view.state.doc.length, insert: "\n" }, userEvent: "input.type" });
+    await vi.advanceTimersByTimeAsync(50);
+    const typed = tab.content;
+    reloading.answer({
+      content: JSON.stringify({ type: "excalidraw", version: 2, source: "chan", elements: [THEIRS], appState: {}, files: {} }),
+      mtime_ns: "2000000000", authority_version: 2,
+    });
+    await reload;
+    await vi.advanceTimersByTimeAsync(0);
+    vi.useRealTimers();
+    setNotifyHandler(() => {});
+
+    expect({ released, typed: typed.endsWith("\n"), kept: tab.content === typed, notApplied: reloading.notApplied() }).toEqual({
+      released: { session: true, closed: true, state: null }, typed: true, kept: true, notApplied: true,
+    });
+  });
+
   test("a background picked on a degraded session and reloaded away stays away", async () => {
     const { tab, board, socket, reads } = await attachedDrawing({ shown: true });
     vi.useFakeTimers();
     sceneSessionFor(tab.id)!.degrade();
     board.pickBackground(PICKED);
     await vi.advanceTimersByTimeAsync(250);
-    // The tab reads its file again, and the read ends inside the session's
-    // linger, so the board binds again to the session it had.
+    // The tab reads its file again: its session is released as the load
+    // starts, and the board binds to the session the tab takes once it ends.
     const loading = reloadTabFromDisk(tab.id);
     await vi.advanceTimersByTimeAsync(0);
     await reads.finish(DRAWING);
     await loading;
     await vi.advanceTimersByTimeAsync(400);
     const reloaded = { background: board.appState.viewBackgroundColor, buffer: tab.content.includes(PICKED) };
-    // The session heals at the next snapshot on its socket.
-    socket.frame(snapshotOf(tab, { elements: [ON_DISK], appState: {} }));
+    // That session attaches at its snapshot.
+    const next = sceneSockets.at(-1)!;
+    next.open();
+    next.frame(snapshotOf(tab, { elements: [ON_DISK], appState: {} }));
     await vi.advanceTimersByTimeAsync(400);
     vi.useRealTimers();
 
     expect({
       reloaded,
-      offered: backgroundsPushed(socket),
+      offered: [...backgroundsPushed(socket), ...backgroundsPushed(next)],
       background: board.appState.viewBackgroundColor,
       sockets: sceneSockets.length,
-    }).toEqual({ reloaded: { background: "#ffffff", buffer: false }, offered: [], background: "#ffffff", sockets: 1 });
+    }).toEqual({ reloaded: { background: "#ffffff", buffer: false }, offered: [], background: "#ffffff", sockets: 2 });
   });
 
   // A reload the server's resolve route answers runs no load: the tab takes

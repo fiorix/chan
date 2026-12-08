@@ -651,9 +651,12 @@
   /// Live scene-session lifecycle for canvas tabs, the shape of the doc
   /// effect above: eligibility inputs tracked, the acquire untracked (its
   /// size gate reads tab.content), release lingering so a cross-pane move
-  /// keeps the socket + shadow. A drawing that stops being eligible
-  /// releases with the linger too. It tracks `sessionRetakes` as the doc
-  /// effect does.
+  /// keeps the socket + shadow. A drawing that stops being eligible (Source
+  /// mode, a load, a missing file) releases at once, as a document does: a
+  /// session left to linger would read the tab as attached while no board
+  /// shows it, and judge a Reload answered meanwhile by the board's edits,
+  /// of which typing in Source makes none. It tracks `sessionRetakes` as the
+  /// doc effect does.
   let sceneSession: SceneSession | null = $state(null);
   $effect(() => {
     const eligible = isSceneSyncEligible(tab);
@@ -661,7 +664,7 @@
     sessionRetakes(tabId);
     untrack(() => {
       sceneSession = eligible ? acquireSceneSession(tab) : null;
-      if (!eligible) releaseSceneSession(tabId);
+      if (!eligible) releaseSceneSession(tabId, { immediate: true });
     });
     return () =>
       untrack(() => {
