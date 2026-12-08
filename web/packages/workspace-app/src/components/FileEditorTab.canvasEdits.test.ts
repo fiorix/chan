@@ -2008,10 +2008,14 @@ describe("a live drawing", () => {
   // The board takes it, and serializes it in its own form; that is the
   // Reload's own change, not an edit since the choice, and a stroke drawn
   // before the choice is the scene the person gave up.
+  // chan-server follows that update with a clean flush naming the file's
+  // time, which can also come before the answer.
   test.each([
-    ["a clean board", false],
-    ["a stroke drawn while Reload from disk asked", true],
-  ] as const)("%s, the Reload's update heard before its answer: the tab takes the disk's scene, sends nothing it gave up and reads flushed", async (_what, drawn) => {
+    ["a clean board", false, false],
+    ["a stroke drawn while Reload from disk asked", true, false],
+    ["a clean board, the update's flush heard too", false, true],
+    ["a stroke drawn while Reload from disk asked, the update's flush heard too", true, true],
+  ] as const)("%s, the Reload's update heard before its answer: the tab takes the disk's scene, sends nothing it gave up and reads flushed", async (_what, drawn, flushed) => {
     const THEIRS = { id: "theirs", type: "rectangle", version: 1, versionNonce: 9, isDeleted: false };
     const pushedIds = (socket: SceneSocket) =>
       socket.pushes().map((p) => (p.elements as { id: string }[]).map((el) => el.id));
@@ -2030,6 +2034,7 @@ describe("a live drawing", () => {
     resolveConfirm(true);
     await vi.advanceTimersByTimeAsync(250);
     socket.frame({ type: "update", version: 2, elements: [{ ...ON_DISK, version: 2, isDeleted: true }, THEIRS] });
+    if (flushed) socket.frame({ type: "flush", dirty: false, mtime_ns: "2000000000" });
     await vi.advanceTimersByTimeAsync(250);
     answer({
       path: tab.path, content: JSON.stringify({ type: "excalidraw", version: 2, source: "chan", elements: [THEIRS], appState: {}, files: {} }),

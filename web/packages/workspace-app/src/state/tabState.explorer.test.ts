@@ -2192,7 +2192,17 @@ const SCHEDULES: Record<string, readonly string[]> = {
 /// Schedules that break a rule, each pinned as the open defect it is. An
 /// event written with a leading "!" is let through where the walks would
 /// hold it back.
-const OPEN: Record<string, string> = {};
+const OPEN: Record<string, string> = {
+  // A second tab's first load takes typing while it reads, and its first
+  // attach's Overwrite server text replaces the session's text, which holds
+  // the first tab's typed line.
+  "a second tab typed into while it loads overwrites the first tab's line": "dial wsAll type sibling srvRead siblingType http dial wsAll dlgOverwrite",
+  // A removal the watcher reports while a session that has heard nothing
+  // holds the tab, then the session's socket lost: the tab reads saved over
+  // no file.
+  "a removal heard under a session that then drops leaves the tab reading saved": "remove dial watch drop t35",
+  "a removal heard under a degraded session that then drops leaves the tab reading saved": "t35 remove watch t35 dial drop",
+};
 
 describe.each(Object.entries(SCHEDULES))("%s", (_what, schedules) => {
   test.each(schedules)("%s", async (events) => {

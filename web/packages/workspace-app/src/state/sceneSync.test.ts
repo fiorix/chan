@@ -2433,7 +2433,10 @@ describe("a drawing's pushes while a resolution of its path is out", () => {
     // lays what it holds over that update and mirrors it into the tab. That
     // is the Reload's own change, and what the board held before the choice
     // is the scene the person gave up.
-    test("a Reload whose own update is heard and mirrored before its answer takes the disk's scene, and the queued push goes with the scene given up", async () => {
+    test.each([
+      ["", false],
+      [", the update's clean flush heard too", true],
+    ] as const)("a Reload whose own update is heard and mirrored before its answer%s takes the disk's scene, and the queued push goes with the scene given up", async (_how, flushed) => {
       const said: string[] = [];
       setNotifyHandler((msg) => said.push(msg));
       const f = queued();
@@ -2441,6 +2444,7 @@ describe("a drawing's pushes while a resolution of its path is out", () => {
       // The server took a before the Reload reached it; b waits, held.
       ack(f, 2);
       f.sock.frame({ type: "update", version: 3, elements: [elem("e1", 3, { isDeleted: true }), elem("a", 3, { isDeleted: true }), elem("on-disk", 2)] });
+      if (flushed) f.sock.frame({ type: "flush", dirty: false, mtime_ns: WRITTEN });
       mirror(f, bufferOf("on-disk", "b"));
       chosen.answer(answered(DISK, 3));
       await chosen.done;
