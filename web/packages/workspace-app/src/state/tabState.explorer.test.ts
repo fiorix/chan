@@ -30,6 +30,10 @@
 // happen in the state it meets is skipped, so every list is a schedule and a
 // failing one is minimised by dropping events.
 //
+// Every run replays the named schedules (`SCHEDULES`). The random walks and
+// the guided search, which find new ones, run only in vitest's `explore` mode
+// (`EXPLORE`, at the end of the file).
+//
 // The events: the person types at the document's end, above its last line
 // and inside it, switches between the source and the rendered editor, which
 // mounts the editor again, saves, reloads, answers each question each
@@ -1525,7 +1529,13 @@ if (Object.keys(OPEN).length > 0) {
   });
 }
 
-describe("bounded exploration breaks no rule", () => {
+/// The walks and the search take minutes, so they run only where a run asks
+/// for them, by vitest's mode: `vitest run --mode explore` on this file. The
+/// named schedules above run in every run, and say what the exploration has
+/// found. A run in any other mode reports these four as skipped.
+const EXPLORE = (import.meta as { env?: { MODE?: string } }).env?.MODE === "explore";
+
+describe.runIf(EXPLORE)("bounded exploration breaks no rule", () => {
   test.each(SEEDS)("random walks, seed %i", async (seed) => {
     const failing: Outcome[] = [];
     for (let i = 0; i < WALKS; i += 1) {
