@@ -1477,6 +1477,7 @@ dependencies = [
  "profile",
  "rand 0.8.6",
  "reqwest",
+ "ring",
  "rust-embed",
  "rustrict",
  "serde",

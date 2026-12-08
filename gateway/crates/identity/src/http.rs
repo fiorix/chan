@@ -3264,21 +3264,13 @@ async fn validate_token(
 /// persistence sink filters too.
 fn sanitize_devserver_display_name(raw: &str) -> Option<String> {
     const MAX: usize = 64;
-    // Zero-width space/joiner/non-joiner, ZWNBSP (BOM), and the bidi
-    // embedding/override/isolate controls: invisible or
-    // order-mangling, so dropped outright (a space would add a
-    // visible gap mid-word). Control characters (C0/C1 via
-    // `is_control`, covers ANSI escapes) map to a space instead so
+    // Invisible and order-mangling code points are dropped outright (a
+    // space would add a visible gap mid-word). Control characters (C0/C1
+    // via `is_control`, covers ANSI escapes) map to a space instead so
     // words stay separated, then whitespace runs collapse.
-    let invisible = |c: char| {
-        matches!(
-            c,
-            '\u{200B}'..='\u{200D}' | '\u{FEFF}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
-        )
-    };
     let mapped: String = raw
         .chars()
-        .filter(|c| !invisible(*c))
+        .filter(|c| !is_invisible_char(*c))
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect();
     let collapsed = mapped.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -3290,6 +3282,16 @@ fn sanitize_devserver_display_name(raw: &str) -> Option<String> {
         end -= 1;
     }
     Some(collapsed[..end].trim_end().to_string())
+}
+
+/// Zero-width space, joiner and non-joiner, ZWNBSP (BOM), and the bidi
+/// embedding, override and isolate controls: invisible or order-mangling
+/// in a name another person reads.
+pub(crate) fn is_invisible_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{200B}'..='\u{200D}' | '\u{FEFF}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+    )
 }
 
 /// Bundle the audit-only request context (`client_ip` + `user_agent`)

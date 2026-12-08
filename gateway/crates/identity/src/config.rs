@@ -7,6 +7,7 @@ use url::Url;
 
 use crate::devserver_control_client::DevserverControlClient;
 use crate::profile_client::ProfileClient;
+use crate::providers::oidc::{Issuer, Label, OidcProvider, OidcSettings};
 use crate::providers::{
     github::GitHubProvider, gitlab::GitLabProvider, google::GoogleProvider, Provider,
 };
@@ -366,17 +367,19 @@ enum OAuthClientPair {
     MissingSecret,
 }
 
+/// A provider variable's value, trimmed, or `None` when it is unset, empty
+/// or only whitespace: a deployment that lists every key, as an
+/// `EnvironmentFile` template or an orchestrator secret does, sets the ones
+/// it does not use to the empty string.
+fn provider_value(raw: Option<String>) -> Option<String> {
+    raw.map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+}
+
 impl OAuthClientPair {
-    /// Classify one provider's raw values. A value that is empty or only
-    /// whitespace counts as unset: a deployment that lists every key, as
-    /// an `EnvironmentFile` template or an orchestrator secret does, sets
-    /// the ones it does not use to the empty string.
+    /// Classify one provider's raw values; see [`provider_value`].
     fn from_raw(id: Option<String>, secret: Option<String>) -> Self {
-        let set = |raw: Option<String>| {
-            raw.map(|value| value.trim().to_owned())
-                .filter(|value| !value.is_empty())
-        };
-        match (set(id), set(secret)) {
+        match (provider_value(id), provider_value(secret)) {
             (Some(id), Some(secret)) => Self::Complete { id, secret },
             (None, Some(_)) => Self::MissingId,
             (Some(_), None) => Self::MissingSecret,
@@ -385,8 +388,95 @@ impl OAuthClientPair {
     }
 }
 
-/// Register every OAuth provider whose client pair `var` configures, and
-/// refuse a pair with only one half set. `var` is the environment lookup,
+/// The variables of the OpenID Connect provider, in the order a refusal
+/// names them.
+const OIDC_VARS: [&str; 4] = [
+    "OIDC_ISSUER",
+    "OIDC_CLIENT_ID",
+    "OIDC_CLIENT_SECRET",
+    "OIDC_LABEL",
+];
+
+/// What the OpenID Connect variables amount to: the empty-pair rule over
+/// four values. Not `Debug`: `Complete` holds the client secret.
+enum OidcVars {
+    /// None is set: the provider is off.
+    Absent,
+    /// All four are set, trimmed.
+    Complete {
+        issuer: String,
+        client_id: String,
+        client_secret: String,
+        label: String,
+    },
+    /// Some are set and these are not.
+    Missing(Vec<&'static str>),
+}
+
+impl OidcVars {
+    /// Classify the raw values of [`OIDC_VARS`], in that order; see
+    /// [`provider_value`].
+    fn from_raw(raw: [Option<String>; 4]) -> Self {
+        let values = raw.map(provider_value);
+        let missing: Vec<&'static str> = OIDC_VARS
+            .iter()
+            .zip(&values)
+            .filter(|(_, value)| value.is_none())
+            .map(|(name, _)| *name)
+            .collect();
+        match values {
+            [Some(issuer), Some(client_id), Some(client_secret), Some(label)] => Self::Complete {
+                issuer,
+                client_id,
+                client_secret,
+                label,
+            },
+            _ if missing.len() == OIDC_VARS.len() => Self::Absent,
+            _ => Self::Missing(missing),
+        }
+    }
+}
+
+/// The OpenID Connect provider `var` configures, if any. Every refusal
+/// names variables and rules, never a value: the secret is one of the four,
+/// and the others may hold a pasted secret by mistake.
+fn oidc_from_vars(var: &impl Fn(&str) -> Option<String>) -> anyhow::Result<Option<OidcProvider>> {
+    match OidcVars::from_raw(OIDC_VARS.map(var)) {
+        OidcVars::Absent => Ok(None),
+        OidcVars::Missing(missing) => {
+            let (names, verb) = match missing.as_slice() {
+                [one] => ((*one).to_owned(), "is"),
+                [rest @ .., last] => (format!("{} and {last}", rest.join(", ")), "are"),
+                [] => unreachable!("Missing holds at least one name"),
+            };
+            anyhow::bail!(
+                "{names} {verb} unset or empty but another OIDC variable is set; set all four of \
+                 OIDC_ISSUER, OIDC_CLIENT_ID, OIDC_CLIENT_SECRET and OIDC_LABEL, or none"
+            )
+        }
+        OidcVars::Complete {
+            issuer,
+            client_id,
+            client_secret,
+            label,
+        } => {
+            let issuer =
+                Issuer::parse(&issuer).map_err(|rule| anyhow::anyhow!("OIDC_ISSUER {rule}"))?;
+            let label =
+                Label::parse(&label).map_err(|rule| anyhow::anyhow!("OIDC_LABEL {rule}"))?;
+            Ok(Some(OidcProvider::new(OidcSettings {
+                issuer,
+                client_id,
+                client_secret,
+                label,
+            })?))
+        }
+    }
+}
+
+/// Register every OAuth provider whose client pair `var` configures, and the
+/// OpenID Connect provider when its four variables are set; refuse a pair
+/// with only one half set and a partial OIDC set. `var` is the environment lookup,
 /// a parameter so the registration rules are testable without touching
 /// the process environment.
 fn providers_from_vars(
@@ -432,9 +522,13 @@ fn providers_from_vars(
     if let Some((id, secret)) = pair("GITLAB_CLIENT_ID", "GITLAB_CLIENT_SECRET")? {
         providers.push(Arc::new(GitLabProvider::new(id, secret)?));
     }
+    if let Some(oidc) = oidc_from_vars(&var)? {
+        providers.push(Arc::new(oidc));
+    }
     if providers.is_empty() {
         anyhow::bail!(
-            "no providers configured (set at least one of GITHUB / GOOGLE / GITLAB CLIENT_ID + CLIENT_SECRET)"
+            "no providers configured (set at least one of GITHUB / GOOGLE / GITLAB CLIENT_ID + CLIENT_SECRET, \
+             or all of OIDC_ISSUER, OIDC_CLIENT_ID, OIDC_CLIENT_SECRET and OIDC_LABEL)"
         );
     }
     Ok(providers)
@@ -692,6 +786,12 @@ fn validate_wireguard_endpoint(raw: &str, position: usize) -> anyhow::Result<()>
 
 fn required_origin(name: &str) -> anyhow::Result<Url> {
     let raw = std::env::var(name).with_context(|| format!("{name} is required"))?;
+    parse_origin(name, &raw)
+}
+
+/// `raw` as the value of the origin variable `name`: an http(s) origin
+/// alone, its host lowercased and a default port dropped by the parser.
+fn parse_origin(name: &str, raw: &str) -> anyhow::Result<Url> {
     let url: Url = raw
         .trim()
         .parse()
@@ -1119,6 +1219,235 @@ mod tests {
                 "{value:?}: {message}"
             );
         }
+    }
+
+    // Values of the four OIDC variables, each valid, that a refusal must
+    // never print.
+    const OIDC_SENTINELS: [&str; 4] = [
+        "https://issuer-sentinel.example.test/realms/chan",
+        "oidc-id-sentinel-41c2",
+        "oidc-secret-sentinel-7e9d",
+        "Label Sentinel 2b5f",
+    ];
+
+    fn oidc_vars(values: [&str; 4]) -> Vec<(&'static str, String)> {
+        OIDC_VARS
+            .iter()
+            .zip(values)
+            .map(|(name, value)| (*name, value.to_owned()))
+            .collect()
+    }
+
+    fn assert_no_oidc_value(message: &str) {
+        for value in OIDC_SENTINELS {
+            assert!(!message.contains(value), "{message}");
+        }
+    }
+
+    #[test]
+    fn a_partial_oidc_set_refuses_naming_every_missing_variable() {
+        let github = [
+            ("GITHUB_CLIENT_ID", ID_SENTINEL.to_owned()),
+            ("GITHUB_CLIENT_SECRET", SECRET_SENTINEL.to_owned()),
+        ];
+        // Every proper, non-empty subset of the four, with the rest unset,
+        // empty or blank.
+        for mask in 1u8..15 {
+            for unset in [None, Some(""), Some(" \t")] {
+                let mut vars: Vec<(&str, String)> = github.to_vec();
+                let mut missing = Vec::new();
+                for (index, name) in OIDC_VARS.iter().enumerate() {
+                    if mask & (1 << index) != 0 {
+                        vars.push((name, OIDC_SENTINELS[index].to_owned()));
+                    } else {
+                        missing.push(*name);
+                        if let Some(value) = unset {
+                            vars.push((name, value.to_owned()));
+                        }
+                    }
+                }
+                let message = refusal(providers_from_vars(lookup(vars), None));
+                for name in OIDC_VARS {
+                    let named = message
+                        .split(" unset or empty")
+                        .next()
+                        .unwrap()
+                        .contains(name);
+                    assert_eq!(named, missing.contains(&name), "{name}: {message}");
+                }
+                assert!(
+                    message.contains("set all four of OIDC_ISSUER, OIDC_CLIENT_ID, OIDC_CLIENT_SECRET and OIDC_LABEL, or none"),
+                    "{message}"
+                );
+                assert_no_oidc_value(&message);
+                assert!(!message.contains(ID_SENTINEL) && !message.contains(SECRET_SENTINEL));
+            }
+        }
+    }
+
+    #[test]
+    fn the_partial_oidc_refusal_reads_as_a_sentence() {
+        let message = refusal(providers_from_vars(
+            lookup(oidc_vars([OIDC_SENTINELS[0], OIDC_SENTINELS[1], "", ""])),
+            None,
+        ));
+        assert!(
+            message.starts_with(
+                "OIDC_CLIENT_SECRET and OIDC_LABEL are unset or empty but another OIDC variable is set"
+            ),
+            "{message}"
+        );
+        let message = refusal(providers_from_vars(
+            lookup(oidc_vars([
+                "",
+                OIDC_SENTINELS[1],
+                OIDC_SENTINELS[2],
+                OIDC_SENTINELS[3],
+            ])),
+            None,
+        ));
+        assert!(
+            message.starts_with("OIDC_ISSUER is unset or empty but"),
+            "{message}"
+        );
+        let message = refusal(providers_from_vars(
+            lookup(oidc_vars([OIDC_SENTINELS[0], "", "", ""])),
+            None,
+        ));
+        assert!(
+            message.starts_with(
+                "OIDC_CLIENT_ID, OIDC_CLIENT_SECRET and OIDC_LABEL are unset or empty"
+            ),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn an_oidc_only_deployment_registers_one_labelled_provider() {
+        let padded = OIDC_SENTINELS.map(|value| format!("  {value}\n"));
+        for values in [OIDC_SENTINELS.map(str::to_owned), padded] {
+            let providers = providers_from_vars(
+                lookup(
+                    OIDC_VARS
+                        .iter()
+                        .zip(values)
+                        .map(|(name, value)| (*name, value)),
+                ),
+                None,
+            )
+            .expect("an OIDC-only deployment starts");
+            assert_eq!(provider_names(&providers), ["oidc"]);
+            assert_eq!(providers[0].label(), Some(OIDC_SENTINELS[3]));
+        }
+        // Beside the fixed providers, OIDC comes last.
+        let vars = packaged_identity_env()
+            .into_iter()
+            .chain(
+                [
+                    ("GITHUB_CLIENT_ID", ID_SENTINEL),
+                    ("GITHUB_CLIENT_SECRET", SECRET_SENTINEL),
+                ]
+                .map(|(name, value)| (name.to_owned(), value.to_owned())),
+            )
+            .chain(
+                oidc_vars(OIDC_SENTINELS)
+                    .into_iter()
+                    .map(|(name, value)| (name.to_owned(), value)),
+            )
+            .collect::<Vec<_>>();
+        let providers = providers_from_vars(lookup(vars), None).unwrap();
+        assert_eq!(provider_names(&providers), ["github", "oidc"]);
+        assert_eq!(providers[0].label(), None);
+    }
+
+    #[test]
+    fn an_invalid_oidc_issuer_refuses_without_printing_it() {
+        for issuer in [
+            "http://issuer-sentinel.example.test",
+            "https://issuer-sentinel.example.test/realm chan",
+            "https://issuer-sentinel.example.test/?q=1",
+            "https://issuer-sentinel.example.test/#f",
+            "https://user@issuer-sentinel.example.test",
+            "issuer-sentinel.example.test",
+            "https://issuer-sentinel.example.test/r\u{e9}alm",
+        ] {
+            let mut values = OIDC_SENTINELS;
+            values[0] = issuer;
+            let message = refusal(providers_from_vars(lookup(oidc_vars(values)), None));
+            assert!(
+                message.starts_with("OIDC_ISSUER must be an https URL"),
+                "{issuer}: {message}"
+            );
+            assert!(!message.contains("issuer-sentinel"), "{message}");
+            assert_no_oidc_value(&message);
+        }
+        let mut values: [String; 4] = OIDC_SENTINELS.map(str::to_owned);
+        values[0] = format!("https://issuer-sentinel.example.test/{}", "a".repeat(512));
+        let message = refusal(providers_from_vars(
+            lookup(OIDC_VARS.iter().zip(values).map(|(n, v)| (*n, v))),
+            None,
+        ));
+        assert!(message.starts_with("OIDC_ISSUER must be"), "{message}");
+        assert!(!message.contains("issuer-sentinel"), "{message}");
+    }
+
+    #[test]
+    fn an_invalid_oidc_label_refuses_without_printing_it() {
+        let long = "Label Sentinel ".repeat(5);
+        for label in [
+            long.as_str(),
+            "Label\u{200B}Sentinel",
+            "Label\u{1b}Sentinel",
+            "Label\u{202E}Sentinel",
+        ] {
+            let mut values = OIDC_SENTINELS;
+            values[3] = label;
+            let message = refusal(providers_from_vars(lookup(oidc_vars(values)), None));
+            assert!(
+                message.starts_with(
+                    "OIDC_LABEL must be 1 to 64 characters with no control or invisible characters"
+                ),
+                "{label:?}: {message}"
+            );
+            assert!(!message.contains("Sentinel"), "{message}");
+            assert_no_oidc_value(&message);
+        }
+    }
+
+    #[test]
+    fn the_oidc_callback_is_the_normalised_base_url_with_its_path() {
+        let cfg = Config {
+            base_url: parse_origin("BASE_URL", "https://Name.Example.NET:443").unwrap(),
+            ..test_config("https://proxy.example.test")
+        };
+        assert_eq!(
+            cfg.redirect_uri("oidc").as_str(),
+            "https://name.example.net/auth/oidc/callback"
+        );
+        for refused in [
+            "https://name.example.net/gw",
+            "https://name.example.net/?x=1",
+            "https://user@name.example.net",
+        ] {
+            assert!(parse_origin("BASE_URL", refused).is_err(), "{refused}");
+        }
+    }
+
+    #[test]
+    fn the_no_providers_refusal_names_oidc() {
+        let message = refusal(providers_from_vars(
+            lookup(Vec::<(&str, &str)>::new()),
+            None,
+        ));
+        assert!(
+            message.contains(
+                "or all of OIDC_ISSUER, OIDC_CLIENT_ID, OIDC_CLIENT_SECRET and OIDC_LABEL"
+            ),
+            "{message}"
+        );
+        // All four set but blank is the same as unset.
+        let message = refusal(providers_from_vars(lookup(oidc_vars([" "; 4])), None));
+        assert!(message.contains("no providers configured"), "{message}");
     }
 
     #[test]

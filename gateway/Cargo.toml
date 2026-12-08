@@ -128,6 +128,9 @@ rand = "0.8"
 # trust reqwest's bundled roots names `rustls-tls` itself, and the WireGuard
 # agent hands its client chan-tls's config instead.
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-manual-roots", "stream"] }
+# The signature primitives identity verifies OpenID Connect ID tokens with:
+# the version rustls and chan-tls already link, so it adds no crate.
+ring = "0.17"
 rust-embed = "8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

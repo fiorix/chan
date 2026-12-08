@@ -4,13 +4,16 @@
 //! 1. produce an authorize URL with state + PKCE,
 //! 2. exchange the callback code for a verified user info record.
 //!
-//! Wired providers: GitHub, Google, GitLab. Adding another provider
-//! is one new file plus wiring in `Config::from_env`. Microsoft and
-//! Apple are intentionally excluded -- Microsoft because tenant
-//! admins can mint unverified-email accounts that would defeat our
-//! email-as-link key, Apple because the OAuth setup (signing key,
-//! team id, key id, JWT client secret rotation) is high-touch for
-//! the value it adds at this scale.
+//! Wired providers: GitHub, Google, GitLab at fixed endpoints, and one
+//! generic OpenID Connect issuer the operator configures ([`oidc`]).
+//! Adding another provider is one new file or module plus wiring in
+//! `Config::from_env`. Microsoft and Apple are intentionally excluded --
+//! Microsoft because tenant admins can mint unverified-email accounts
+//! that would defeat our email-as-link key, Apple because the OAuth setup
+//! (signing key, team id, key id, JWT client secret rotation) is
+//! high-touch for the value it adds at this scale. A generic issuer is
+//! different from Microsoft because the operator chooses it, and so
+//! vouches for the emails it marks verified.
 
 use async_trait::async_trait;
 use oauth2::basic::BasicClient;
@@ -25,6 +28,7 @@ use crate::error::Result;
 pub mod github;
 pub mod gitlab;
 pub mod google;
+pub mod oidc;
 
 /// Hard ceiling on a single token-exchange request. The outer `auth_callback`
 /// is bounded at 15s; this 8s ceiling leaves room for userinfo reads inside
