@@ -9834,7 +9834,7 @@ describe("a file that goes while the page cannot hear the session that holds its
 
     expect({ redialing, ended: reads() }).toEqual({
       redialing: { state: "reconnecting", read: 0, missing: false, tab: "helloY", unsaved: false },
-      ended: { missing: true, tab: "helloY", unsaved: false },
+      ended: { missing: true, tab: "helloY", unsaved: true },
     });
   });
 
@@ -9948,7 +9948,7 @@ describe("a file that goes while the page cannot hear the session that holds its
     await micro();
 
     expect({ ...reads(), state: writer().doc?.state ?? null, loads: route.loads() }).toEqual({
-      missing: true, tab: "helloY", unsaved: false, state: "degraded", loads: 0,
+      missing: true, tab: "helloY", unsaved: true, state: "degraded", loads: 0,
     });
   });
 
@@ -9961,7 +9961,7 @@ describe("a file that goes while the page cannot hear the session that holds its
     await vi.advanceTimersByTimeAsync(400);
     await micro();
 
-    expect({ ...reads(), probes: probe.mock.calls.length }).toEqual({ missing: false, tab: "helloY", unsaved: false, probes: 1 });
+    expect({ ...reads(), probes: probe.mock.calls.length }).toEqual({ missing: false, tab: "helloY", unsaved: true, probes: 1 });
   });
 
   test("a redial refused with no word from the watcher, the file still there: the files route is asked once, nothing is loaded, and the tab keeps its text", async () => {
@@ -9975,7 +9975,78 @@ describe("a file that goes while the page cannot hear the session that holds its
     await micro();
 
     expect({ ...reads(), state: writer().doc?.state ?? null, read: route.reads(), loads: route.loads() }).toEqual({
-      missing: false, tab: "helloY", unsaved: false, state: "degraded", read: 1, loads: 0,
+      missing: false, tab: "helloY", unsaved: true, state: "degraded", read: 1, loads: 0,
     });
+  });
+});
+
+describe("a session the server refuses for good at a redial", () => {
+  /// The server's answer to the redial: a refusal no later dial changes.
+  async function refused(reason: string, message: string) {
+    const next = last();
+    next.open();
+    next.inbound.push({ type: "hello" }, { type: "error", reason, message });
+    await next.drain();
+    next.drop();
+    await micro();
+  }
+  const marked = () => ({ tab: writer().content, saved: writer().saved, unsaved: isDirty(writer()), mark: writer().unresolvedLiveSave === true,
+    line: writer().saveError ?? null, held: isDocSavePaused(writer()), state: writer().doc?.state ?? null });
+
+  // The session that took the text is not there to write it, and no other
+  // will be: nothing says the file holds what the tab names as saved.
+  test.each([
+    ["attach-failed", "not found: notes/a.md"],
+    ["doc-too-large", "this document is too large to keep a recovery copy of its unsaved text"],
+  ])("Y taken by the server and not written, the socket lost, and the redial refused as %s: the tab reads unsaved, and its saves are the files route's", async (reason, message) => {
+    const f = await setup();
+    vi.spyOn(api, "read").mockResolvedValue({ path: "notes/a.md", content: "hello", mtime: 1, mtime_ns: "1000000000",
+      writable: true } as Awaited<ReturnType<typeof api.read>>);
+    await confirmed(f, "Y");
+    f.authority.lose(f.socket); f.socket.drop();
+    await micro();
+    const before = marked();
+    await vi.advanceTimersByTimeAsync(500);
+    await refused(reason, message);
+
+    expect({ before, after: marked() }).toEqual({
+      before: { tab: "helloY", saved: "helloY", unsaved: false, mark: false, line: null, held: true, state: "reconnecting" },
+      after: { tab: "helloY", saved: "helloY", unsaved: true, mark: true, line: SENTENCES.stoppedUnwritten, held: false, state: "degraded" },
+    });
+  });
+
+  test("text typed since the server's last word, the socket lost, and the redial refused: the tab reads unsaved, and the line says the server did not confirm those edits", async () => {
+    const f = await setup();
+    vi.spyOn(api, "read").mockResolvedValue({ path: "notes/a.md", content: "hello", mtime: 1, mtime_ns: "1000000000",
+      writable: true } as Awaited<ReturnType<typeof api.read>>);
+    await confirmed(f, "Y");
+    f.authority.lose(f.socket); f.socket.drop();
+    append(f.view, "Z"); await micro();
+    await vi.advanceTimersByTimeAsync(500);
+    await refused("attach-failed", "not found: notes/a.md");
+    const m = marked();
+
+    expect({ tab: m.tab, saved: m.saved, unsaved: m.unsaved, mark: m.mark, held: m.held }).toEqual({
+      tab: "helloYZ", saved: "helloY", unsaved: true, mark: true, held: false,
+    });
+    expect(m.line).toMatch(/^Save unconfirmed: /);
+  });
+
+  // A guard: a first dial the server refuses has heard nothing of a server
+  // that held the tab's text, and the tab's saved text is the files route's.
+  test("a first dial refused for good: the tab reads saved, as the files route left it", async () => {
+    resetLayout([fileTab({ id: "writer", mode: "source", content: "hello", saved: "hello" })]);
+    vi.spyOn(api, "read").mockResolvedValue({ path: "notes/a.md", content: "hello", mtime: 1, mtime_ns: "1000000000",
+      writable: true } as Awaited<ReturnType<typeof api.read>>);
+    acquireDocSession(readTab("writer")!);
+    const socket = last();
+    socket.open();
+    socket.inbound.push({ type: "hello" }, { type: "error", reason: "attach-failed", message: "not editable text" });
+    await socket.drain();
+    socket.drop();
+    await micro();
+    const m = marked();
+
+    expect({ unsaved: m.unsaved, mark: m.mark, line: m.line, state: m.state }).toEqual({ unsaved: false, mark: false, line: null, state: "degraded" });
   });
 });

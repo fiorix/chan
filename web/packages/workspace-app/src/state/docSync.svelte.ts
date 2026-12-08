@@ -742,6 +742,14 @@ export class DocSession {
   /// edit (`holdsTextBuiltEdit`). Null where the unconfirmed edits are all
   /// the editor's own change sets.
   private textBuilt: string | null = null;
+  /// The server refused an attach for good (an error frame no redial
+  /// changes, which answers no push of this session's). It attached the
+  /// page to no session, so none of its is known to hold, or to be about to
+  /// write, text this session heard it take: where that text is not known
+  /// written the end marks the tab unsaved (`settleMarkAtEnd`). A push
+  /// refused for good is another matter: the session that refused it holds
+  /// its text and writes it.
+  private attachRefused = false;
 
   private cursors = new Map<number, PeerCursor>();
   private cursorTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1074,6 +1082,9 @@ export class DocSession {
   /// named the live channel or said nothing. Where the last word said the
   /// text was written and only a socket lost since leaves it out of date,
   /// that text is recorded for the tab's next session (`writtenBeforeLoss`).
+  /// A session whose attach the server refused for good marks the tab too,
+  /// save held or not, where it had heard the server before and the text is
+  /// not known written.
   private settleMarkAtEnd(): void {
     writtenBeforeLoss.delete(this.tabId);
     if (this.textKnownWritten()) {
@@ -1083,6 +1094,12 @@ export class DocSession {
     if (this.lastWordSaysWritten()) writtenBeforeLoss.set(this.tabId, this.shadowText.toString());
     if (this.flushWaiters.length > 0) {
       withholdLiveSave(this.tab, this.tab.saveError ?? DOC_SAVE_SENTENCES.stoppedUnwritten);
+    } else if (this.attachRefused && this.haveSnapshot) {
+      // With no save held, a session that ends over text the server has not
+      // written leaves that write to the server. One whose attach the server
+      // refused for good knows of no server session left to make it: the tab
+      // reads unsaved until the files route takes its text.
+      withholdLiveSave(this.tab, this.tab.saveError ?? this.endedUnconfirmedReason());
     }
   }
 
@@ -2428,6 +2445,7 @@ export class DocSession {
           this.clearPushInFlight("settled");
         }
         if (permanent) {
+          if (!refused) this.attachRefused = true;
           this.stop("degraded");
           // An attach refused for good can be one that found no file.
           if (f.reason === "attach-failed") checkFileAfterRefusedAttach(this.tabId, this.path);
