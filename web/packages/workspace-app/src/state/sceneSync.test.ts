@@ -3074,6 +3074,67 @@ describe("the disk side a drawing's conflict holds", () => {
     expect(named(chosen)).toEqual({ version: 1, epoch: null, diskMtimeNs: null, diskSide: "9090909090909090" });
   });
 
+  // A read of the path is the scene session's freshest word of the side, as
+  // it is a document session's: an Overwrite refused over a side the
+  // conflict took in, and its question asked again answered no, names the
+  // read's side the next time it is chosen, with no read of its own.
+  test("a read after a refusal gives the session the side it names, which a later Overwrite names", async () => {
+    const f = conflictedBoard();
+    f.sock.frame({ type: "conflict", active: true, disk_mtime_ns: "1600000000", disk_side: "aaaaaaaaaaaaaaaa" });
+    const error = "the drawing changed since this choice was asked; nothing was resolved";
+    const resolve = vi.spyOn(api, "resolveSessionConflict")
+      .mockRejectedValueOnce(new ApiError(409, error, { error, code: "stale_resolution" }))
+      .mockRejectedValue(new Error("offline"));
+    const read = vi.spyOn(api, "read").mockResolvedValue({ path: f.tab.path, content: f.tab.content, mtime: 1, mtime_ns: "100",
+      authority_version: 1, disk_conflicted: true, conflict_disk_mtime_ns: "1700000000", conflict_disk_side: "bbbbbbbbbbbbbbbb",
+      writable: true });
+    const done = overwriteDiskConflict(f.tab.id);
+    await vi.waitFor(() => expect(confirmState.open).toBe(true));
+    resolveConfirm(true);
+    await vi.waitFor(() => expect(confirmState.open && confirmState.message.includes("changed after")).toBe(true));
+    resolveConfirm(false);
+    await done;
+    const later = overwriteDiskConflict(f.tab.id);
+    await vi.waitFor(() => expect(confirmState.open).toBe(true));
+    resolveConfirm(true);
+    await later;
+    const named = resolve.mock.calls.map((call) => {
+      const over = call[2] as { diskMtimeNs?: string | null; diskSide?: string };
+      return [over.diskMtimeNs, over.diskSide];
+    });
+
+    expect({ named, reads: read.mock.calls.length }).toEqual({
+      named: [["1600000000", "aaaaaaaaaaaaaaaa"], ["1700000000", "bbbbbbbbbbbbbbbb"]], reads: 1,
+    });
+  });
+
+  // The question asked again decides over the freshest word of the side: a
+  // conflict frame heard after the read that asked it names a later side
+  // than the read did, which the yes names.
+  test("a conflict frame heard after the read that asked again is what the yes names", async () => {
+    const f = conflictedBoard();
+    const error = "the drawing changed since this choice was asked; nothing was resolved";
+    const resolve = vi.spyOn(api, "resolveSessionConflict")
+      .mockRejectedValueOnce(new ApiError(409, error, { error, code: "stale_resolution" }))
+      .mockRejectedValue(new Error("offline"));
+    vi.spyOn(api, "read").mockResolvedValue({ path: f.tab.path, content: f.tab.content, mtime: 1, mtime_ns: "100",
+      authority_version: 1, disk_conflicted: true, conflict_disk_mtime_ns: "1700000000", conflict_disk_side: "bbbbbbbbbbbbbbbb",
+      writable: true });
+    const done = overwriteDiskConflict(f.tab.id);
+    await vi.waitFor(() => expect(confirmState.open).toBe(true));
+    resolveConfirm(true);
+    await vi.waitFor(() => expect(confirmState.open && confirmState.message.includes("changed after")).toBe(true));
+    f.sock.frame({ type: "conflict", active: true, disk_mtime_ns: "1800000000", disk_side: "cccccccccccccccc" });
+    resolveConfirm(true);
+    await done;
+    const named = resolve.mock.calls.map((call) => {
+      const over = call[2] as { diskMtimeNs?: string | null; diskSide?: string };
+      return [over.diskMtimeNs, over.diskSide];
+    });
+
+    expect(named).toEqual([[DISK_SIDE_MTIME, DISK_SIDE_NAME], ["1800000000", "cccccccccccccccc"]]);
+  });
+
   // A guard: a server of the previous release names no disk side on a
   // snapshot or a read. With no side named, the Overwrite reads the path
   // first, whatever time the tab was told, and names what that read names.

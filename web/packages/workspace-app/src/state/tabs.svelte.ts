@@ -11687,10 +11687,13 @@ export async function overwriteDiskConflict(tabId: string): Promise<void> {
 /// and writes nothing: the page reads the path once and, where a disk
 /// conflict still stands, asks again, and a yes again names what the tab
 /// shows then, never what the read names, which the editor may not have
-/// shown (`askReloadAgain`); the disk side it decides over is the one the
-/// read named (`readDisk`), by its time and its name. It sends nothing more
-/// where the conflict is over, the person says no, or the read fails.
-async function askOverwriteDisk(tabId: string, message: string, readDisk?: ConflictDisk): Promise<void> {
+/// shown (`askReloadAgain`). The disk side it decides over is the freshest
+/// word of it as the person answers (`conflictDiskOf`): the read that asked
+/// it again named one, which the sessions at the path and the tab took, and
+/// a conflict frame heard after that read names a later one. It sends
+/// nothing more where the conflict is over, the person says no, or the read
+/// fails.
+async function askOverwriteDisk(tabId: string, message: string): Promise<void> {
   const ok = await uiConfirm({
     title: "Choose the live document or the disk file",
     message,
@@ -11712,12 +11715,10 @@ async function askOverwriteDisk(tabId: string, message: string, readDisk?: Confl
   try {
     // The disk side the conflict holds is the file this Overwrite decides
     // over: the server refuses it where its conflict took in another side
-    // since, at the same time included, or the file changed. A question
-    // asked again decides over the disk side the read that asked it named
-    // (`readDisk`), as the dialog's does, never the session's older conflict
-    // frame: the read can be ahead of the frame that tells of the side the
-    // conflict took in.
-    let disk = readDisk !== undefined ? readDisk : conflictDiskOf(asked);
+    // since, at the same time included, or the file changed. Its freshest
+    // word is a read's (the read that asked the question again, which the
+    // sessions at the path took) or a conflict frame heard since.
+    let disk = conflictDiskOf(asked);
     if (disk?.side === undefined) {
       const read = await readConflictSide(tabId, path);
       if (read === "stop") return;
@@ -11742,13 +11743,14 @@ async function askOverwriteDisk(tabId: string, message: string, readDisk?: Confl
       return;
     }
     // The conflict's disk side the read names is what the question asked
-    // again decides over, a drawing's as a document's: a read that names the
+    // again decides over, unless a conflict frame names a later one before
+    // the person answers, a drawing's as a document's: a read that names the
     // side the Overwrite was refused over is a word the server has not caught
-    // up with, and the conflict takes the file in.
+    // up with, and the conflict takes the file in. The sessions at the path
+    // took the read's side (`readToAskAgain`), and the tab takes it here.
     const live = liveFileTabById(tabId);
     if (live) takeConflictDisk(live, read);
-    await askOverwriteDisk(tabId, `${path} changed after Overwrite disk was chosen, and nothing was written. ${DOC_DISK_CONFLICT_BODY}`,
-      conflictDiskNamed(read));
+    await askOverwriteDisk(tabId, `${path} changed after Overwrite disk was chosen, and nothing was written. ${DOC_DISK_CONFLICT_BODY}`);
   }
 }
 

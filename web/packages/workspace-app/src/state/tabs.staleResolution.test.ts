@@ -151,7 +151,8 @@ registerLiveSessionKind({
 });
 
 /// The disk side each tab's session's conflict named, its file time and its
-/// name, as a live session kind answers it.
+/// name, as a live session kind answers it. A read of the path that names
+/// one is the session's freshest word of it, as the real kinds take it.
 const diskAt = new Map<string, ConflictDisk>();
 registerLiveSessionKind({
   save: async () => "classic",
@@ -162,6 +163,9 @@ registerLiveSessionKind({
   tookDisk: () => {},
   tookResolution: () => false,
   diskConflictAt: (tabId) => diskAt.get(tabId),
+  readConflictDisk: (path, disk) => {
+    if (readTab(TAB)?.path === path) diskAt.set(TAB, disk);
+  },
 });
 
 let resolveSpy: MockInstance;

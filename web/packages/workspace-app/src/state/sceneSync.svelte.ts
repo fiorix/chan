@@ -755,6 +755,14 @@ export class SceneSession {
     return this.shadowConflicted ? this.conflictDisk : undefined;
   }
 
+  /// A read of the path named the disk side the server's conflict holds
+  /// now. The read can be ahead of the frame that tells the session of a
+  /// side the conflict took in, so the freshest word, a frame's or a read's,
+  /// is what an Overwrite decides over, as for a document's session.
+  heardConflictDisk(disk: ConflictDisk): void {
+    this.conflictDisk = disk;
+  }
+
   /// True when the session is degraded specifically by a CONNECTION-class
   /// outage that is still retrying: the socket is down and the redial is
   /// live. The save path suppresses the classic PUT, which would hit the
@@ -2239,6 +2247,9 @@ registerLiveSessionKind({
   },
   diskConflictAt(tabId: string) {
     return registry.get(tabId)?.diskConflictAt();
+  },
+  readConflictDisk(path: string, disk: ConflictDisk) {
+    for (const session of registry.values()) if (session.path === path) session.heardConflictDisk(disk);
   },
   keptPastReload(tabId: string, answer: string) {
     return registry.get(tabId)?.keepsHeardScene(answer) ?? false;
