@@ -7804,6 +7804,46 @@ describe("a tmux window's commit, which keeps the layout as a cancel does", () =
       tab: "hello!", unsaved: false, writes: [], disk: "hello!", observer: "hello!",
     });
   });
+
+  test("a JSON tab in pretty mode, which no session carries, edited while the mode is up, then Enter: the tab keeps the edit the mode showed, unsaved over the base it had", async () => {
+    resetLayout([fileTab({ id: "writer", path: "notes/a.json", fileKind: "text", mode: "pretty", content: '{"a":1}',
+      saved: '{"a":1}' }), tmuxPane()]);
+    enterPaneMode();
+    // The tree editor writes the tab its pane hands it: the one the mode shows.
+    drafted().content = '{"a":2}';
+    const shown = drafted().content;
+    commitPaneMode();
+    expect({ shown, tab: writer().content, saved: writer().saved, unsaved: isDirty(writer()) }).toEqual({
+      shown: '{"a":2}', tab: '{"a":2}', saved: '{"a":1}', unsaved: true,
+    });
+  });
+
+  test.each([
+    ["before", "hello"],
+    ["after", "helloZ"],
+  ] as const)("another writer's edit heard, the socket lost and the session released while the mode is up, Z typed %s a Reload that reads the file, then Enter: the tab holds the text the mode showed (%s), over the read's base", async (when, kept) => {
+    const f = await twoWindows(true, [tmuxPane()]);
+    enterPaneMode();
+    await exclaimedElsewhere(f);
+    f.socket.drop();
+    const typeZ = async () => { append(f.view, "Z"); await micro(); };
+    if (when === "before") await typeZ();
+    releaseDocSession("writer", { immediate: true });
+    vi.spyOn(api, "readStream").mockResolvedValue({ path: "notes/a.md", content: "hello", mtime: 1, mtime_ns: "1000000000",
+      writable: true } as Awaited<ReturnType<typeof api.readStream>>);
+    await reloadTabFromDisk("writer");
+    handedTheShownCopy(f.view); await micro();
+    if (when === "after") await typeZ();
+    const shown = { tab: drafted().content, editor: text(f.view) };
+    commitPaneMode();
+    handedTheShownCopy(f.view); await micro();
+    const committed = { tab: writer().content, editor: text(f.view), saved: writer().saved, unsaved: isDirty(writer()) };
+    expect({ shown, committed, enterKeptIt: committed.tab === shown.tab }).toEqual({
+      shown: { tab: kept, editor: kept },
+      committed: { tab: kept, editor: kept, saved: "hello", unsaved: kept !== "hello" },
+      enterKeptIt: true,
+    });
+  });
 });
 
 describe("a classic save while Hybrid Nav is up runs as it does outside it", () => {
