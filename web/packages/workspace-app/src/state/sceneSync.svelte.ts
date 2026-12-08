@@ -243,6 +243,17 @@ const UNBOUND_FALLBACK_REASON =
 /// session-closed) recover through reconnect + snapshot instead.
 const PERMANENT_ERROR_REASONS = new Set(["attach-failed", "doc-too-large"]);
 
+/// Error reasons with which the server refuses a push whole and applies
+/// none of it: a move holds the session it wrote for its rename (`moving`),
+/// the server holds its editors for a storage reset (`resetting`), the
+/// session let its file go (`removed`), the push is no scene (`bad-scene`),
+/// or it is past the size limit (`doc-too-large`). Such a frame on the socket
+/// of the push on the wire is that push's answer. Other reasons say nothing
+/// of a push: a frame the server could not parse may have been any frame,
+/// and a closed session's refusal follows a `closed` frame that already
+/// stopped this one.
+const PUSH_REFUSAL_REASONS = new Set(["moving", "resetting", "removed", "bad-scene", "doc-too-large"]);
+
 /// The canvas half of a session (ExcalidrawCanvas.svelte implements it).
 /// The session calls it from its socket's frames and closes, from the replay
 /// `bindCanvas` makes when the canvas binds, from the save funnel
@@ -1574,11 +1585,12 @@ export class SceneSession {
       case "removed":
         this.fileWent();
         return;
-      case "error":
+      case "error": {
         console.warn("[chan] scene session error", this.path, f.reason, f.message);
         // The authority let its file go and refuses a push by that name: the
         // file is gone, whether or not `removed` reached this socket before
-        // the refusal's close.
+        // the refusal's close. `fileWent` settles the push, whose strokes
+        // are the tab's unsaved scene.
         if (f.reason === "removed") {
           this.fileWent();
           // The server closes the socket after its refusal. Where the word
@@ -1588,9 +1600,28 @@ export class SceneSession {
           if (this.removedHeld) this.closeSocket();
           return;
         }
-        if (f.reason !== undefined && PERMANENT_ERROR_REASONS.has(f.reason)) {
+        const permanent = f.reason !== undefined && PERMANENT_ERROR_REASONS.has(f.reason);
+        const pushOut = this.pushInFlight;
+        // A refusal of the push on the wire is its answer: the server applied
+        // none of it. The socket the server is closing is let go first, so
+        // nothing more goes out on it. The push's elements and files go back
+        // to the board, which offers them to the next snapshot's session, and
+        // the push is settled, so no push in doubt holds a save, Save here's
+        // included. A refusal the session outlives dials again, as the close
+        // would have.
+        if (pushOut && f.reason !== undefined && PUSH_REFUSAL_REASONS.has(f.reason)) {
+          this.closeSocket();
+          this.releaseUnaccepted();
+          this.queued = null;
+          this.clearPushInFlight("settled");
+          if (!permanent) {
+            this.onSocketClosed();
+            return;
+          }
+        }
+        if (permanent) {
           // With no push on the wire the refusal answers the attach.
-          this.attachRefused = !this.pushInFlight;
+          this.attachRefused = !pushOut;
           this.stopRetrying();
           this.degrade();
           // An attach refused for good can be one that found no file.
@@ -1599,6 +1630,7 @@ export class SceneSession {
         // The server closes the socket after an error frame; transient
         // reasons recover through the reconnect + snapshot path.
         return;
+      }
       case "closed":
         // Registry-initiated teardown (storage reset, shutdown): stop
         // for good, classic behaviors resume. No session of the server's is

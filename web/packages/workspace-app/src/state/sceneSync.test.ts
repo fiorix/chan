@@ -51,6 +51,7 @@ import {
   ownMoveIsOut,
   rekeyTabsForRename,
   reorderTab,
+  saveMissingTabHere,
   saveTab,
   scheduleAutosave,
   type FileTab,
@@ -1439,6 +1440,105 @@ describe("lifecycle", () => {
       detached: sock.closedByClient }).toEqual({
       missing: false, content: RECREATED, mtimeNs: "3000000000", conflicted: false, session: true, detached: true,
     });
+  });
+});
+
+// chan-server refuses a push whole, and applies none of it, by these names:
+// a move holds the session it wrote for its rename (`moving`), a storage
+// reset holds the editors (`resetting`), the scene does not parse
+// (`bad-scene`), or it is past the size limit (`doc-too-large`). Such a
+// refusal on the socket of the push on the wire answers that push: its
+// elements are the board's unsent strokes, and no push is in doubt.
+describe("a push the server refuses whole", () => {
+  const ids = (sock: FakeSocket) => sock.frames("push").map((p) => (p.elements as WireElement[]).map((el) => el.id));
+
+  beforeEach(() => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+  });
+
+  /// A board attached over nothing, its stroke on the wire, mirrored into
+  /// the tab.
+  function strokeOnTheWire() {
+    const [tab] = installTabs([sceneTab()]);
+    const { session, sock, binding } = attached(tab!);
+    binding.pending = [elem("stroke")];
+    binding.flushPendingLocal();
+    tab!.content = bufferOf("stroke");
+    return { tab: tab!, session, sock, binding };
+  }
+
+  test.each([["moving"], ["resetting"], ["bad-scene"]])("refused as %s: the stroke goes back to the board with no push in doubt, and the next snapshot's flush sends it once", (reason) => {
+    vi.useFakeTimers();
+    const { tab, sock, binding } = strokeOnTheWire();
+    sock.frame({ type: "error", message: "the push was not applied", reason });
+    sock.drop();
+    const refused = { pushUnanswered: tab.unresolvedLivePush === true, handed: binding.pending.map((el) => el.id),
+      state: tab.doc?.state };
+    vi.advanceTimersByTime(600);
+    const retry = lastSocket();
+    retry.open();
+    hello(retry);
+    retry.frame(snap());
+
+    expect({ refused, dials: sockets.length, resent: ids(retry), state: tab.doc?.state }).toEqual({
+      refused: { pushUnanswered: false, handed: ["stroke"], state: "reconnecting" },
+      dials: 2,
+      resent: [["stroke"]],
+      state: "attached",
+    });
+  });
+
+  test("refused as doc-too-large: the session stops for good, and no push is in doubt to hold the files route's save", async () => {
+    const { tab, sock, binding } = strokeOnTheWire();
+    sock.frame({ type: "error", message: "scene too big", reason: "doc-too-large" });
+    sock.drop();
+    const write = vi.spyOn(api, "write").mockResolvedValue({ mtime: 2, mtime_ns: "2000000000" });
+    await saveTab(tab);
+
+    expect({ pushUnanswered: tab.unresolvedLivePush === true, handed: binding.pending.map((el) => el.id),
+      state: tab.doc?.state, writes: write.mock.calls.length, wrote: String(write.mock.calls[0]?.[1]) }).toEqual({
+      pushUnanswered: false, handed: ["stroke"], state: "degraded", writes: 1, wrote: bufferOf("stroke"),
+    });
+  });
+
+  // A move another window asked for refuses this window's push, and the move
+  // takes the file away: the redial meets a session that let its file go,
+  // which says so after a snapshot that names no file. The stroke is the
+  // tab's unsaved scene, and Save here writes it.
+  test("refused as moving, then the move ends with the file gone: the tab is missing its file with no push in doubt, and Save here writes the stroke", async () => {
+    vi.useFakeTimers();
+    const { tab, sock } = strokeOnTheWire();
+    sock.frame({ type: "error", message: "the file is being moved; the edit was not applied and is sent again later", reason: "moving" });
+    sock.drop();
+    vi.advanceTimersByTime(600);
+    const retry = lastSocket();
+    retry.open();
+    hello(retry);
+    retry.frame(snap([], { mtime_ns: null }));
+    retry.frame({ type: "removed" });
+    // What the tab's host does for a tab missing its file.
+    if (tab.fileMissing !== null) releaseSceneSession(tab.id, { immediate: true });
+    vi.useRealTimers();
+    vi.spyOn(api, "read").mockRejectedValue(new ApiError(404, "not found"));
+    const write = vi.spyOn(api, "write").mockResolvedValue({ mtime: 2, mtime_ns: "2000000000" });
+    await saveMissingTabHere(tab.id);
+
+    expect({ missing: tab.fileMissing !== null, pushUnanswered: tab.unresolvedLivePush === true,
+      writes: write.mock.calls.length, wrote: String(write.mock.calls[0]?.[1]), line: tab.saveError ?? null }).toEqual({
+      missing: false, pushUnanswered: false, writes: 1, wrote: bufferOf("stroke"), line: null,
+    });
+  });
+
+  // A frame the server could not parse may have been any frame, and a
+  // closed session's refusal follows its `closed`: neither says what came of
+  // the push, which stays in doubt.
+  test.each([["malformed-frame"], ["session-closed"]])("an error named %s answers no push: the push on the wire stays in doubt", (reason) => {
+    vi.useFakeTimers();
+    const { tab, sock } = strokeOnTheWire();
+    sock.frame({ type: "error", message: "closing", reason });
+    sock.drop();
+
+    expect({ pushUnanswered: tab.unresolvedLivePush === true }).toEqual({ pushUnanswered: true });
   });
 });
 
