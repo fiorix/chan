@@ -4541,6 +4541,7 @@ function dropTabsById(ids: ReadonlySet<string>, detachSessions = false): void {
         found.side,
       );
     }
+    if (found.tab.kind === "file") draftLetsGoOfClosedFileTab(id);
   }
 }
 
@@ -4667,6 +4668,7 @@ async function closeTabOnce(
       now.side,
     );
   }
+  if (now.tab.kind === "file") draftLetsGoOfClosedFileTab(tabId);
   // Do NOT auto-collapse an empty Hybrid pane. Closing the last tab
   // should leave the pane in place rendering the empty landing so the
   // Hybrid structure survives a transient empty state. Use the explicit
@@ -5548,6 +5550,25 @@ function draftFollowsMove(moved: Tab): void {
     for (const tabs of [node.tabs, node.bTabs]) {
       const at = tabs?.findIndex((t) => t.kind === "file" && t.id === moved.id) ?? -1;
       if (tabs && at >= 0 && tabs[at] !== held) tabs[at] = held;
+    }
+  }
+}
+
+/// A close took file tab `tabId` out of the layout. A draft that is up holds
+/// the layout's file tabs, so it lets go of this one too: its pane stops
+/// drawing the tab and the tab's editor is unmounted, as a close outside the
+/// mode unmounts it. Left in the draft, the tab would keep an editor mounted
+/// over text the person closed, and a swap would mount that editor anew.
+function draftLetsGoOfClosedFileTab(tabId: string): void {
+  const draft = paneMode.active ? paneMode.draft : null;
+  if (!draft) return;
+  for (const node of Object.values(draft.nodes)) {
+    if (node.kind !== "leaf") continue;
+    const found = findTabInPane(node, tabId);
+    if (found?.tab.kind !== "file") continue;
+    found.tabs.splice(found.index, 1);
+    if (paneActiveTabId(node, found.side) === tabId) {
+      setPaneActiveTabId(node, found.tabs[Math.max(0, found.index - 1)]?.id ?? null, found.side);
     }
   }
 }
@@ -6949,6 +6970,24 @@ function findFileTabById(tabId: string): { paneId: string; tab: FileTab } | null
 /// place its text and base are.
 export function liveFileTabById(tabId: string): FileTab | null {
   return findFileTabById(tabId)?.tab ?? null;
+}
+
+/// Whether Hybrid Nav's draft holds file tab `tabId` after the layout let it
+/// go. The draft is built of the layout's own file tabs and stages none, so
+/// a file tab it holds and the layout does not is one the layout closed
+/// during the mode. The window draws the draft, so an editor can still be
+/// mounted on that tab, over text the person closed: nothing takes a live
+/// session for it, so nothing dials for it or sends its text again.
+///
+/// Read outside the caller's tracking. A tab's host asks this from the effect
+/// that takes and releases its session, and that effect must not re-run for
+/// every tab when the mode begins or the layout changes.
+export function draftHoldsClosedFileTab(tabId: string): boolean {
+  return untrack(() => {
+    const draft = paneMode.active ? paneMode.draft : null;
+    if (!draft || liveFileTabById(tabId)) return false;
+    return Object.values(draft.nodes).some((node) => node.kind === "leaf" && findTabInPane(node, tabId)?.tab.kind === "file");
+  });
 }
 
 /// Whose text a disk conflict's resolution kept: the disk's (a reload) or

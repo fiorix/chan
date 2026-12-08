@@ -52,6 +52,7 @@ import { windowCaps } from "./windowCaps";
 import {
   liveFileTabById,
   checkFileAfterRefusedAttach,
+  draftHoldsClosedFileTab,
   isClassicSaveRunning,
   markTabFileMissing,
   clearUnresolvedLiveSave,
@@ -130,7 +131,9 @@ export function sceneSyncEnabled(): boolean {
 /// fileMissing and the hold on a refused text. Deliberately NOT content
 /// (size is checked untracked at acquire time), NOT the refusal's reason
 /// (a new reason is the same hold) and NOT readMode/fsWritable (read-only
-/// tabs still attach, they just never send).
+/// tabs still attach, they just never send). Whether the layout closed the
+/// tab under Hybrid Nav's draft is asked untracked too
+/// (`draftHoldsClosedFileTab`).
 export function isSceneSyncEligible(tab: FileTab): boolean {
   if (!sceneSyncEnabled()) return false;
   if (tab.loading || tab.fileMissing) return false;
@@ -141,6 +144,8 @@ export function isSceneSyncEligible(tab: FileTab): boolean {
   // Draft close/promote interleaves saves with file moves, so a draft
   // is excluded.
   if (isDraftPath(tab.path)) return false;
+  // A closed board is not sent again, whatever still shows its canvas.
+  if (draftHoldsClosedFileTab(tab.id)) return false;
   return true;
 }
 
@@ -1623,6 +1628,8 @@ export class SceneSession {
 /// and the classic paths run.
 export function acquireSceneSession(tab: FileTab): SceneSession | null {
   if (!sceneSyncEnabled()) return null;
+  // A tab the layout closed takes no session, whoever asks for one.
+  if (draftHoldsClosedFileTab(tab.id)) return null;
   const existing = registry.get(tab.id);
   if (existing?.path === tab.path) {
     existing.retain();

@@ -9,7 +9,8 @@
 // control terminal; h shows the help. A staged terminal takes the server's
 // name, and settling it leaves the draft fresh. The dock toggles commit first.
 // The strip's close button closes a file tab wherever the draft shows it, and
-// Enter then finds the draft stale.
+// Enter then finds the draft stale. A tab closed during the mode leaves the
+// draft too, and its text is not sent again.
 // A draft gone stale answers only Escape and h. Outside it, the spawn commands
 // and the new-terminal chord open at the focused tab's folder, and the pane
 // commands close tabs, panes and empty sides. Cmd+W closes a tab the same way
@@ -48,6 +49,8 @@ import { seatedGhostty } from "./__tests__/ghosttyTab";
 import { fileTab, resetLayout, terminalTab } from "./__tests__/tabs";
 import { uiCloseConfirm } from "./state/closeConfirm.svelte";
 import { confirmState, uiConfirm } from "./state/confirm.svelte";
+import { resetDocSyncForTests } from "./state/docSync.svelte";
+import { resetSceneSyncForTests } from "./state/sceneSync.svelte";
 import { browserSidePanes, discardWindowSession, onWatchEvent, ui, uiPathPrompt, uiPrompt } from "./state/store.svelte";
 import {
   allTerminalTabs,
@@ -59,6 +62,7 @@ import {
   moveActiveTabToSide,
   paneMode,
   paneSideToggleFlash,
+  releaseDocSessionForTab,
   splitPane,
   type LayoutState,
   type LeafNode,
@@ -551,6 +555,153 @@ describe("the strip's close button on a file tab the draft moved", () => {
     closeButton(fresh)!.click();
 
     await closedForGood();
+  });
+});
+
+describe("a file tab closed without saving during the mode", () => {
+  /// A document's or a drawing's live session socket, as the page meets it.
+  class SessionSocket {
+    readyState = 0;
+    sent: Array<Record<string, unknown>> = [];
+    onopen: (() => void) | null = null;
+    onmessage: ((event: { data: string }) => void) | null = null;
+    onclose: (() => void) | null = null;
+    onerror: (() => void) | null = null;
+    constructor(readonly url: string) {
+      sessionSockets.push(this);
+    }
+    send(data: string): void {
+      this.sent.push(JSON.parse(data) as Record<string, unknown>);
+    }
+    close(): void {
+      this.readyState = 3;
+    }
+    /// Accept the upgrade and say `frames`, the greeting first as the server does.
+    answer(...frames: unknown[]): void {
+      this.readyState = 1;
+      this.onopen?.();
+      for (const frame of [{ type: "hello" }, ...frames]) this.onmessage?.({ data: JSON.stringify(frame) });
+    }
+  }
+  const sessionSockets: SessionSocket[] = [];
+
+  const BOARD = (elements: unknown[]) =>
+    JSON.stringify({ type: "excalidraw", version: 2, source: "chan", elements, appState: {}, files: {} });
+  const STROKE = { id: "discarded", type: "rectangle", version: 1, versionNonce: 1, isDeleted: false };
+
+  /// The tab, and the frame with which the server answers an attach of it
+  /// over the text the file holds.
+  const KINDS = {
+    document: {
+      path: "notes/a.md",
+      tab: () => fileTab({ id: "doc", path: "notes/a.md", mode: "source", content: "hello\ndiscarded", saved: "hello" }),
+      snapshot: { type: "snapshot", path: "notes/a.md", version: 0, epoch: "object-2", doc: "hello", dirty: false,
+        mtime_ns: "1000000000", size: 5, conflicted: false, cursors: [] },
+    },
+    drawing: {
+      path: "boards/b.excalidraw",
+      tab: () => fileTab({ id: "doc", path: "boards/b.excalidraw", fileKind: "text", mode: "canvas",
+        content: BOARD([STROKE]), saved: BOARD([]) }),
+      snapshot: { type: "snapshot", path: "boards/b.excalidraw", version: 0, elements: [], app_state: {}, files: {},
+        dirty: false, mtime_ns: "1000000000", conflicted: false, cursors: [] },
+    },
+  } as const;
+
+  /// Let go of every live session. One that an earlier test's tab left in
+  /// its release linger is taken again, with no dial, by a tab of the same
+  /// id and path.
+  function noSessions(): void {
+    resetDocSyncForTests();
+    resetSceneSyncForTests();
+  }
+
+  beforeEach(async () => {
+    noSessions();
+    sessionSockets.length = 0;
+    await api.write("boards/b.excalidraw", BOARD([]));
+    setSocketFactory((url) =>
+      /\/api\/(doc|scene)\/ws/.test(url) ? (new SessionSocket(url) as unknown as WebSocket) : demoSocketFactory(url));
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+  });
+
+  afterEach(noSessions);
+
+  /// The sessions dialed for the file at `path`, in order.
+  function dialedFor(path: string): SessionSocket[] {
+    return sessionSockets.filter((socket) => new URL(socket.url).searchParams.get("path") === path);
+  }
+
+  /// The README's pane and, beside it and focused, the pane of a tab that
+  /// holds text its file lacks. The server refuses the tab's attach for
+  /// good, so its save is a write of the file, and that write fails: the
+  /// close asks. Answers the tab's pane.
+  async function unsavedBesideTheReadme(kind: keyof typeof KINDS): Promise<string> {
+    resetLayout([fileTab({ id: "readme", path: "README.md", content: "hello", saved: "hello" })]);
+    const other = splitPane("pane-test", "row")!;
+    leaf(layout, other).tabs.push(KINDS[kind].tab());
+    leaf(layout, other).activeTabId = "doc";
+    await settle();
+    await vi.waitFor(() => expect(dialedFor(KINDS[kind].path)).toHaveLength(1));
+    dialedFor(KINDS[kind].path)[0]!.answer({ type: "error", reason: "attach-failed", message: "refused" });
+    await settle();
+    return other;
+  }
+
+  function stripTab(path: string): HTMLElement | null {
+    return document.querySelector<HTMLElement>(`.tab[title="${path}"]`);
+  }
+
+  function heldIds(): string[] {
+    return Object.values(layout.nodes).flatMap((node) => (node.kind === "leaf" ? node.tabs.map((tab) => tab.id) : []));
+  }
+
+  /// Answer every session dialed for `path` after its first `from` over the
+  /// file's text, and say what the page then sent on them besides its
+  /// heartbeat.
+  async function answeredSince(from: number, path: string, snapshot: unknown): Promise<unknown[]> {
+    const dialed = dialedFor(path).slice(from);
+    for (const socket of dialed) socket.answer(snapshot);
+    await settle();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    await settle();
+    return dialed.flatMap((socket) => socket.sent.filter((frame) => frame.type !== "ping"));
+  }
+
+  test.each(["document", "drawing"] as const)("a %s: the strip stops drawing it, and a swap dials no session and sends none of its text", async (kind) => {
+    const { path, snapshot } = KINDS[kind];
+    await unsavedBesideTheReadme(kind);
+    const write = vi.spyOn(api, "write").mockRejectedValue(new Error("disk full"));
+    await enterHybridNav();
+
+    stripTab(path)!.querySelector<HTMLButtonElement>(".close")!.click();
+    await vi.waitFor(() => expect(document.querySelector(".modal .title")?.textContent).toBe("Close without saving?"));
+    document.querySelector<HTMLButtonElement>(".modal .actions button.ok")!.click();
+    await vi.waitFor(() => expect(heldIds()).toEqual(["readme"]));
+    await settle();
+    const closed = { dials: dialedFor(path).length, writes: write.mock.calls.length, drawn: !!stripTab(path) };
+    await keys("a");
+    const sent = await answeredSince(closed.dials, path, snapshot);
+
+    expect({ drawn: closed.drawn, dialed: dialedFor(path).length - closed.dials, sent, written: write.mock.calls.length - closed.writes })
+      .toEqual({ drawn: false, dialed: 0, sent: [], written: 0 });
+  });
+
+  test.each(["document", "drawing"] as const)("a %s the layout let go of with the draft still drawing it: a swap that mounts its editor anew dials no session", async (kind) => {
+    const { path, snapshot } = KINDS[kind];
+    const other = await unsavedBesideTheReadme(kind);
+    await enterHybridNav();
+    // What a close does, less the draft's part: the session is released and
+    // the layout's pane lets go of the tab.
+    releaseDocSessionForTab("doc", true);
+    leaf(layout, other).tabs.splice(0, 1);
+    await settle();
+    const dials = dialedFor(path).length;
+    expect({ held: heldIds(), drawn: !!stripTab(path) }).toEqual({ held: ["readme"], drawn: true });
+
+    await keys("a");
+    const sent = await answeredSince(dials, path, snapshot);
+
+    expect({ dialed: dialedFor(path).length - dials, sent }).toEqual({ dialed: 0, sent: [] });
   });
 });
 

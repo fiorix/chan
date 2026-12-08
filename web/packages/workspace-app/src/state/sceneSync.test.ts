@@ -3013,3 +3013,28 @@ describe("a drawing's save line when its live session confirms the scene written
     });
   });
 });
+
+describe("a drawing the layout closed while Hybrid Nav's draft still shows it", () => {
+  /// A board with a stroke it has not saved and no session; Hybrid Nav up;
+  /// then the layout lets go of the tab and the draft keeps it, so its
+  /// canvas could still be mounted.
+  function closedUnderTheDraft(): FileTab {
+    const pane = resetLayout([sceneTab({ content: sceneBufferWith("discarded") })]);
+    const tab = pane.tabs[0] as FileTab;
+    enterPaneMode();
+    pane.tabs.splice(0, 1);
+    const shown = (activeLayout().nodes[pane.id] as LeafNode).tabs[0];
+    expect({ held: readTab(tab.id) ?? null, shown: shown === tab }).toEqual({ held: null, shown: true });
+    return tab;
+  }
+
+  test("does not qualify for a session", () => {
+    expect(isSceneSyncEligible(closedUnderTheDraft())).toBe(false);
+  });
+
+  test("is given none when one is asked for, and nothing dials", () => {
+    const tab = closedUnderTheDraft();
+
+    expect({ session: acquireSceneSession(tab), dialed: sockets.length }).toEqual({ session: null, dialed: 0 });
+  });
+});

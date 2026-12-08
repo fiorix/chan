@@ -26,7 +26,7 @@ import { createValueSync } from "../editor/base";
 import { fileTab, readTab, resetLayout, terminalTab } from "../__tests__/tabs";
 import {
   acquireDocSession, docSessionFor, DOC_FLUSH_CAP_MS, DOC_FLUSH_TIMEOUT_MS, DOC_SNAPSHOT_TIMEOUT_MS,
-  releaseDocSession, resetDocSyncForTests, type DocSession,
+  isDocSyncEligible, releaseDocSession, resetDocSyncForTests, type DocSession,
 } from "./docSync.svelte";
 import {
   activeLayout, cancelMissingFileCheck, cancelPaneMode, clearRecentlyClosedTabsForTest, closeTab, commitPaneMode, conflictDialog,
@@ -10355,5 +10355,38 @@ describe("text typed while a Reload's request to the resolve route is on its way
     await micro();
 
     expect({ out, pushes: f.socket.pushes().length, editor: text(f.view) }).toEqual({ out: 0, pushes: 1, editor: "helloZ" });
+  });
+});
+
+describe("a tab the layout closed while Hybrid Nav's draft still shows it", () => {
+  /// The writer holding text it has not saved, with no session; Hybrid Nav
+  /// up; then the layout lets go of the tab and the draft keeps it, so its
+  /// editor could still be mounted.
+  function closedUnderTheDraft(): FileTab {
+    const pane = resetLayout([fileTab({ id: "writer", mode: "source", content: "hello\ndiscarded", saved: "hello" })]);
+    const tab = readTab("writer")!;
+    enterPaneMode();
+    pane.tabs.splice(0, 1);
+    expect({ held: readTab("writer") ?? null, shown: drafted() === tab }).toEqual({ held: null, shown: true });
+    return tab;
+  }
+
+  test("does not qualify for a session", () => {
+    expect(isDocSyncEligible(closedUnderTheDraft())).toBe(false);
+  });
+
+  test("is given none when one is asked for, and nothing dials", () => {
+    const tab = closedUnderTheDraft();
+
+    expect({ session: acquireDocSession(tab), dialed: sockets.length }).toEqual({ session: null, dialed: 0 });
+  });
+
+  test("takes one again once the mode is over and a layout holds it", () => {
+    const tab = closedUnderTheDraft();
+    cancelPaneMode();
+    resetLayout([tab]);
+
+    expect({ eligible: isDocSyncEligible(tab), session: acquireDocSession(tab) !== null, dialed: sockets.length })
+      .toEqual({ eligible: true, session: true, dialed: 1 });
   });
 });

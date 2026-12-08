@@ -88,6 +88,7 @@ import { windowCaps } from "./windowCaps";
 import {
   liveFileTabById,
   checkFileAfterRefusedAttach,
+  draftHoldsClosedFileTab,
   conflictDialog,
   dismissConflict,
   DOC_SAVE_SENTENCES,
@@ -207,7 +208,9 @@ export function docSyncEnabled(): boolean {
 /// fileMissing and the hold on a refused text. Deliberately NOT content
 /// (size is checked untracked at acquire time), NOT the refusal's reason
 /// (a new reason is the same hold) and NOT readMode/fsWritable (read-only
-/// tabs still attach, they just never send).
+/// tabs still attach, they just never send). Whether the layout closed the
+/// tab under Hybrid Nav's draft is asked untracked too
+/// (`draftHoldsClosedFileTab`).
 export function isDocSyncEligible(tab: FileTab): boolean {
   if (!docSyncEnabled()) return false;
   if (tab.loading || tab.fileMissing) return false;
@@ -218,6 +221,8 @@ export function isDocSyncEligible(tab: FileTab): boolean {
   // Draft close/promote interleaves saves with file moves, so a draft
   // is excluded.
   if (isDraftPath(tab.path)) return false;
+  // A closed tab's text is not sent again, whatever still shows its editor.
+  if (draftHoldsClosedFileTab(tab.id)) return false;
   return true;
 }
 
@@ -3406,6 +3411,8 @@ export class DocSession {
 /// classic paths run.
 export function acquireDocSession(tab: FileTab): DocSession | null {
   if (!docSyncEnabled()) return null;
+  // A tab the layout closed takes no session, whoever asks for one.
+  if (draftHoldsClosedFileTab(tab.id)) return null;
   const existing = registry.get(tab.id);
   if (existing?.path === tab.path) {
     existing.retain();

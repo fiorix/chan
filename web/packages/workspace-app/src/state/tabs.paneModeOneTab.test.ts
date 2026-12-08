@@ -8,15 +8,15 @@
 // session, a load's install, a resolution's answer, a save's answer), and
 // nothing has to be carried from one copy to another when the mode ends. A
 // close names the pane that draws its tab, the draft's during the mode, and
-// closes the tab the layout holds.
+// closes the tab the layout holds, which the draft then lets go of too.
 
 import { afterEach, describe, expect, test } from "vitest";
 
 import { fileTab, readTab, resetLayout, terminalTab } from "../__tests__/tabs";
 import {
-  activeLayout, cancelPaneMode, closeTab, commitPaneMode, enterPaneMode, layout, liveFileTabById, moveActiveTabToSide,
-  moveTab, paneMode, paneModeOpenTerminal, paneModeSplit, paneModeSwap, registerTerminalCloseSink, reorderTab, splitPane,
-  type FileTab, type LeafNode, type Tab,
+  activeLayout, cancelPaneMode, closeTab, closeTabsInPane, commitPaneMode, enterPaneMode, layout, liveFileTabById,
+  moveActiveTabToSide, moveTab, paneMode, paneModeOpenTerminal, paneModeSplit, paneModeSwap, registerTerminalCloseSink,
+  reorderTab, splitPane, type FileTab, type LeafNode, type Tab,
 } from "./tabs.svelte";
 
 afterEach(() => {
@@ -264,6 +264,57 @@ describe("a close that names the pane the draft shows a tab in closes the layout
     await closeTab(second, staged.id).finally(unregister);
 
     expect({ asked, shown: shownIn(staged.id) }).toEqual({ asked: 0, shown: second });
+  });
+});
+
+describe("a file tab the layout closes during the mode leaves the draft too", () => {
+  /// One pane holding `other`, then `doc` focused, then a terminal.
+  function threeTabs(): LeafNode {
+    return resetLayout(
+      [fileTab({ id: "other", path: "notes/b.md" }), fileTab({ id: "doc", mode: "source", content: "hello", saved: "hello" }), terminalTab({ id: "term" })],
+      { activeTabId: "doc" },
+    );
+  }
+
+  /// What the draft's pane `id` shows: its tabs and the one in front.
+  function drawn(id: string): { tabs: string[]; front: string | null } {
+    const pane = paneMode.draft!.nodes[id] as LeafNode;
+    return { tabs: pane.tabs.map((t) => t.id), front: pane.activeTabId };
+  }
+
+  test("a tab's close: the pane that drew it draws the tabs left, the one before it in front", async () => {
+    const pane = threeTabs();
+    enterPaneMode();
+
+    await closeTab(pane.id, "doc");
+
+    expect(drawn(pane.id)).toEqual({ tabs: ["other", "term"], front: "other" });
+  });
+
+  test("a close from the pane a swap put the tab in: that pane of the draft is left empty", async () => {
+    resetLayout([fileTab({ id: "other", path: "notes/b.md" })]);
+    const first = layout.rootId;
+    const second = splitPane(first, "row")!;
+    (layout.nodes[second] as LeafNode).tabs.push(fileTab({ id: "doc", mode: "source", content: "hello", saved: "hello" }));
+    (layout.nodes[second] as LeafNode).activeTabId = "doc";
+    enterPaneMode();
+    paneModeSwap("left");
+
+    await closeTab(first, "doc");
+
+    expect({ first: drawn(first), second: drawn(second) }).toEqual({
+      first: { tabs: [], front: null },
+      second: { tabs: ["other"], front: "other" },
+    });
+  });
+
+  test("a close of every tab in a pane: the draft's pane draws none of them", async () => {
+    const pane = resetLayout([fileTab({ id: "other", path: "notes/b.md" }), fileTab({ id: "doc", mode: "source", content: "hello", saved: "hello" })]);
+    enterPaneMode();
+
+    expect(await closeTabsInPane(pane.id)).toBe(true);
+
+    expect({ held: pane.tabs.map((t) => t.id), drawn: drawn(pane.id) }).toEqual({ held: [], drawn: { tabs: [], front: null } });
   });
 });
 
