@@ -25,7 +25,9 @@
 //   avail      a tab missing its file, once every channel has gone quiet,
 //              can write its text by Save here unless a push it sent got no
 //              answer, and hearing that the file went is no reason to stop
-//              listening for one.
+//              listening for one;
+//   missing    a tab says its file is gone only at a path that has been
+//              without a file since the tab took it.
 //
 // The model server delivers nothing by itself. Its socket frames, its HTTP
 // answers and its watcher frames each wait in a queue of their own, and a
@@ -96,7 +98,7 @@ import { confirmState, resolveConfirm } from "./confirm.svelte";
 import { resetDocSyncForTests } from "./docSync.svelte";
 import { bufferKey, readEditorBuffer } from "./editorBuffer";
 import {
-  allPaneTabs, cancelMissingFileCheck, cancelPaneMode, chooseFirstAttachForTab, clearRecentlyClosedTabsForTest, closeFileTabAfterMove,
+  allPaneTabs, cancelMissingFileCheck, cancelPaneMode, chooseFirstAttachForTab, clearRecentlyClosedTabsForTest, clearTabError, closeFileTabAfterMove,
   closeTab, commitPaneMode, conflictDialog, dismissConflict, enterPaneMode, flagExternalChange, forceReloadFromDisk, isDirty, isDocSavePaused,
   layout, moveTab, openInPane, overwriteConflictedTab, overwriteDiskConflict, paneMode, paneModeSplit, paneModeSwapWith, reconcileLayout,
   rekeyTabsForRename, reloadConflictedTab, reloadTabFromDisk, saveMissingTabHere, saveTab, scheduleMissingFileCheck, setMode, splitPane,
@@ -117,7 +119,7 @@ const PANE = "pane-test";
 
 type Frame = Record<string, unknown>;
 type Update = { clientID: string; changes: unknown };
-type Violation = { rule: "kept" | "overwrite" | "doubled" | "saved" | "avail" | "threw"; detail: string };
+type Violation = { rule: "kept" | "overwrite" | "doubled" | "saved" | "avail" | "missing" | "threw"; detail: string };
 
 const ns = (n: number) => `${n}000000000`;
 const lf = (s: string) => s.replace(/\r\n?/g, "\n");
@@ -260,6 +262,9 @@ class World {
   /// The page closed a socket in the step that told it the file went, with a
   /// push it had sent on it unanswered.
   leftAtRemoved = false;
+  /// The path each tab is at, and whether that path has been without a file
+  /// since the tab took it.
+  at = new Map<string, { path: string; without: boolean }>();
   violation: Violation | null = null;
   constructor(readonly tabId: string) {}
 }
@@ -823,6 +828,14 @@ function deliverFrame(sock: Sock): void {
 
 const quiet = (p: Promise<unknown>): void => { p.catch(() => {}); };
 
+/// What the page does at a move's answer, as the file browser's move does:
+/// its tabs follow the file, and a word that the file went, heard from the
+/// path it left before the answer came, ends there.
+function followMove(from: string, to: string): void {
+  rekeyTabsForRename(from, to);
+  for (const { tabId } of tabsForPath(to)) clearTabError(tabId);
+}
+
 type Event = { on: () => boolean; act: () => void | Promise<void>; weight?: number };
 
 const EVENTS: Record<string, Event> = {
@@ -926,7 +939,7 @@ const EVENTS: Record<string, Event> = {
   }, act: () => {
     const from = live()!.path;
     const to = from === PATH_A ? PATH_B : PATH_A;
-    quiet(held("MOVE", () => move(from, to)).then(() => rekeyTabsForRename(from, to)));
+    quiet(held("MOVE", () => move(from, to)).then(() => followMove(from, to)));
   } },
   // The rename as a server of the previous release makes it: the file moves
   // without the text its session holds unwritten, and the tab goes with it.
@@ -937,7 +950,7 @@ const EVENTS: Record<string, Event> = {
   }, act: () => {
     const from = live()!.path;
     const to = from === PATH_A ? PATH_B : PATH_A;
-    quiet(held("MOVE", () => move(from, to, false)).then(() => rekeyTabsForRename(from, to)));
+    quiet(held("MOVE", () => move(from, to, false)).then(() => followMove(from, to)));
   } },
   reconcileLayout: { on: () => live() !== undefined, act: () => { reconcileLayout({ k: "l", t: [] } as Parameters<typeof reconcileLayout>[0]); } },
   // -- the channels --
@@ -1112,6 +1125,17 @@ function checkStep(): void {
   for (const x of w.typed) {
     if (held.has(x) || w.landed.has(x) || taken.has(x) || w.released.has(x) || removed(x)) continue;
     violate("kept", `${x} is in no editor, tab, file or recovery copy, nor in the server's document at the tab's path, and no answer gave it up`);
+  }
+  // The word that a file went is of the path it went from: a tab is missing
+  // its file only at a path that has had none since the tab took it.
+  for (const tab of fileTabs()) {
+    const was = w.at.get(tab.id);
+    const here = was?.path === tab.path ? was : { path: tab.path, without: false };
+    if (!w.files.has(tab.path)) here.without = true;
+    w.at.set(tab.id, here);
+    if (tab.fileMissing && !here.without) {
+      violate("missing", `the tab at ${tab.path} says its file is gone, and a file has been there since the tab took that path`);
+    }
   }
   // Text another writer put in as well is in twice by two writers' hands,
   // which no mapping of one edit over another collapses.
@@ -1585,6 +1609,15 @@ const SCHEDULES: Record<string, readonly string[]> = {
     // The tab renamed away and back while the request is out: the session
     // that takes it at the path again is another object.
     "type reload slow yes rename http rename typeInLine http",
+  ],
+  "a Reload answered after a rename took the tab from its path reads nothing of the path the tab left": [
+    // No session holds the path the request names, so the page falls back to
+    // a load: of a path with no file, and of one another program put a file
+    // at, while the tab's session at its new path holds text it has taken.
+    "slow reload rename http srvHttp http",
+    "slow reload rename recreate http dial wsAll type srvRead wsAll extEdit srvHttp http http type dial wsAll overwriteServer",
+    // The missing-file check's read of the path the tab left.
+    "dial wsAll srvClosed wsAll type remove watch slow t1 recreate rename http srvHttp http",
   ],
   "a request the server judges after what came while it was on its way": [
     "slow reload extEdit srvHttp http",

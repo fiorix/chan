@@ -3900,12 +3900,23 @@ function endTabLoad(tabId: string): void {
 /// route left the editor writable while that request was out, and what was
 /// typed then is text past the tab's base, which this load's install must
 /// not replace.
+///
+/// A load reads the path its tab is at. One asked for a path the tab has left
+/// (a Reload whose request to the resolve route was out across a rename, and
+/// which then falls back to a load) is over before it begins: the file at
+/// that path is not the tab's, so its text is not installed, its absence
+/// marks nothing, and nothing of the tab is touched, neither its session nor
+/// a load that is reading the tab's own path.
 async function loadTabContent(
   tabId: string,
   path: string,
   reopen?: LoadReopen,
   askedOver?: string,
 ): Promise<LoadEnd> {
+  if (!reopen) {
+    const at = locateTab(tabId)?.tab;
+    if (at?.kind === "file" && at.path !== path) return "ended";
+  }
   const loadVersion = (tabLoadVersions.get(tabId) ?? 0) + 1;
   tabLoadVersions.set(tabId, loadVersion);
   tabLoadControllers.get(tabId)?.abort();
@@ -10532,7 +10543,9 @@ async function resolveMissingFileCheck(
       tab.fileMissing = null;
       tab.error = null;
     } catch (e) {
-      if (isMissingFileError(e)) markTabFileMissing(tabId);
+      // The read was of `path`: a tab a rename took from it meanwhile is not
+      // missing the file it went with.
+      if (isMissingFileError(e) && findFileTabById(tabId)?.tab.path === path) markTabFileMissing(tabId);
       // Other errors (network etc.) leave the tab as-is.
     }
     return;
