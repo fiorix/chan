@@ -191,11 +191,12 @@ pub(crate) enum ServerFrame {
     },
     /// The file vanished on disk. The client routes into its
     /// missing-file machinery; the server keeps the session but stops
-    /// flushing.
+    /// flushing and takes no push until a file is back at the path.
     #[serde(rename = "removed")]
     Removed,
     /// Protocol error (malformed frame, bad element payload, oversized
-    /// scene), followed by the server closing this attachment.
+    /// scene, a push into a session whose file is gone), followed by the
+    /// server closing this attachment.
     #[serde(rename = "error")]
     Error {
         message: String,
@@ -454,7 +455,7 @@ fn push_error_reason(e: &PushError) -> &'static str {
         PushError::Scene(SceneError::Invalid(_)) => "bad-scene",
         PushError::Closed => "session-closed",
         PushError::Resetting => "resetting",
-        PushError::PathWriting => "path-busy",
+        PushError::Removed => "removed",
     }
 }
 
@@ -773,7 +774,7 @@ mod tests {
         );
         assert_eq!(push_error_reason(&PushError::Closed), "session-closed");
         assert_eq!(push_error_reason(&PushError::Resetting), "resetting");
-        assert_eq!(push_error_reason(&PushError::PathWriting), "path-busy");
+        assert_eq!(push_error_reason(&PushError::Removed), "removed");
     }
 
     // ---- the socket's message limit, over a real route --------------------
@@ -1055,6 +1056,142 @@ mod tests {
         let (texts, close) = whole_exchange(address, "big.excalidraw").await;
         assert_hello_then_refusal(&texts, close, "doc-too-large");
         server.abort();
+    }
+
+    // ---- a push into a session in the removed state, over a real route ----
+
+    /// The answer to the push a board just sent, the first frame that answers
+    /// a push (`push-ok` or `error`), and after an `error` the close that
+    /// follows it, by code and reason.
+    async fn answer_to_push(client: &mut Client) -> (Value, Option<(u16, String)>) {
+        use futures::StreamExt;
+        use tokio_tungstenite::tungstenite::Message as Sent;
+        let answer = loop {
+            let frame = next_frame(client).await;
+            if matches!(frame["type"].as_str(), Some("push-ok" | "error")) {
+                break frame;
+            }
+        };
+        if answer["type"] != "error" {
+            return (answer, None);
+        }
+        let close = tokio::time::timeout(std::time::Duration::from_secs(30), client.next())
+            .await
+            .expect("the close within the deadline");
+        match close {
+            Some(Ok(Sent::Close(Some(frame)))) => (
+                answer,
+                Some((u16::from(frame.code), frame.reason.to_string())),
+            ),
+            other => panic!("expected the policy close, got {other:?}"),
+        }
+    }
+
+    /// A board pushes into a drawing session in the removed state: one
+    /// attached as another program deletes its file, which pushes before it
+    /// reads the `removed` the session fanned, and one that dials after the
+    /// file went and pushes what it holds at its snapshot, before it reads
+    /// the `removed` that follows. Each push is refused by that name and
+    /// taken in no part, and the session stays removed with its scene and
+    /// version: nothing is written, and no file comes back.
+    #[tokio::test]
+    async fn a_drawing_push_into_a_removed_session_is_refused_as_removed() {
+        use chan_workspace::{WatchEvent, WatchKind};
+        use futures::SinkExt;
+        let mut outcomes = Vec::new();
+        for dials_after_the_removal in [false, true] {
+            let (_cfg, root, state) = board_state();
+            let (address, server) = serve(state.clone()).await;
+            let mut first = dial(address, "b.excalidraw").await;
+            assert_eq!(next_frame(&mut first).await["type"], "hello");
+            assert_eq!(next_frame(&mut first).await["type"], "snapshot");
+            let workspace = state.try_workspace().unwrap();
+            let session = state
+                .scene_sessions
+                .get("b.excalidraw")
+                .expect("the session lives");
+            let (scene, version) = (
+                session.authority_view().0,
+                session.http_read_view().authority_version,
+            );
+            std::fs::remove_file(root.path().join("b.excalidraw")).unwrap();
+            let removed = WatchEvent::file(
+                WatchKind::Removed,
+                "b.excalidraw",
+                chan_workspace::WorkspaceGeneration::default(),
+            );
+            state
+                .scene_sessions
+                .reconcile_event(&workspace, removed)
+                .await;
+            session.test_backdate_pending_removal();
+            state.scene_sessions.reconcile_pending(&workspace).await;
+            assert!(session.is_removed(), "fixture: the session is removed");
+            let (mut board, _first) = if dials_after_the_removal {
+                let mut board = dial(address, "b.excalidraw").await;
+                assert_eq!(next_frame(&mut board).await["type"], "hello");
+                let snapshot = next_frame(&mut board).await;
+                assert!(
+                    snapshot["type"] == "snapshot" && snapshot["mtime_ns"].is_null(),
+                    "fixture: a snapshot that names no file: {snapshot}"
+                );
+                (board, Some(first))
+            } else {
+                (first, None)
+            };
+
+            board
+                .send(tokio_tungstenite::tungstenite::Message::text(
+                    json!({
+                        "type": "push",
+                        "elements": [{"id": "typed", "type": "rectangle", "version": 1,
+                                      "versionNonce": 1, "index": "a1", "isDeleted": false}],
+                    })
+                    .to_string(),
+                ))
+                .await
+                .expect("send the push");
+            let (answer, close) = answer_to_push(&mut board).await;
+            crate::scene_sessions::flush_session(
+                &session,
+                &workspace,
+                &crate::self_writes::SelfWrites::new(),
+            )
+            .await;
+            let view = session.http_read_view();
+            outcomes.push((
+                dials_after_the_removal,
+                answer["type"].as_str().map(str::to_string),
+                answer["reason"].as_str().map(str::to_string),
+                close,
+                session.is_removed(),
+                session.authority_view().0 == scene,
+                view.authority_version == version,
+                view.disk_mtime_ns,
+                root.path().join("b.excalidraw").exists(),
+            ));
+            server.abort();
+        }
+        let refused = |dials_after_the_removal| {
+            (
+                dials_after_the_removal,
+                Some("error".to_string()),
+                Some("removed".to_string()),
+                Some((1008, "removed".to_string())),
+                true,
+                true,
+                true,
+                None,
+                false,
+            )
+        };
+        assert_eq!(
+            outcomes,
+            [refused(false), refused(true)],
+            "(dials after the removal, the answer, its reason, the close, and after a flush \
+             (removed, the scene as it was, the version as it was, file time, a file at the \
+             path))"
+        );
     }
 
     // ---- a dial that names a file root ------------------------------------

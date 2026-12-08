@@ -16420,11 +16420,11 @@ mod text_safety_tests {
         );
     }
 
-    /// A session in the removed state takes no edit while a classic write
-    /// that recreates its file is between its last look at the sessions and
-    /// its publication: the edit is refused, so a path whose session holds
-    /// text the file lacks is never published over as free. Documents and
-    /// drawings.
+    /// A session in the removed state takes no edit, also while a classic
+    /// write that recreates its file is between its last look at the sessions
+    /// and its publication: the edit is refused, so a path whose session
+    /// holds text the file lacks is never published over as free. Documents
+    /// and drawings.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_removed_session_takes_no_edit_while_a_classic_write_publishes_its_file() {
         for drawing in [false, true] {

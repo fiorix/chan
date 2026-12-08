@@ -236,14 +236,16 @@ pub(crate) enum ServerFrame {
     },
     /// The file vanished on disk. The client routes into its
     /// missing-file machinery; the server keeps the session but stops
-    /// flushing (a deliberate delete is never resurrected by a flush).
+    /// flushing and takes no push until a file is back at the path (a
+    /// deliberate delete is never resurrected).
     #[serde(rename = "removed")]
     Removed,
     /// Protocol error (malformed frame, bad changeset, oversized doc, a
-    /// push that names another session object), followed by the server
-    /// closing this attachment: a garbled frame means a desynced peer, so
-    /// this route errors loudly, unlike `/ws`'s silent drop. A push the
-    /// session refuses with one of these is applied in no part.
+    /// push that names another session object, a push into a session whose
+    /// file is gone), followed by the server closing this attachment: a
+    /// garbled frame means a desynced peer, so this route errors loudly,
+    /// unlike `/ws`'s silent drop. A push the session refuses with one of
+    /// these is applied in no part.
     #[serde(rename = "error")]
     Error {
         message: String,
@@ -472,7 +474,7 @@ fn push_error_reason(e: &PushError) -> &'static str {
         PushError::Closed => "session-closed",
         PushError::WrongEpoch => "wrong-epoch",
         PushError::Resetting => "resetting",
-        PushError::PathWriting => "path-busy",
+        PushError::Removed => "removed",
     }
 }
 
@@ -849,7 +851,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reconcile_removed_stops_flush_and_next_edit_recreates() {
+    async fn reconcile_removed_stops_flush_and_takes_no_edit() {
         let (_cfg, root, workspace, registry) = fixture(&[("a.md", "one\n")]);
         let self_writes = SelfWrites::new();
         let mut a =
@@ -886,14 +888,17 @@ mod tests {
             "delete must not be resurrected"
         );
 
-        // The next client edit re-dirties; the CAS-None flush recreates.
-        a.push_to("three\n").unwrap();
-        a.drain();
+        // Nor does the next client edit: the removed session refuses it by
+        // name, and no flush writes the file again.
+        let err = a.push_to("three\n").unwrap_err();
+        assert!(matches!(err, PushError::Removed), "{err:?}");
+        assert_eq!(push_error_reason(&err), "removed");
         flush_session(&session, &workspace, &self_writes).await;
-        assert_eq!(
-            std::fs::read_to_string(root.path().join("a.md")).unwrap(),
-            "three\n"
+        assert!(
+            !root.path().join("a.md").exists(),
+            "an edit does not bring the file back"
         );
+        assert!(session.is_removed());
     }
 
     // ---- client -> server ----------------------------------------------
@@ -1045,7 +1050,7 @@ mod tests {
         // The reason a refused push names on the wire.
         assert_eq!(push_error_reason(&PushError::WrongEpoch), "wrong-epoch");
         assert_eq!(push_error_reason(&PushError::Resetting), "resetting");
-        assert_eq!(push_error_reason(&PushError::PathWriting), "path-busy");
+        assert_eq!(push_error_reason(&PushError::Removed), "removed");
     }
 
     #[test]
@@ -2001,6 +2006,230 @@ mod tests {
         .await;
         assert_silent(&mut client, "a pull at the current version answers nothing").await;
         server.abort();
+    }
+
+    // ---- a push into a session in the removed state, over a real route ----
+
+    /// Delete the note behind its session's back and let the session hear of
+    /// it as the watcher's corroborated absence tells it: the session turns
+    /// removed and fans `removed` to every socket attached.
+    async fn remove_the_note(
+        state: &Arc<AppState>,
+        root: &std::path::Path,
+    ) -> Arc<crate::doc_sessions::DocSession> {
+        let workspace = state.try_workspace().unwrap();
+        let session = state.doc_sessions.get("a.md").expect("the session lives");
+        std::fs::remove_file(root.join("a.md")).unwrap();
+        let removed = WatchEvent::file(
+            WatchKind::Removed,
+            "a.md",
+            chan_workspace::WorkspaceGeneration::default(),
+        );
+        state
+            .doc_sessions
+            .reconcile_event(&workspace, removed)
+            .await;
+        session.test_backdate_pending_removal();
+        state.doc_sessions.reconcile_pending(&workspace).await;
+        assert!(session.is_removed(), "fixture: the session is removed");
+        session
+    }
+
+    /// The answer to the push a socket just sent: the frames before it, the
+    /// first frame that answers a push (`push-ok`, `push-stale` or `error`),
+    /// and after an `error` the close that follows it, by code and reason.
+    async fn answer_to_push(client: &mut Client) -> (Vec<Value>, Value, Option<(u16, String)>) {
+        use futures::StreamExt;
+        use tokio_tungstenite::tungstenite::Message as Sent;
+        let mut before = Vec::new();
+        let answer = loop {
+            let frame = next_frame(client).await;
+            if matches!(
+                frame["type"].as_str(),
+                Some("push-ok" | "push-stale" | "error")
+            ) {
+                break frame;
+            }
+            before.push(frame);
+        };
+        if answer["type"] != "error" {
+            return (before, answer, None);
+        }
+        let close = tokio::time::timeout(std::time::Duration::from_secs(30), client.next())
+            .await
+            .expect("the close within the deadline");
+        match close {
+            Some(Ok(Sent::Close(Some(frame)))) => {
+                let close = Some((u16::from(frame.code), frame.reason.to_string()));
+                (before, answer, close)
+            }
+            other => panic!("expected the policy close, got {other:?}"),
+        }
+    }
+
+    /// The frames a socket hears until it is silent for 300 ms.
+    async fn frames_until_quiet(client: &mut Client) -> Vec<Value> {
+        let mut heard = Vec::new();
+        while let Some(text) = text_within(client, std::time::Duration::from_millis(300)).await {
+            heard.push(serde_json::from_str(&text).expect("server frames are JSON"));
+        }
+        heard
+    }
+
+    /// What the note's session holds once a flush has run: whether it is
+    /// removed, its text, its version and its file time, and whether a file
+    /// is at the path.
+    async fn after_a_flush(
+        state: &Arc<AppState>,
+        root: &std::path::Path,
+        session: &Arc<crate::doc_sessions::DocSession>,
+    ) -> (bool, String, u64, Option<i64>, bool) {
+        let workspace = state.try_workspace().unwrap();
+        flush_session(session, &workspace, &SelfWrites::new()).await;
+        let view = session.http_read_view();
+        (
+            session.is_removed(),
+            view.content,
+            view.authority_version,
+            view.disk_mtime_ns,
+            root.join("a.md").exists(),
+        )
+    }
+
+    /// A page whose socket went down while it typed dials again, resuming at
+    /// the version it confirmed with the object that issued it, and sends
+    /// the edits it holds once the resumed answer opens: before it reads the
+    /// `removed` that answer ends with, for another program deleted the file
+    /// meanwhile. The session in the removed state refuses the push by that
+    /// name and takes none of it: it stays removed with the text it let go
+    /// and its version, nothing is written, and no file comes back.
+    #[tokio::test]
+    async fn a_resume_whose_edits_meet_a_removed_session_is_refused_as_removed() {
+        let (_cfg, root, state) = note_state();
+        let (address, server) = serve(state.clone()).await;
+        let (first, snapshot) = attach_note(address).await;
+        let epoch = epoch_of(&snapshot);
+        // The socket goes down; the page keeps the edits typed meanwhile.
+        drop(first);
+        let session = remove_the_note(&state, root.path()).await;
+
+        let mut page = dial_query(
+            address,
+            &format!("path=a.md&w=win-1&version=0&epoch={epoch}"),
+        )
+        .await;
+        assert_eq!(next_texts(&mut page, 1).await, [HELLO]);
+        let opening = next_frame(&mut page).await;
+        assert_eq!(
+            opening["type"], "updates",
+            "fixture: the resume is answered from the log: {opening}"
+        );
+        send_text(
+            &mut page,
+            format!(r#"{{"type":"push","version":0,"epoch":"{epoch}","updates":{APPEND_X}}}"#),
+        )
+        .await;
+        let (_, answer, close) = answer_to_push(&mut page).await;
+        assert_eq!(
+            (
+                answer["type"].as_str(),
+                answer["reason"].as_str(),
+                close,
+                after_a_flush(&state, root.path(), &session).await,
+            ),
+            (
+                Some("error"),
+                Some("removed"),
+                Some((1008, "removed".to_string())),
+                (true, "one note\n".to_string(), 0, None, false),
+            ),
+            "(the answer, its reason, the close, and after a flush (removed, text, version, \
+             file time, a file at the path)): {answer}"
+        );
+        server.abort();
+    }
+
+    /// A page types as another program deletes its file, and its push leaves
+    /// before it reads the `removed` the session fanned: at the version it
+    /// holds, and at a base another page's edit made stale before the
+    /// removal. Each push is refused by that name whatever version it names,
+    /// never answered as stale, applied in no part and fanned to no other
+    /// page, and the session stays removed: nothing is written, and no file
+    /// comes back.
+    #[tokio::test]
+    async fn a_push_into_a_removed_session_is_refused_as_removed() {
+        let mut outcomes = Vec::new();
+        for stale in [false, true] {
+            let (_cfg, root, state) = note_state();
+            let (address, server) = serve(state.clone()).await;
+            let (mut page, snapshot) = attach_note(address).await;
+            let (mut peer, _) = attach_note(address).await;
+            let epoch = epoch_of(&snapshot);
+            if stale {
+                // The peer's edit lands and is written before the removal,
+                // and the page pushes at the base it held before that edit.
+                send_text(
+                    &mut peer,
+                    format!(
+                        r#"{{"type":"push","version":0,"epoch":"{epoch}","updates":{APPEND_X}}}"#
+                    ),
+                )
+                .await;
+                let (_, answer, _) = answer_to_push(&mut peer).await;
+                assert_eq!(answer["type"], "push-ok", "fixture: {answer}");
+                let session = state.doc_sessions.get("a.md").expect("the session lives");
+                let workspace = state.try_workspace().unwrap();
+                assert!(
+                    flush_session(&session, &workspace, &SelfWrites::new()).await,
+                    "fixture: the peer's edit is written"
+                );
+                frames_until_quiet(&mut page).await;
+                frames_until_quiet(&mut peer).await;
+            }
+            let session = remove_the_note(&state, root.path()).await;
+
+            send_text(
+                &mut page,
+                format!(r#"{{"type":"push","version":0,"epoch":"{epoch}","updates":{APPEND_X}}}"#),
+            )
+            .await;
+            let (before, answer, close) = answer_to_push(&mut page).await;
+            let heard = frames_until_quiet(&mut peer).await;
+            let owned = |frames: &[Value]| -> Vec<String> {
+                types(frames).into_iter().map(str::to_string).collect()
+            };
+            outcomes.push((
+                stale,
+                owned(&before),
+                answer["type"].as_str().map(str::to_string),
+                answer["reason"].as_str().map(str::to_string),
+                close,
+                owned(&heard),
+                after_a_flush(&state, root.path(), &session).await,
+            ));
+            server.abort();
+        }
+        let refused = |stale: bool, text: &str, version: u64| {
+            (
+                stale,
+                vec!["removed".to_string()],
+                Some("error".to_string()),
+                Some("removed".to_string()),
+                Some((1008, "removed".to_string())),
+                vec!["removed".to_string()],
+                (true, text.to_string(), version, None, false),
+            )
+        };
+        assert_eq!(
+            outcomes,
+            [
+                refused(false, "one note\n", 0),
+                refused(true, "one note\nx", 1)
+            ],
+            "(a stale base, what the page heard before the answer, the answer, its reason, \
+             the close, what the other page heard, and after a flush (removed, text, \
+             version, file time, a file at the path))"
+        );
     }
 
     #[test]

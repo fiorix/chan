@@ -378,10 +378,10 @@ pub enum PushError {
     /// A storage reset is under way (see the document registry's).
     #[error("the workspace is being reset; the edit was not applied and is sent again later")]
     Resetting,
-    /// The session's file is gone and a classic save is writing it again
-    /// (see the document registry's).
-    #[error("a save is writing this file again; the edit was not applied and is sent again later")]
-    PathWriting,
+    /// The session is in the removed state: it takes no edit until a file is
+    /// back at the path (see the document registry's).
+    #[error("the file is gone; the edit was not applied, and none is until the file is back")]
+    Removed,
 }
 
 fn now_unix_millis() -> i64 {
@@ -1465,9 +1465,9 @@ impl SceneSession {
     }
 
     /// The file vanished from disk. Forget the token, stop the flush
-    /// clock (a deliberate delete is never resurrected by a flush; the
-    /// next client push re-dirties and the CAS-against-None write
-    /// recreates), and tell every client.
+    /// clock (a deliberate delete is never resurrected: the session takes
+    /// no push until a file is back at the path, which folds it back in),
+    /// and tell every client.
     fn mark_removed(&self) {
         let mut st = self.lock_state();
         if st.session_state.is_dirty() {
@@ -1730,7 +1730,8 @@ impl SceneSession {
         self.lock_state().session_state.is_dirty()
     }
 
-    /// Whether the file is gone and the session holds nothing it lacks.
+    /// Whether the file is gone and the session holds nothing it lacks: the
+    /// state in which it takes no push.
     pub(crate) fn is_removed(&self) -> bool {
         matches!(self.lock_state().session_state, SessionState::Removed)
     }
@@ -1846,7 +1847,8 @@ impl SceneAttachHandle {
     /// lost the merge everywhere, nothing to fan), and the ack says
     /// that the push changed nothing. An Err means the
     /// route should answer an `error` frame and drop this attachment;
-    /// the authority scene is untouched (the push is all-or-nothing).
+    /// the authority scene is untouched (the push is all-or-nothing). A
+    /// session in the removed state takes none ([`PushError::Removed`]).
     pub fn push(
         &self,
         elements: Vec<serde_json::Value>,
@@ -1860,17 +1862,11 @@ impl SceneAttachHandle {
         if self.registry.freezes.held() {
             return Err(PushError::Resetting);
         }
-        // A removed session that takes elements holds what its file lacks,
-        // so it takes them only while no classic write holds the path to
-        // write that file again, as a document session's push.
-        let _publishing = if matches!(st.session_state, SessionState::Removed) {
-            match self.registry.path_locks.try_lock(&self.session.path) {
-                Some(held) => Some(held),
-                None => return Err(PushError::PathWriting),
-            }
-        } else {
-            None
-        };
+        // A removed session takes no elements: they would be a scene its
+        // file lacks, which a flush would write as the file again.
+        if matches!(st.session_state, SessionState::Removed) {
+            return Err(PushError::Removed);
+        }
         let write_budget = st.write_budget;
         let applied = st
             .scene
@@ -5722,7 +5718,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn removed_file_stops_flushing_and_next_push_recreates() {
+    async fn removed_file_stops_flushing_and_takes_no_push() {
         let fx = fixture(&[("b.excalidraw", &body(json!([elem("x", 1, 1, "a1")])))]);
         let (ha, mut rxa) = attach(&fx, "b.excalidraw", "w1").await;
         drain(&mut rxa);
@@ -5757,20 +5753,18 @@ mod tests {
             "a deliberate delete is not resurrected"
         );
 
-        // The next push re-dirties; the CAS-against-None write
-        // recreates the file.
-        ha.push(vec![elem("z", 1, 1, "a3")], None, None).unwrap();
-        backdate_dirty(ha.session());
+        // Nor does the next push: the session refuses it and stays removed,
+        // and no flush writes the file again.
+        let err = ha
+            .push(vec![elem("z", 1, 1, "a3")], None, None)
+            .unwrap_err();
+        assert!(matches!(err, PushError::Removed), "{err:?}");
         fx.registry.flush_pass(&fx.workspace, &fx.self_writes).await;
-        let on_disk: Value =
-            serde_json::from_str(&fx.workspace.read_text("b.excalidraw").unwrap()).unwrap();
-        let ids: Vec<&str> = on_disk["elements"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|e| e["id"].as_str().unwrap())
-            .collect();
-        assert_eq!(ids, ["x", "z"]);
+        assert!(
+            !fx.workspace.exists("b.excalidraw"),
+            "a push does not bring the file back"
+        );
+        assert!(ha.session().is_removed());
     }
 
     /// The drawing twin of the document session's: a file that comes back

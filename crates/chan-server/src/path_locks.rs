@@ -19,11 +19,9 @@
 //!
 //! A session in the removed state takes no classic write and does not refuse
 //! one, so a write recreating its file may be between its last look at the
-//! sessions and its rename when the page types into that session. The push
-//! that would give the removed session text the file lacks takes the path's
-//! lock without waiting ([`PathLocks::try_lock`]), and is refused while a
-//! write holds it: the path is never published as free while a session at it
-//! holds unwritten text.
+//! sessions and its rename when the page types into that session. Such a
+//! session takes no edit at all, so it still holds no text the file lacks
+//! when that write publishes the path as free.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -79,14 +77,6 @@ impl PathLocks {
         let (mut held, mutex) = self.enter(path);
         held.guard = Some(mutex.lock_owned().await);
         held
-    }
-
-    /// `path`'s lock if nobody holds it now, without waiting: for a step
-    /// that runs under a session's state lock and cannot wait.
-    pub(crate) fn try_lock(self: &Arc<Self>, path: &str) -> Option<PathGuard> {
-        let (mut held, mutex) = self.enter(path);
-        held.guard = Some(mutex.try_lock_owned().ok()?);
-        Some(held)
     }
 
     /// How many paths have a holder or a waiter now.
@@ -158,20 +148,5 @@ mod tests {
         assert_eq!(locks.len(), 1, "the waiter still has the path");
         drop(waiter);
         assert_eq!(locks.len(), 0, "a cancelled waiter leaves no entry behind");
-    }
-
-    /// A lock taken without waiting is refused while another holds the
-    /// path, and a refusal leaves no entry behind.
-    #[tokio::test]
-    async fn a_lock_taken_without_waiting_is_refused_while_the_path_is_held() {
-        let locks = Arc::new(PathLocks::default());
-        let holder = locks.lock("a.md").await;
-        assert!(locks.try_lock("a.md").is_none(), "a held path is refused");
-        drop(holder);
-        assert_eq!(locks.len(), 0, "a refused try leaves no entry");
-        let taken = locks.try_lock("a.md").expect("a free path is taken");
-        assert!(locks.try_lock("a.md").is_none());
-        drop(taken);
-        assert_eq!(locks.len(), 0);
     }
 }

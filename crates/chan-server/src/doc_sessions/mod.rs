@@ -640,10 +640,13 @@ pub enum PushError {
     /// page keeps the edit and sends it again once it can attach.
     #[error("the workspace is being reset; the edit was not applied and is sent again later")]
     Resetting,
-    /// The session's file is gone and a classic save is writing it again:
-    /// the edit would give the session text that save's file lacks.
-    #[error("a save is writing this file again; the edit was not applied and is sent again later")]
-    PathWriting,
+    /// The session is in the removed state: its file is gone, and it takes no
+    /// edit until a file is back at the path, put there by a classic write
+    /// that creates it (Save here) or by another program. An edit taken now
+    /// would be text the file lacks, which a flush would write as the file
+    /// again with nobody asked. The page keeps the edit as unsaved text.
+    #[error("the file is gone; the edit was not applied, and none is until the file is back")]
+    Removed,
 }
 
 /// Where a reconnecting client asks to resume: the version it has
@@ -2287,9 +2290,9 @@ impl DocSession {
     }
 
     /// The file vanished from disk. Forget the token, stop the flush
-    /// clock (a deliberate delete is never resurrected by a flush; the
-    /// next client edit re-dirties and the CAS-against-None write
-    /// recreates), and tell every client.
+    /// clock (a deliberate delete is never resurrected: the session takes
+    /// no edit until a file is back at the path, which folds it back in),
+    /// and tell every client.
     fn mark_removed(&self) {
         let mut st = self.lock_state();
         if st.session_state.is_dirty() {
@@ -2653,8 +2656,8 @@ impl DocSession {
     }
 
     /// Whether the file this session held is gone and the session holds no
-    /// text it lacks: the state in which it lets a classic write recreate
-    /// the file and serves no read.
+    /// text it lacks: the state in which it takes no edit, lets a classic
+    /// write recreate the file and serves no read.
     pub(crate) fn is_removed(&self) -> bool {
         matches!(self.lock_state().session_state, SessionState::Removed)
     }
@@ -2771,7 +2774,8 @@ impl DocAttachHandle {
     /// `epoch` is the id of the session object the client read
     /// `base_version` from, when it names one. Another object's id is
     /// refused before the version is read: an equal number of two objects
-    /// is a coincidence, not a base.
+    /// is a coincidence, not a base. So is every push into a session in the
+    /// removed state ([`PushError::Removed`]).
     pub fn push(
         &self,
         base_version: u64,
@@ -2797,19 +2801,12 @@ impl DocAttachHandle {
         if epoch.is_some_and(|named| named != self.session.epoch) {
             return Err(PushError::WrongEpoch);
         }
-        // A removed session that takes text holds what its file lacks. A
-        // classic write recreating the file holds the path from its last
-        // look at the sessions through its rename: while it does, the edit
-        // is refused, and once this holds the path that write's look finds
-        // the session dirty.
-        let _publishing = if matches!(st.session_state, SessionState::Removed) {
-            match self.registry.path_locks.try_lock(&self.session.path) {
-                Some(held) => Some(held),
-                None => return Err(PushError::PathWriting),
-            }
-        } else {
-            None
-        };
+        // A removed session takes no edit, whatever version the push names:
+        // a stale answer would have the page rebase and send it again into
+        // the same refusal.
+        if matches!(st.session_state, SessionState::Removed) {
+            return Err(PushError::Removed);
+        }
         if st.version != base_version {
             let frame = serialize(&ServerFrame::PushStale {
                 version: st.version,
@@ -8913,13 +8910,18 @@ mod tests {
             "a deliberate delete is not resurrected"
         );
 
-        // The next client edit re-dirties; the CAS-against-None write
-        // recreates the file.
-        ha.push(0, None, vec![update("c1", json!([[7], [0, "fresh"]]))])
-            .unwrap();
-        backdate_dirty(ha.session());
+        // Nor does the next client edit: the session refuses it and stays
+        // removed, and no flush writes the file again.
+        let err = ha
+            .push(0, None, vec![update("c1", json!([[7], [0, "fresh"]]))])
+            .unwrap_err();
+        assert!(matches!(err, PushError::Removed), "{err:?}");
         fx.registry.flush_pass(&fx.workspace, &fx.self_writes).await;
-        assert_eq!(fx.workspace.read_text("a.md").unwrap(), "fresh");
+        assert!(
+            !fx.workspace.exists("a.md"),
+            "an edit does not bring the file back"
+        );
+        assert!(ha.session().is_removed());
     }
 
     /// A file that comes back after its session turned removed, holding the
