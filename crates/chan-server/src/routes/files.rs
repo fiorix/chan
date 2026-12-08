@@ -3254,7 +3254,15 @@ async fn write_streamed_text(
             return Ok(DiskWrite::Frozen);
         }
         let reservation = state.self_writes.reserve_after_preflight(&path);
-        match workspace.commit_staged(staged) {
+        // A write judged create-only found no file at its look, and takes the
+        // name only where nothing has it by its rename: a file another
+        // program put there meanwhile is the write conflict, not replaced.
+        let committed = if preconditions.creates_only_without_a_session() {
+            workspace.commit_staged_create_only(staged)
+        } else {
+            workspace.commit_staged(staged)
+        };
+        match committed {
             Ok(stat) => Ok(DiskWrite::Written(stat)),
             Err(error) => {
                 state.self_writes.cancel(reservation);
@@ -3695,29 +3703,40 @@ async fn write_draft_file(
             EarlyRefusal::at_start(writable.stat.as_ref(), digest, &preconditions)
         };
         let mut early = judge_now()?;
-        let written =
-            files.write_atomic_stream(&write_path, pin.id(), AtomicWriteKind::Text, |sink| {
-                consume_transfer_body(&mut rx, &cancel, &write_path, |chunk| {
-                    if let Some(judgment) = early.take() {
-                        early = judgment.advance(chunk, holds, judge_now)?;
-                    }
-                    body_digest.update(chunk);
-                    sink.write_chunk(chunk)
-                })?;
-                let writable = files.ensure_writable(&write_path, pin.id())?;
-                #[cfg(test)]
-                after_preflight_hold::run(pin.workspace().root(), &write_path);
-                let body = std::mem::replace(&mut body_digest, BodyDigest::new());
-                if let Judged::Unchanged(stat) =
-                    judge_disk_write(writable.stat.as_ref(), body, digest, &preconditions)?
-                {
-                    unchanged = Some(stat);
-                    return Err(chan_workspace::ChanError::Io(
-                        "the file holds the body".into(),
-                    ));
+        let feed = |sink: &mut dyn chan_workspace::AtomicWriteSink| {
+            consume_transfer_body(&mut rx, &cancel, &write_path, |chunk| {
+                if let Some(judgment) = early.take() {
+                    early = judgment.advance(chunk, holds, judge_now)?;
                 }
-                Ok(())
-            });
+                body_digest.update(chunk);
+                sink.write_chunk(chunk)
+            })?;
+            let writable = files.ensure_writable(&write_path, pin.id())?;
+            #[cfg(test)]
+            after_preflight_hold::run(pin.workspace().root(), &write_path);
+            let body = std::mem::replace(&mut body_digest, BodyDigest::new());
+            if let Judged::Unchanged(stat) =
+                judge_disk_write(writable.stat.as_ref(), body, digest, &preconditions)?
+            {
+                unchanged = Some(stat);
+                return Err(chan_workspace::ChanError::Io(
+                    "the file holds the body".into(),
+                ));
+            }
+            Ok(())
+        };
+        // A write judged create-only found no file at its look, and takes the
+        // name only where nothing has it by its rename.
+        let written = if preconditions.creates_only_without_a_session() {
+            files.write_atomic_stream_create_only(
+                &write_path,
+                pin.id(),
+                AtomicWriteKind::Text,
+                feed,
+            )
+        } else {
+            files.write_atomic_stream(&write_path, pin.id(), AtomicWriteKind::Text, feed)
+        };
         if let Some(stat) = unchanged {
             // Nothing was written, so nothing is announced.
             return Ok(stat);
@@ -14999,6 +15018,72 @@ mod text_safety_tests {
                 StatusCode::OK,
                 true
             )
+        );
+    }
+
+    /// A write judged create-only, by `if_absent` or because it names a
+    /// session that is gone, publishes only where no file is: a file another
+    /// program puts at the path after the write's last look and before its
+    /// rename refuses it as the write conflict naming that file's time, and
+    /// that file is kept. The disk path's staged write and the draft path's
+    /// one-step write alike.
+    #[tokio::test]
+    async fn a_create_only_write_never_replaces_a_file_that_appears_before_its_rename() {
+        let (_cfg, root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        let id = workspace.create_draft("d", "draft.md", "hello").unwrap();
+        let object = "0123456789abcdef0123456789abcdef";
+        let mut answers = Vec::new();
+        let mut expected = Vec::new();
+        for (rel, file, uri) in [
+            (
+                "absent.md",
+                root.path().join("absent.md"),
+                "/api/fs/absent.md?if_absent=1".to_string(),
+            ),
+            (
+                "gone.md",
+                root.path().join("gone.md"),
+                format!("/api/fs/gone.md?authority_version=1&authority_epoch={object}"),
+            ),
+            (
+                "d/new.md",
+                workspace.drafts_dir().join("d/new.md"),
+                format!("/api/fs/d/new.md?root=draft&draft_id={id}&if_absent=1"),
+            ),
+        ] {
+            super::after_preflight_hold::set(workspace.root(), rel, {
+                let file = file.clone();
+                Box::new(move || std::fs::write(&file, "theirs\n").unwrap())
+            });
+            let (status, answer) = http(&state, "PUT", &uri, "mine\n").await;
+            let theirs = std::fs::metadata(&file)
+                .unwrap()
+                .modified()
+                .unwrap()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+                .to_string();
+            answers.push((
+                rel,
+                status,
+                answer["code"].as_str().map(str::to_string),
+                answer["current_mtime_ns"].as_str() == Some(theirs.as_str()),
+                std::fs::read_to_string(&file).unwrap(),
+            ));
+            expected.push((
+                rel,
+                StatusCode::CONFLICT,
+                Some("write_conflict".to_string()),
+                true,
+                "theirs\n".to_string(),
+            ));
+        }
+        assert_eq!(
+            answers, expected,
+            "(the path, the answer, its code, it names the time of the file that appeared, the \
+             file) of each create-only write"
         );
     }
 

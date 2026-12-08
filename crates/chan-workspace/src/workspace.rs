@@ -2281,7 +2281,17 @@ impl Workspace {
     /// publishes nothing and is [`ChanError::WriteConflict`], naming the
     /// time of the file at its path now.
     pub fn commit_staged(&self, staged: StagedWrite) -> Result<FileStat> {
-        self.fs.commit_staged(staged)
+        self.fs.commit_staged(staged, fs_ops::Publication::Replace)
+    }
+
+    /// [`commit_staged`](Self::commit_staged) for a write judged
+    /// create-only: the file takes its name only where nothing has it, by a
+    /// rename that refuses an existing destination, so a file another
+    /// program put at the path after the caller's look is kept and the write
+    /// is [`ChanError::WriteConflict`], naming that file's time.
+    pub fn commit_staged_create_only(&self, staged: StagedWrite) -> Result<FileStat> {
+        self.fs
+            .commit_staged(staged, fs_ops::Publication::CreateOnly)
     }
 
     /// Whether the folder `staged` was made in is the folder its path names

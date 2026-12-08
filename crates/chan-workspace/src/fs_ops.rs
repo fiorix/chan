@@ -1566,6 +1566,7 @@ pub(crate) fn atomic_create_in(
         AtomicWriteKind::Bytes,
         limit,
         validate_utf8,
+        Publication::Replace,
         |sink| sink.write_chunk(content),
     )?;
     stage
@@ -1582,6 +1583,50 @@ pub(crate) fn atomic_create_in(
     sync_dir_handle(target_dir)
 }
 
+/// How a write's temporary takes its target's name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Publication {
+    /// Over whatever has the name.
+    Replace,
+    /// Only where nothing has the name, by the rename that refuses an
+    /// existing destination: a file another program put there since the
+    /// caller's look is kept, and the write is [`ChanError::WriteConflict`]
+    /// naming that file's time.
+    CreateOnly,
+}
+
+impl Publication {
+    /// Rename `tmp`, made in `parent`, to `leaf` there.
+    fn publish<P: std::ops::Deref<Target = cap_std::fs::Dir>>(
+        self,
+        tmp: AtomicWriteTemp<P>,
+        parent: &cap_std::fs::Dir,
+        leaf: &std::ffi::OsStr,
+        rel: &Path,
+    ) -> Result<()> {
+        let published = match self {
+            Self::Replace => tmp.replace(leaf),
+            Self::CreateOnly => tmp.publish_new(leaf),
+        };
+        match published {
+            Ok(()) => Ok(()),
+            Err(error)
+                if self == Self::CreateOnly
+                    && error.kind() == std::io::ErrorKind::AlreadyExists =>
+            {
+                let current_mtime_ns = parent
+                    .symlink_metadata(leaf)
+                    .ok()
+                    .filter(|meta| meta.is_file() && !meta.file_type().is_symlink())
+                    .and_then(|meta| crate::rooted_fs::file_stat_from_cap(&meta).mtime_ns);
+                Err(ChanError::WriteConflict { current_mtime_ns })
+            }
+            Err(error) => Err(map_cap_err(error, rel)),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn atomic_write_stream_in<F>(
     dir: &cap_std::fs::Dir,
     rel: &Path,
@@ -1589,6 +1634,7 @@ pub(crate) fn atomic_write_stream_in<F>(
     kind: AtomicWriteKind,
     limit: u64,
     validate_utf8: bool,
+    publication: Publication,
     feed: F,
 ) -> Result<()>
 where
@@ -1625,7 +1671,7 @@ where
         .sync_all()
         .map_err(|e| ChanError::io_with_context(e, "fsync tmp"))?;
     let tmp = sink.take_temp();
-    tmp.replace(leaf).map_err(|e| map_cap_err(e, rel))?;
+    publication.publish(tmp, target_dir, leaf, rel)?;
     sync_dir_handle(target_dir)?;
     Ok(())
 }
@@ -1692,8 +1738,13 @@ impl StagedStream {
     /// `Ok(false)`; the dropped temporary is removed where it is. The
     /// target's mode and extended attributes are read here, from the file
     /// the commit replaces, so a change to them while the body streamed is
-    /// kept.
-    pub(crate) fn commit_in(self, dir: &cap_std::fs::Dir) -> Result<bool> {
+    /// kept. A [`Publication::CreateOnly`] commit takes the name only where
+    /// nothing has it.
+    pub(crate) fn commit_in(
+        self,
+        dir: &cap_std::fs::Dir,
+        publication: Publication,
+    ) -> Result<bool> {
         let Some(named) = self.named_folder_in(dir)? else {
             return Ok(false);
         };
@@ -1704,7 +1755,7 @@ impl StagedStream {
             .sync_all()
             .map_err(|e| ChanError::io_with_context(e, "fsync tmp"))?;
         let parent = tmp.parent().try_clone().map_err(|e| map_cap_err(e, &rel))?;
-        tmp.replace(&leaf).map_err(|e| map_cap_err(e, &rel))?;
+        publication.publish(tmp, &parent, &leaf, &rel)?;
         sync_dir_handle(&parent)?;
         Ok(true)
     }
@@ -2529,7 +2580,10 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(staged.commit_in(&dir).unwrap(), "the write commits");
+        assert!(
+            staged.commit_in(&dir, Publication::Replace).unwrap(),
+            "the write commits"
+        );
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(
             (std::fs::read_to_string(&path).unwrap(), format!("{mode:o}")),

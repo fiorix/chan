@@ -549,11 +549,17 @@ impl RootedFs {
     /// folder its path names now. A folder moved or replaced since the body
     /// was staged publishes nothing, neither where the folder went nor at the
     /// path: the write conflict, naming the time of the file at the path now,
-    /// since the path no longer names the file the body was staged beside.
-    pub(crate) fn commit_staged(&self, staged: StagedWrite) -> Result<FileStat> {
+    /// since the path no longer names the file the body was staged beside. A
+    /// [`fs_ops::Publication::CreateOnly`] commit is that conflict too where
+    /// an entry has the file's name by its rename.
+    pub(crate) fn commit_staged(
+        &self,
+        staged: StagedWrite,
+        publication: fs_ops::Publication,
+    ) -> Result<FileStat> {
         let StagedWrite { rel, stream } = staged;
         let (dir, _) = self.resolve_io(&rel)?;
-        match stream.commit_in(&dir) {
+        match stream.commit_in(&dir, publication) {
             Ok(true) => {}
             Ok(false) => {
                 self.ensure_root_available()?;
@@ -574,6 +580,24 @@ impl RootedFs {
         &self,
         rel: &str,
         kind: AtomicWriteKind,
+        feed: F,
+    ) -> Result<FileStat>
+    where
+        F: FnOnce(&mut dyn AtomicWriteSink) -> Result<()>,
+    {
+        self.write_atomic_stream_as(rel, kind, fs_ops::Publication::Replace, feed)
+    }
+
+    /// [`write_atomic_stream`](Self::write_atomic_stream), publishing the
+    /// file as `publication` says: a
+    /// [`fs_ops::Publication::CreateOnly`] write is
+    /// [`ChanError::WriteConflict`] where an entry has the file's name by
+    /// its rename, which keeps that entry.
+    pub(crate) fn write_atomic_stream_as<F>(
+        &self,
+        rel: &str,
+        kind: AtomicWriteKind,
+        publication: fs_ops::Publication,
         feed: F,
     ) -> Result<FileStat>
     where
@@ -611,6 +635,7 @@ impl RootedFs {
             kind,
             limit,
             validate_utf8,
+            publication,
             feed,
         ) {
             // Prefer the terminal root-loss condition over an incidental

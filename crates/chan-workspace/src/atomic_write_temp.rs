@@ -132,6 +132,21 @@ impl<P: Deref<Target = Dir>> AtomicWriteTemp<P> {
         Ok(())
     }
 
+    /// Publish as `leaf` only where nothing has that name, by the rename
+    /// that refuses an existing destination (`crate::no_replace`): an entry
+    /// that took the name refuses it with `ErrorKind::AlreadyExists`, and
+    /// the temporary is removed as it drops.
+    pub(super) fn publish_new(mut self, leaf: &OsStr) -> io::Result<()> {
+        drop(self.file.take());
+        crate::no_replace::rename(
+            &self.parent,
+            Path::new(self.name.as_ref().expect("temporary owns its name")),
+            Path::new(leaf),
+        )?;
+        self.name = None;
+        Ok(())
+    }
+
     pub(crate) fn close(mut self) -> io::Result<()> {
         drop(self.file.take());
         self.parent
@@ -345,6 +360,7 @@ mod tests {
                 AtomicWriteKind::Text,
                 8,
                 true,
+                fs_ops::Publication::Replace,
                 |sink| {
                     sink.write_chunk(b"part")?;
                     match failure {
@@ -378,6 +394,7 @@ mod tests {
             AtomicWriteKind::Bytes,
             8,
             false,
+            fs_ops::Publication::Replace,
             |sink| sink.write_chunk(b"bytes")
         )
         .is_err());
@@ -434,6 +451,7 @@ mod tests {
                 AtomicWriteKind::Text,
                 8,
                 true,
+                fs_ops::Publication::Replace,
                 |sink| {
                     let names: Vec<_> = dir
                         .entries()
@@ -492,6 +510,7 @@ mod tests {
             AtomicWriteKind::Text,
             8,
             true,
+            fs_ops::Publication::Replace,
             |sink| sink.write_chunk(b"after"),
         )
         .unwrap();
@@ -516,6 +535,7 @@ mod tests {
             AtomicWriteKind::Text,
             8,
             true,
+            fs_ops::Publication::Replace,
             |sink| sink.write_chunk(b"after"),
         )
         .unwrap();

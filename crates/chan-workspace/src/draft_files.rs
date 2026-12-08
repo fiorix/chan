@@ -380,6 +380,25 @@ impl DraftFiles {
         self.fs.write_atomic_stream(&rel, kind, feed)
     }
 
+    /// [`write_atomic_stream`](Self::write_atomic_stream) for a write judged
+    /// create-only: the file takes its name only where nothing has it, so a
+    /// file put at the path after the caller's look is kept and the write is
+    /// [`ChanError::WriteConflict`], naming that file's time.
+    pub fn write_atomic_stream_create_only<F>(
+        &self,
+        rel: &str,
+        draft_id: &str,
+        kind: AtomicWriteKind,
+        feed: F,
+    ) -> Result<FileStat>
+    where
+        F: FnOnce(&mut dyn AtomicWriteSink) -> Result<()>,
+    {
+        let rel = self.check_file(rel, draft_id)?;
+        self.fs
+            .write_atomic_stream_as(&rel, kind, fs_ops::Publication::CreateOnly, feed)
+    }
+
     pub fn create_text_new(&self, rel: &str, draft_id: &str, content: &str) -> Result<()> {
         let rel = self.check_file(rel, draft_id)?;
         self.fs.create_text_new(&rel, content)
