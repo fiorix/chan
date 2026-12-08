@@ -125,6 +125,7 @@ const RESERVED_USERNAMES: &[&str] = &[
     "public",
     "root",
     "settings",
+    "signed-in",
     "signin",
     "signup",
     "staff",
@@ -287,6 +288,14 @@ pub fn routers(
 
     let public = Router::new()
         .route("/healthz", get(healthz))
+        .route(crate::signed_in::PATH, get(crate::signed_in::page))
+        // chan-desktop's post-consent landing is a GET (or HEAD); every
+        // other method is the SPA exactly as the router's fallback answers it,
+        // which `any` keeps free of the `Allow` header a `get` route adds.
+        .route(
+            "/profile",
+            axum::routing::any(static_files::handler).get(crate::signed_in::profile),
+        )
         // Never let the SPA fallback make a public probe of the internal
         // namespace look successful. The real handlers exist only in the
         // separately served internal router.
@@ -3569,6 +3578,7 @@ mod tests {
         assert!(RESERVED_USERNAMES.binary_search(&"desktop").is_ok());
         assert!(RESERVED_USERNAMES.binary_search(&"devserver").is_ok());
         assert!(RESERVED_USERNAMES.binary_search(&"mobile").is_ok());
+        assert!(RESERVED_USERNAMES.binary_search(&"signed-in").is_ok());
     }
 
     #[test]

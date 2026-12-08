@@ -43,7 +43,8 @@
 //!     navigation out of any form chain entirely. It says nothing
 //!     about the desktop's own loopback answer, which replies to a GET
 //!     navigation outside any form chain and does redirect, sending
-//!     the browser back to this origin's profile page. The PAT secret
+//!     the browser back to this origin's `/profile?desktop_authorized=1`,
+//!     which identity answers with its signed-in page. The PAT secret
 //!     never appears in the query or the page: only the one-time code
 //!     does, and the page itself is `no-store` / `no-referrer`.
 //!   * `POST /desktop/authorize/redeem` -- swaps a one-time code plus

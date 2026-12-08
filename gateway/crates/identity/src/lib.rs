@@ -18,6 +18,7 @@ pub mod mobile_authorize;
 pub mod pages;
 pub mod profile_client;
 pub mod providers;
+mod signed_in;
 pub mod static_files;
 pub mod token_throttle;
 pub mod wireguard;

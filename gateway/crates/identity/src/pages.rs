@@ -1,10 +1,10 @@
 //! Server-rendered page shell for identity's non-SPA HTML pages (the
-//! desktop consent and handoff pages). Mirrors the SPA's look -- the
-//! dark token palette from `web-shared`'s `theme.css` and the card
-//! layout of the sign-in view -- with inline CSS, because these pages
-//! ship under CSP `default-src 'none'`: only the inline `<style>`
-//! block and same-origin images (the `/chan-mark.png` logo mask) are
-//! allowed to load.
+//! desktop and mobile consent and handoff pages, and the signed-in page).
+//! Mirrors the SPA's look -- the dark token palette from `web-shared`'s
+//! `theme.css` and the card layout of the sign-in view -- with inline
+//! CSS, because these pages ship under CSP `default-src 'none'`: only the
+//! inline `<style>` block and same-origin images (the `/chan-mark.png`
+//! logo mask) are allowed to load.
 
 use axum::http::{header, HeaderName, HeaderValue};
 
@@ -28,10 +28,10 @@ pub const CSP: &str = "default-src 'none'; img-src 'self'; style-src 'unsafe-inl
                        form-action 'self'; frame-ancestors 'none'";
 
 /// Security headers shared by every server-rendered page. Single
-/// source so the consent and handoff pages cannot drift apart:
-/// clickjacking (XFO + `frame-ancestors`), no caching (the pages
-/// carry a CSRF nonce or a PAT secret), no referrer leakage, and no
-/// MIME sniffing.
+/// source so the consent, handoff and signed-in pages cannot drift
+/// apart: clickjacking (XFO + `frame-ancestors`), no caching (the
+/// pages carry a CSRF nonce or a redemption code, or depend on the
+/// session), no referrer leakage, and no MIME sniffing.
 pub fn security_headers() -> [(HeaderName, HeaderValue); 5] {
     [
         (

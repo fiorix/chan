@@ -154,6 +154,32 @@ impl<'a> Client<'a> {
         uri: &str,
         body: Option<Value>,
     ) -> (StatusCode, Vec<(String, String)>, Value, String) {
+        let (status, headers, bytes, location) = self.send_raw(method, uri, body).await;
+        let json = if bytes.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+        };
+        (status, headers, json, location)
+    }
+
+    /// [`Client::send`] for a page: the body comes back as text.
+    async fn send_page(
+        &mut self,
+        method: Method,
+        uri: &str,
+    ) -> (StatusCode, Vec<(String, String)>, String, String) {
+        let (status, headers, bytes, location) = self.send_raw(method, uri, None).await;
+        let page = String::from_utf8(bytes).expect("page body is UTF-8");
+        (status, headers, page, location)
+    }
+
+    async fn send_raw(
+        &mut self,
+        method: Method,
+        uri: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, Vec<(String, String)>, Vec<u8>, String) {
         let mut builder = Request::builder().method(method).uri(uri);
         if let Some(c) = &self.cookie {
             builder = builder.header(header::COOKIE, c.clone());
@@ -196,13 +222,15 @@ impl<'a> Client<'a> {
             .to_string();
 
         let bytes = to_bytes(res.into_body(), 1 << 20).await.unwrap();
-        let json = if bytes.is_empty() {
-            Value::Null
-        } else {
-            serde_json::from_slice(&bytes).unwrap_or(Value::Null)
-        };
-        (status, headers, json, location)
+        (status, headers, bytes.to_vec(), location)
     }
+}
+
+fn header_value<'h>(headers: &'h [(String, String)], name: &str) -> Option<&'h str> {
+    headers
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.as_str())
 }
 
 async fn authenticated_json(
@@ -662,6 +690,234 @@ async fn store_session_exists(app: &TestApp, store_id: &str) -> bool {
         .fetch_one(&app.pool)
         .await
         .unwrap()
+}
+
+// ---------------------------------------------------------------------------
+// The signed-in page: the dead end chan-desktop's sign-in ends on
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn signed_in_page_is_a_plain_dead_end() {
+    let app = TestApp::new().await;
+    let mut c = Client::new(&app);
+    // happy_login asserts the plain sign-in's 303 to /.
+    happy_login(&app, &mut c, fake_user_id(), "octo@example.com").await;
+
+    let (status, headers, page, _) = c.send_page(Method::GET, "/signed-in").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        header_value(&headers, "content-type").is_some_and(|v| v.starts_with("text/html")),
+        "{headers:?}"
+    );
+    assert_eq!(header_value(&headers, "cache-control"), Some("no-store"));
+    for (name, value) in identity::pages::security_headers() {
+        assert_eq!(
+            header_value(&headers, name.as_str()),
+            Some(value.to_str().unwrap()),
+            "{name}"
+        );
+    }
+    assert!(
+        page.contains("<h1>You have successfully authenticated</h1>"),
+        "{page}"
+    );
+    assert!(page.contains("You can now close this window."), "{page}");
+    // A dead end: nothing to run, follow or submit.
+    for absent in ["<script", "<a ", "<form"] {
+        assert!(!page.contains(absent), "{absent} in {page}");
+    }
+
+    // The account SPA is at /, where the plain sign-in lands.
+    let (status, headers, page, _) = c.send_page(Method::GET, "/").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        header_value(&headers, "content-type").is_some_and(|v| v.starts_with("text/html")),
+        "{headers:?}"
+    );
+    assert!(!page.contains("You have successfully authenticated"));
+    app.cleanup().await;
+}
+
+#[tokio::test]
+async fn signed_in_page_without_a_signed_in_session_goes_to_sign_in() {
+    let app = TestApp::new().await;
+    let uid = fake_user_id();
+
+    // No session at all, straight in or through the desktop's landing.
+    let mut c = Client::new(&app);
+    let (status, _, page, location) = c.send_page(Method::GET, "/signed-in").await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(location, "/");
+    assert!(!page.contains("successfully"), "{page}");
+    let (status, _, _, location) = c
+        .send(Method::GET, "/profile?desktop_authorized=1", None)
+        .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(location, "/signed-in");
+    let (status, _, _, location) = c.send(Method::GET, &location, None).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(location, "/");
+
+    // A session that signed out.
+    let mut c = Client::new(&app);
+    happy_login(&app, &mut c, uid, "octo@example.com").await;
+    assert_eq!(
+        c.send(Method::POST, "/api/logout", None).await.0,
+        StatusCode::NO_CONTENT
+    );
+    let (status, _, _, location) = c.send(Method::GET, "/signed-in", None).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(location, "/");
+
+    // A session whose sign-in was revoked: the cookie alone is not enough.
+    let mut c = Client::new(&app);
+    happy_login(&app, &mut c, uid, "octo@example.com").await;
+    unindex_session(&app, &c).await;
+    let (status, _, _, location) = c.send(Method::GET, "/signed-in", None).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(location, "/");
+    app.cleanup().await;
+}
+
+#[tokio::test]
+async fn signed_in_page_answers_the_desktop_profile_marker() {
+    // chan-desktop's loopback listener sends the browser to exactly this
+    // URL after consent; its shipped binaries cannot change it.
+    let app = TestApp::new().await;
+    let mut c = Client::new(&app);
+    let (status, _, _, location) = c
+        .send(Method::GET, "/profile?desktop_authorized=1", None)
+        .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(location, "/signed-in");
+    let (status, _, _, location) = c
+        .send(Method::HEAD, "/profile?desktop_authorized=1", None)
+        .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(location, "/signed-in");
+
+    // Every other /profile request is the SPA, as the fallback serves it,
+    // and so is the marker on /profile/.
+    let (spa_status, spa_headers, spa_page, _) = c.send_page(Method::GET, "/").await;
+    assert_eq!(spa_status, StatusCode::OK);
+    for (method, uri) in [
+        (Method::GET, "/profile"),
+        (Method::GET, "/profile?desktop_authorized=2"),
+        (Method::GET, "/profile?desktop_authorized="),
+        (Method::GET, "/profile?desktop_authorized=11"),
+        (
+            Method::GET,
+            "/profile?desktop_authorized=2&desktop_authorized=1",
+        ),
+        (Method::GET, "/profile?d=abc"),
+        (Method::GET, "/profile/?desktop_authorized=1"),
+        (Method::POST, "/profile?desktop_authorized=1"),
+    ] {
+        let (status, headers, page, location) = c.send_page(method.clone(), uri).await;
+        assert_eq!(status, spa_status, "{method} {uri}");
+        assert_eq!(location, "", "{method} {uri}");
+        for name in ["content-type", "content-security-policy", "x-frame-options"] {
+            assert_eq!(
+                header_value(&headers, name),
+                header_value(&spa_headers, name),
+                "{method} {uri}: {name}"
+            );
+        }
+        assert_eq!(page, spa_page, "{method} {uri}");
+    }
+    app.cleanup().await;
+}
+
+/// A method other than GET or HEAD on /profile, marked or not, gets the
+/// router fallback's answer: the status and headers of any other SPA
+/// path, with no `Allow` header added.
+#[tokio::test]
+async fn signed_in_profile_route_answers_other_methods_like_the_fallback() {
+    let app = TestApp::new().await;
+    let mut c = Client::new(&app);
+    for method in [Method::POST, Method::PUT, Method::DELETE] {
+        let (fallback_status, mut fallback_headers, fallback_page, _) =
+            c.send_page(method.clone(), "/some-spa-path").await;
+        fallback_headers.sort();
+        for uri in ["/profile", "/profile?desktop_authorized=1"] {
+            let (status, mut headers, page, _) = c.send_page(method.clone(), uri).await;
+            headers.sort();
+            assert_eq!(status, fallback_status, "{method} {uri}");
+            assert_eq!(headers, fallback_headers, "{method} {uri}");
+            assert_eq!(page, fallback_page, "{method} {uri}");
+        }
+    }
+    app.cleanup().await;
+}
+
+#[tokio::test]
+async fn signed_in_is_a_reserved_username() {
+    let app = TestApp::new().await;
+    let mut c = Client::new(&app);
+    let uid = fake_user_id();
+    happy_login(&app, &mut c, uid, "octo@example.com").await;
+    mock_session_user(&app, uid).await;
+    let (status, _, body, _) = c
+        .send(
+            Method::PATCH,
+            "/api/me/username",
+            Some(json!({"username": "signed-in"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"], "username is reserved");
+    app.cleanup().await;
+}
+
+#[tokio::test]
+async fn signed_in_page_is_not_a_blocked_sign_in_landing() {
+    let app = TestApp::new().await;
+    let mut c = Client::new(&app);
+    let uid = fake_user_id();
+    let (_, _, _, location) = c.send(Method::GET, "/auth/github", None).await;
+    let state = extract_state(&location);
+    Mock::given(method("POST"))
+        .and(path("/login/oauth/access_token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "gh-access",
+            "token_type": "Bearer",
+            "scope": "read:user,user:email",
+        })))
+        .mount(&app.github)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/user"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": 999,
+            "login": "octocat",
+            "name": "Octo Cat",
+            "email": "octo@example.com",
+        })))
+        .mount(&app.github)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/users/upsert-by-identity"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "user": blocked_user_body(uid, "octo@example.com"),
+            "user_created": false,
+            "identity_created": false,
+        })))
+        .mount(&app.profile)
+        .await;
+
+    let (status, _, _, location) = c
+        .send(
+            Method::GET,
+            &format!("/auth/github/callback?code=fake&state={state}"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(location, "");
+    let (status, _, _, location) = c.send(Method::GET, "/signed-in", None).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(location, "/");
+    app.cleanup().await;
 }
 
 #[tokio::test]

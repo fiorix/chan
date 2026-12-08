@@ -174,8 +174,12 @@ Public (no session required):
 | GET    | `/api/providers`            | enabled providers and labels     |
 | GET    | `/auth/{provider}`          | OAuth start (PKCE, `return_to`)  |
 | GET    | `/auth/{provider}/callback` | OAuth callback                   |
+| GET    | `/profile`                  | SPA, or the desktop's landing    |
+| GET    | `/signed-in`                | desktop dead end (session only)  |
 
 `{provider}` is `github`, `google`, `gitlab` or `oidc`. `/api/providers` answers the sign-in page, so it needs no session: `providers` lists the enabled ones and `labels` maps a provider to its button text, which is `{}` without OIDC.
+
+A successful sign-in with nothing to resume (no pending desktop or mobile authorize, no validated `return_to` or share-link stash) lands on the account SPA at `/`. The desktop authorize flow ends elsewhere: after consent, chan-desktop's loopback listener sends the browser to `/profile?desktop_authorized=1`, which answers a 303 to `/signed-in`, a server-rendered page saying the sign-in worked and the window can be closed, with no script, link or form, `no-store`, and the consent pages' CSP. `/signed-in` renders only for a signed-in session and answers a 303 to `/` otherwise; every other `/profile` request, a marked POST included, is the SPA. `"signed-in"` is reserved against usernames.
 
 Session-gated SPA API:
 

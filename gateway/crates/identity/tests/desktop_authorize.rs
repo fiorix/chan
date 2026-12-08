@@ -474,6 +474,134 @@ async fn oauth_bounce_lands_on_consent() {
     app.cleanup().await;
 }
 
+/// The browser side of a desktop sign-in ends on the signed-in page:
+/// after consent, chan-desktop's loopback listener sends the browser to
+/// `/profile?desktop_authorized=1` (`PROFILE_LANDING_PATH` in
+/// `desktop/src-tauri/src/auth.rs`), which identity answers with a 303 to
+/// `/signed-in`, the dead end for the session the sign-in left.
+#[tokio::test]
+async fn desktop_flow_ends_on_the_signed_in_page() {
+    let app = TestApp::new().await;
+    let mut c = Client::new(&app);
+    let uid = Uuid::new_v4();
+    app.insert_user(uid, "octo@example.com").await;
+
+    let resp = c.get(AUTH_URI).await;
+    assert_eq!(resp.status, StatusCode::SEE_OTHER);
+    assert_eq!(resp.location, "/");
+    happy_login_resume(&app, &mut c, uid, "octo@example.com").await;
+    mock_get_user(&app, uid, "octo@example.com", false).await;
+    let resp = c.get("/desktop/authorize/consent").await;
+    assert_eq!(resp.status, StatusCode::OK);
+    let csrf = extract_csrf(resp.body_str());
+    let resp = c
+        .post_form(
+            "/desktop/authorize/confirm",
+            &[("csrf", &csrf), ("action", "allow")],
+        )
+        .await;
+    assert_eq!(resp.status, StatusCode::OK);
+    let url = extract_handoff_url(resp.body_str());
+    assert!(parse_callback_query(&url).contains_key("code"), "{url}");
+
+    // The loopback listener's redirect, followed by the signed-in browser.
+    let resp = c.get("/profile?desktop_authorized=1").await;
+    assert_eq!(resp.status, StatusCode::SEE_OTHER);
+    assert_eq!(resp.location, "/signed-in");
+    let resp = c.get(&resp.location).await;
+    assert_eq!(resp.status, StatusCode::OK);
+    assert_eq!(resp.header("cache-control"), Some("no-store"));
+    let page = resp.body_str();
+    assert!(
+        page.contains("<h1>You have successfully authenticated</h1>"),
+        "{page}"
+    );
+    assert!(page.contains("You can now close this window."), "{page}");
+
+    // The same redirect in a browser without the session reaches sign-in.
+    let mut stranger = Client::new(&app);
+    let resp = stranger.get("/profile?desktop_authorized=1").await;
+    assert_eq!(resp.location, "/signed-in");
+    let resp = stranger.get("/signed-in").await;
+    assert_eq!(resp.status, StatusCode::SEE_OTHER);
+    assert_eq!(resp.location, "/");
+    app.cleanup().await;
+}
+
+/// A sign-in that resumes a pending authorize but is refused (a blocked
+/// account, or `oauth_login` not granted) ends on the loopback callback
+/// with the reason, so chan-desktop can say why; never on a gateway page.
+#[tokio::test]
+async fn oauth_bounce_surfaces_blocked_and_oauth_denied_to_callback() {
+    for (blocked, oauth_login, reason) in [
+        (true, true, "account_blocked"),
+        (false, false, "oauth_denied"),
+    ] {
+        let app = TestApp::new().await;
+        let uid = Uuid::new_v4();
+        let email = "refused@example.com";
+        Mock::given(method("POST"))
+            .and(path("/login/oauth/access_token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "access_token": "gh-access",
+                "token_type": "Bearer",
+                "scope": "read:user,user:email",
+            })))
+            .mount(&app.github)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/user"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": 999,
+                "login": "octocat",
+                "name": "Octo Cat",
+                "email": email,
+            })))
+            .mount(&app.github)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/users/upsert-by-identity"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "user": user_json(uid, email, blocked),
+                "user_created": false,
+                "identity_created": false,
+            })))
+            .mount(&app.profile)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/v1/users/{uid}/flags")))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"oauth_login": oauth_login})),
+            )
+            .mount(&app.profile)
+            .await;
+
+        let mut c = Client::new(&app);
+        let resp = c.get(AUTH_URI).await;
+        assert_eq!(resp.status, StatusCode::SEE_OTHER);
+        assert_eq!(resp.location, "/");
+        let resp = c.get("/auth/github").await;
+        let state = extract_oauth_state(&resp.location);
+        let resp = c
+            .get(&format!("/auth/github/callback?code=fake&state={state}"))
+            .await;
+        assert_eq!(resp.status, StatusCode::SEE_OTHER, "{reason}");
+        assert!(
+            resp.location
+                .starts_with("http://127.0.0.1:54321/auth/callback?"),
+            "{reason}: {}",
+            resp.location
+        );
+        let query = parse_callback_query(&resp.location);
+        assert_eq!(query.get("error").map(String::as_str), Some(reason));
+        assert_eq!(
+            query.get("state").map(String::as_str),
+            Some("desktop-nonce-1")
+        );
+        app.cleanup().await;
+    }
+}
+
 #[tokio::test]
 async fn full_flow_mints_pat_with_desktop_audit_action() {
     let app = TestApp::new().await;
@@ -504,7 +632,8 @@ async fn full_flow_mints_pat_with_desktop_audit_action() {
     // this confirm response specifically -- a 3xx off this form POST
     // would put the loopback hop under form-action. It does not bind the
     // desktop's loopback answer, which is a GET outside any form chain
-    // and does redirect, back to this origin's profile page.
+    // and does redirect, back to this origin's /profile?desktop_authorized=1,
+    // which identity answers with its signed-in page.
     let resp = c
         .post_form(
             "/desktop/authorize/confirm",
