@@ -7,7 +7,7 @@
 
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { api } from "../api/client";
-import { ApiError } from "../api/errors";
+import { ApiError, UncertainOutcomeError } from "../api/errors";
 import type { MoveResponse, TransferResponse } from "../api/types";
 import { fileTab, readTab, resetLayout } from "../__tests__/tabs";
 import { dismissStatus, fileOps, setTransientStatus, ui } from "./store.svelte";
@@ -172,6 +172,67 @@ describe("a move's sources are leaving by this page's own move while its request
 
     expect({ during, after: leavesByOwnMove("notes/a.md"), path: readTab("doc")?.path, told }).toEqual({
       during: true, after: false, path: "notes/a.md", told: [`ended ${source}`],
+    });
+  });
+
+  // The page drops the watcher's frames for a path it is moving, so a move
+  // that ends with a tab still at its source leaves nobody to say whether
+  // that tab's file is there.
+  test.each([
+    ["got no answer in time, and the file is gone", () => new UncertainOutcomeError("POST", "/api/move", 10_000), false, true],
+    ["got no answer in time, and the file is there", () => new UncertainOutcomeError("POST", "/api/move", 10_000), true, false],
+    ["failed, and the file is gone", () => new Error("network down"), false, true],
+    ["was refused, and the file is there", () => new ApiError(409, "destination exists: notes/b.md"), true, false],
+  ] as const)("a rename that %s: a tab with no live session left at the source is asked about at the files route", async (_what, failure, there, missing) => {
+    open();
+    vi.spyOn(api, "move").mockRejectedValue(failure());
+    const read = vi.spyOn(api, "read").mockImplementation(async (path) => {
+      if (!there) throw new ApiError(404, `not found: ${path}`);
+      return { path, content: "hello", mtime: 1, mtime_ns: "1000000000", writable: true } as Awaited<ReturnType<typeof api.read>>;
+    });
+    await fileOps.moveTo("notes/a.md", "notes/b.md");
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect({ asked: read.mock.calls.map((call) => call[0]), path: readTab("doc")?.path, missing: readTab("doc")?.fileMissing != null,
+      text: readTab("doc")?.content }).toEqual({ asked: ["notes/a.md"], path: "notes/a.md", missing, text: "hello" });
+  });
+
+  test("a move of a folder that got no answer: the tabs under it are asked about, and no tab elsewhere", async () => {
+    resetLayout([
+      fileTab({ id: "doc", path: "notes/a.md", content: "hello", saved: "hello" }),
+      fileTab({ id: "deep", path: "notes/sub/b.md", content: "there", saved: "there" }),
+      fileTab({ id: "other", path: "notesx/c.md", content: "else", saved: "else" }),
+    ]);
+    vi.spyOn(api, "fsTransfer").mockRejectedValue(new UncertainOutcomeError("POST", "/api/fs/transfer", 10_000));
+    const read = vi.spyOn(api, "read").mockRejectedValue(new ApiError(404, "not found"));
+    await fileOps.moveManyTo(["notes"], "docs");
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect({ asked: read.mock.calls.map((call) => call[0]).sort(),
+      missing: ["doc", "deep", "other"].map((id) => readTab(id)?.fileMissing != null) }).toEqual({
+      asked: ["notes/a.md", "notes/sub/b.md"], missing: [true, true, false],
+    });
+  });
+
+  test("a tab a live session holds is not asked about: its session speaks for the path", async () => {
+    resetLayout([fileTab({ id: "doc", path: "notes/a.md", content: "hello", saved: "hello", doc: { state: "attached", peers: 0 } })]);
+    vi.spyOn(api, "move").mockRejectedValue(new UncertainOutcomeError("POST", "/api/move", 10_000));
+    const read = vi.spyOn(api, "read").mockRejectedValue(new ApiError(404, "not found"));
+    await fileOps.moveTo("notes/a.md", "notes/b.md");
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect({ asked: read.mock.calls.length, missing: readTab("doc")?.fileMissing != null }).toEqual({ asked: 0, missing: false });
+  });
+
+  test("a move the page followed asks the files route nothing", async () => {
+    open();
+    vi.spyOn(api, "move").mockResolvedValue(moved({ renamed: [["notes/a.md", "notes/b.md"]] }));
+    const read = vi.spyOn(api, "read").mockRejectedValue(new ApiError(404, "not found"));
+    await fileOps.moveTo("notes/a.md", "notes/b.md");
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect({ asked: read.mock.calls.length, path: readTab("doc")?.path, missing: readTab("doc")?.fileMissing != null }).toEqual({
+      asked: 0, path: "notes/b.md", missing: false,
     });
   });
 

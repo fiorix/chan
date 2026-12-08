@@ -10611,12 +10611,12 @@ export function cancelMissingFileCheck(tabId: string): void {
 /// nothing marks the tab missing, drops what it names or withholds its save
 /// on those words (`leavesByOwnMove`). A move that ends without taking the
 /// tab (refused, failed, or answered where the page could not hear it) has
-/// each such word asked for again, of the server as it is then.
+/// each such word asked for again, of the server as it is then. The watcher's
+/// frames for those paths are dropped meanwhile too, by the file browser, so
+/// a tab no live session holds, left at such a path, is asked about at the
+/// files route then (`checkFileIsThere`): a move that got no answer may have
+/// taken its file.
 const ownMovesOut = new Map<string, number>();
-
-/// The checks a refused attach asked for while a move of this page's was
-/// taking its path away, by tab id (`checkFileAfterRefusedAttach`).
-const refusedAttachChecksHeld = new Map<string, string>();
 
 /// A move this page asked for of `sources` is on its way (`out`), or has
 /// ended: its answer followed, or its refusal or failure heard.
@@ -10630,11 +10630,13 @@ export function ownMoveIsOut(sources: readonly string[], out: boolean): void {
   for (const source of sources) {
     if (ownMovesOut.has(source)) continue;
     for (const hook of ownMoveEndedHooks) hook(source);
-  }
-  for (const [tabId, path] of [...refusedAttachChecksHeld]) {
-    if (leavesByOwnMove(path)) continue;
-    refusedAttachChecksHeld.delete(tabId);
-    checkFileAfterRefusedAttach(tabId, path);
+    // A tab a live session holds has that session to speak for its path.
+    for (const node of Object.values(layout.nodes)) {
+      if (node.kind !== "leaf") continue;
+      for (const t of allPaneTabs(node)) {
+        if (t.kind === "file" && isAtOrUnder(t.path, source) && !isDocAttached(t)) checkFileIsThere(t.id, t.path);
+      }
+    }
   }
 }
 
@@ -10657,15 +10659,20 @@ export function isAtOrUnder(path: string, root: string): boolean {
 /// was refused for another reason, which a load would only meet again at the
 /// attach it leads to. A refusal heard while a move of this page's takes the
 /// path away is the move's own (no file is left there, and the answer takes
-/// the tab to where it is), so the check waits for that move's end and runs
-/// only for a tab the move left at the path.
+/// the tab to where it is), so nothing is asked then: the move's end asks
+/// about a tab it left at the path (`ownMoveIsOut`).
 export function checkFileAfterRefusedAttach(tabId: string, path: string): void {
+  if (leavesByOwnMove(path)) return;
+  checkFileIsThere(tabId, path);
+}
+
+/// Ask the files route whether the file of the tab at `path` is there, and
+/// mark the tab missing where it is not. Nothing is loaded, and a tab whose
+/// file is there, or one that left the path, was marked or began a load
+/// meanwhile, is left as it is.
+function checkFileIsThere(tabId: string, path: string): void {
   const before = findFileTabById(tabId);
   if (!before || before.tab.path !== path || before.tab.fileMissing || before.tab.loading) return;
-  if (leavesByOwnMove(path)) {
-    refusedAttachChecksHeld.set(tabId, path);
-    return;
-  }
   void api.read(path).catch((e: unknown) => {
     if (!isMissingFileError(e)) return;
     const found = findFileTabById(tabId);
