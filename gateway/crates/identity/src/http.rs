@@ -144,6 +144,11 @@ struct PendingOauth {
     provider: String,
     state: String,
     verifier: String,
+    /// The OpenID Connect nonce the ID token must echo. Defaulted so a
+    /// record written by a build without it still reads; a provider that
+    /// needs one refuses the callback when it is absent.
+    #[serde(default)]
+    nonce: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -464,27 +469,33 @@ async fn auth_start(
     session: Session,
 ) -> Result<Response> {
     let p = state.cfg.provider(&provider).ok_or(Error::NotFound)?;
+    // Refuse a bad destination before the provider does any work: starting
+    // a sign-in can reach the provider's issuer.
+    let return_to = query
+        .return_to
+        .map(|raw| validate_return_to(&state.cfg.base_url, &raw))
+        .transpose()?;
     let redirect = state.cfg.redirect_uri(p.name());
-    let (url, csrf, verifier) = p.authorize_url(&redirect)?;
+    let request = p.authorize(&redirect).await?;
     session
         .insert(
             KEY_PENDING,
             &PendingOauth {
                 provider: p.name().to_string(),
-                state: csrf.secret().clone(),
-                verifier: verifier.secret().clone(),
+                state: request.csrf.secret().clone(),
+                verifier: request.verifier.secret().clone(),
+                nonce: request.nonce,
             },
         )
         .await
         .map_err(|e| Error::Anyhow(anyhow::anyhow!("session insert: {e}")))?;
-    if let Some(return_to) = query.return_to {
-        let return_to = validate_return_to(&state.cfg.base_url, &return_to)?;
+    if let Some(return_to) = return_to {
         session
             .insert(KEY_POST_LOGIN_REDIRECT, &return_to)
             .await
             .map_err(|e| Error::Anyhow(anyhow::anyhow!("session insert: {e}")))?;
     }
-    Ok(Redirect::to(url.as_str()).into_response())
+    Ok(Redirect::to(request.url.as_str()).into_response())
 }
 
 #[derive(Debug, Deserialize)]
@@ -566,6 +577,7 @@ async fn auth_callback_inner(
             &code,
             PkceCodeVerifier::new(pending.verifier),
             &redirect_uri,
+            pending.nonce.as_deref(),
         )
         .await?;
 

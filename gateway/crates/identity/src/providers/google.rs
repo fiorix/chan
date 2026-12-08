@@ -15,8 +15,8 @@ use url::Url;
 
 use crate::error::{Error, Result};
 use crate::providers::{
-    build_oauth_client, build_token_http_client, ConfiguredOAuthClient, Provider, UserInfo,
-    OAUTH_EXCHANGE_TIMEOUT,
+    build_oauth_client, build_token_http_client, AuthRequest, ConfiguredOAuthClient, Provider,
+    UserInfo, OAUTH_EXCHANGE_TIMEOUT,
 };
 
 const AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
@@ -90,7 +90,7 @@ impl Provider for GoogleProvider {
         "google"
     }
 
-    fn authorize_url(&self, redirect_uri: &Url) -> Result<(Url, CsrfToken, PkceCodeVerifier)> {
+    async fn authorize(&self, redirect_uri: &Url) -> Result<AuthRequest> {
         let client = self.oauth_client(redirect_uri).map_err(Error::Anyhow)?;
         let (challenge, verifier) = PkceCodeChallenge::new_random_sha256();
         let (url, csrf) = client
@@ -100,7 +100,12 @@ impl Provider for GoogleProvider {
             .add_scope(Scope::new("profile".into()))
             .set_pkce_challenge(challenge)
             .url();
-        Ok((url, csrf, verifier))
+        Ok(AuthRequest {
+            url,
+            csrf,
+            verifier,
+            nonce: None,
+        })
     }
 
     async fn exchange(
@@ -108,6 +113,7 @@ impl Provider for GoogleProvider {
         code: &str,
         verifier: PkceCodeVerifier,
         redirect_uri: &Url,
+        _nonce: Option<&str>,
     ) -> Result<UserInfo> {
         let client = self.oauth_client(redirect_uri).map_err(Error::Anyhow)?;
         let exchange = client

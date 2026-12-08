@@ -79,24 +79,44 @@ pub struct UserInfo {
     pub picture_url: Option<String>,
 }
 
+/// What `/auth/{provider}` needs to start one sign-in: the provider's
+/// authorize URL and the per-flow secrets the callback checks. The caller
+/// stashes `csrf`, `verifier` and `nonce` in the session and redirects the
+/// browser to `url`.
+pub struct AuthRequest {
+    pub url: Url,
+    pub csrf: CsrfToken,
+    pub verifier: PkceCodeVerifier,
+    /// The OpenID Connect `nonce` the ID token must echo; `None` for a
+    /// provider that issues no ID token.
+    pub nonce: Option<String>,
+}
+
 #[async_trait]
 pub trait Provider: Send + Sync {
     fn name(&self) -> &'static str;
 
-    /// Returns (authorize_url, csrf, pkce_verifier). Caller stashes
-    /// csrf + verifier in the session and redirects the browser.
-    /// Fallible because constructing the oauth2 client involves URL
-    /// parsing that, while hardcoded today, is exposed as `Result`
-    /// to keep the trait surface honest if a future provider takes
-    /// runtime-configured endpoints.
-    fn authorize_url(&self, redirect_uri: &Url) -> Result<(Url, CsrfToken, PkceCodeVerifier)>;
+    /// The button text the sign-in page shows instead of its own name for
+    /// this provider; `None` keeps the page's name.
+    fn label(&self) -> Option<&str> {
+        None
+    }
 
-    /// Exchange the auth code for tokens, then fetch user info.
+    /// Start one sign-in. Async because a provider configured by issuer
+    /// learns its authorize endpoint from discovery; fallible because that
+    /// discovery, or the URL parsing behind any provider's endpoints, can
+    /// fail.
+    async fn authorize(&self, redirect_uri: &Url) -> Result<AuthRequest>;
+
+    /// Exchange the auth code for tokens, then fetch user info. `nonce` is
+    /// the value [`Provider::authorize`] returned for this flow, read back
+    /// from the session.
     async fn exchange(
         &self,
         code: &str,
         verifier: PkceCodeVerifier,
         redirect_uri: &Url,
+        nonce: Option<&str>,
     ) -> Result<UserInfo>;
 }
 
@@ -124,8 +144,10 @@ mod tests {
         )
         .unwrap();
         let redirect = Url::parse("https://gw.example.com/auth/github/callback").unwrap();
-        let (_, _, verifier) = provider.authorize_url(&redirect).unwrap();
-        let _ = provider.exchange("test-code", verifier, &redirect).await;
+        let request = provider.authorize(&redirect).await.unwrap();
+        let _ = provider
+            .exchange("test-code", request.verifier, &redirect, None)
+            .await;
 
         let groups = sink.supported_groups_offers();
         assert_eq!(groups.len(), 1);
