@@ -4091,6 +4091,15 @@ async function loadTabContent(
       if (reopen) {
         t.error = null;
         notify(`Re-open of ${path} failed: not found. The tab keeps the text it had.`);
+      } else if (leavesByOwnMove(path)) {
+        // The page's own move took the file from this path before the read
+        // reached the server: the file is where the move put it. Nothing is
+        // marked, and the tab is read there once the page has followed the
+        // move's answer (`rekeyTabsForRename`), or asked about here where
+        // the move ends without taking it (`ownMoveIsOut`).
+        t.error = null;
+        loadsCutByOwnMove.add(tabId);
+        return "ended";
       } else {
         markFileMissing(t);
       }
@@ -8177,8 +8186,10 @@ async function performSaveOnce(t: FileTab): Promise<SaveHold> {
       // says the file was moved or deleted and keeps the buffer, and no
       // prompt asks to reload a file that has nothing to read.
       if (await writeMetFileGone(path, data)) {
+        // The read was of the path the write went to: a tab a move took from
+        // it meanwhile is not missing the file it went with.
         const gone = liveFileTabById(t.id) ?? live;
-        if (!gone.fileMissing) markTabFileMissing(gone.id);
+        if (gone.path === path && !gone.fileMissing) markTabFileMissing(gone.id);
         return null;
       }
       // A create only refused: a file took the name. The tab is no longer
@@ -10618,6 +10629,12 @@ export function cancelMissingFileCheck(tabId: string): void {
 /// taken its file.
 const ownMovesOut = new Map<string, number>();
 
+/// The tabs whose load found no file at a path the page's own move was
+/// taking away, by id: the read reached the server after the move's rename.
+/// Each is read again at the path the move takes it to, or asked about at
+/// the path it is left at.
+const loadsCutByOwnMove = new Set<string>();
+
 /// A move this page asked for of `sources` is on its way (`out`), or has
 /// ended: its answer followed, or its refusal or failure heard.
 export function ownMoveIsOut(sources: readonly string[], out: boolean): void {
@@ -10634,7 +10651,9 @@ export function ownMoveIsOut(sources: readonly string[], out: boolean): void {
     for (const node of Object.values(layout.nodes)) {
       if (node.kind !== "leaf") continue;
       for (const t of allPaneTabs(node)) {
-        if (t.kind === "file" && isAtOrUnder(t.path, source) && !isDocAttached(t)) checkFileIsThere(t.id, t.path);
+        if (t.kind !== "file" || !isAtOrUnder(t.path, source)) continue;
+        loadsCutByOwnMove.delete(t.id);
+        if (!isDocAttached(t)) checkFileIsThere(t.id, t.path);
       }
     }
   }
@@ -11225,7 +11244,10 @@ export function rekeyTabsForRename(from: string, to: string): void {
       if (!isExcalidraw(t.path) && t.saveError?.startsWith(DRAWING_PARSE_FAILURE_PREFIX)) {
         t.saveError = null;
       }
-      if (t.loading) followRenameWhileLoading(t, before);
+      // A load the move itself cut short, by renaming before its read
+      // arrived, is taken up where a load still reading is.
+      const cut = loadsCutByOwnMove.delete(t.id);
+      if (t.loading || cut) followRenameWhileLoading(t, before, cut);
     }
   }
 }
@@ -11237,13 +11259,16 @@ export function rekeyTabsForRename(from: string, to: string): void {
 /// file now is, a load that supersedes the one reading `before`. A re-open by
 /// a pick reads another file, and a rename of the tab's own path (its
 /// folder's) ends it the same way; the status line names the pick it ended.
-function followRenameWhileLoading(t: FileTab, before: string): void {
+/// A load the move itself cut short (`cut`: its read found no file at the
+/// path the move was taking away) has ended and is taken up the same way.
+function followRenameWhileLoading(t: FileTab, before: string, cut = false): void {
   const picked = tabLoadReopens.get(t.id);
   const ended = picked === undefined
     ? `Reload of ${before} ended: the file was renamed to ${t.path}.`
     : `Re-open of ${picked} ended: ${before} was renamed to ${t.path}.`;
   if (holdsUnsavedText(t)) {
-    endLoadKeepingText(t, `${ended} The tab keeps its text.`);
+    // A load the move cut short has ended already, and said nothing.
+    if (!cut) endLoadKeepingText(t, `${ended} The tab keeps its text.`);
     return;
   }
   if (picked !== undefined) notify(ended);
