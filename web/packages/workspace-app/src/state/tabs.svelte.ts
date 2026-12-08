@@ -5138,6 +5138,58 @@ export async function saveDraftTabToWorkspace(tab: FileTab): Promise<boolean> {
 /// second draft.
 const savingAsNewDraft = new Set<string>();
 
+/// A draft a Save as new draft made for a tab and did not move the tab onto,
+/// since its write failed or got no answer: `from` is the gone draft it was
+/// made for, and `sent` each text an ask of the tab sent it, any of which may
+/// have been written with no answer heard.
+interface DraftMadeForGoneTab {
+  from: string;
+  path: string;
+  name: string;
+  sent: string[];
+}
+
+/// Those drafts by the id of their tab, kept for the tab's next ask, which
+/// writes into the one it made instead of making another.
+const draftsMadeForGoneTabs = new Map<string, DraftMadeForGoneTab>();
+
+/// Let go of the drafts kept for tabs that have closed: no ask of theirs
+/// comes for them.
+function letGoOfDraftsMadeForClosedTabs(): void {
+  for (const id of [...draftsMadeForGoneTabs.keys()]) {
+    if (liveFileTabById(id) === null) draftsMadeForGoneTabs.delete(id);
+  }
+}
+
+/// Take the draft kept for `tabId`, a tab on the gone draft `from`, out of
+/// the kept ones: the ask that takes it keeps it again only if it fails, so
+/// none is kept for a tab that moved onto its draft. One made for another
+/// gone draft than the tab is on now is let go, since it may hold that
+/// draft's text.
+function takeDraftMadeFor(tabId: string, from: string): DraftMadeForGoneTab | null {
+  const made = draftsMadeForGoneTabs.get(tabId) ?? null;
+  draftsMadeForGoneTabs.delete(tabId);
+  return made !== null && made.from === from ? made : null;
+}
+
+/// Read a draft kept for a tab, to write into it again. Answers the read
+/// where the draft holds what the tab's asks left in it: the seed it was made
+/// with, or a text one of them sent. Answers null where the draft is gone, or
+/// holds any other text: another tab, window or program wrote there since,
+/// so it is no longer this tab's to write into. A read that fails another
+/// way throws, since it says nothing of the draft.
+async function readDraftMadeFor(made: DraftMadeForGoneTab): Promise<FileResponse | null> {
+  let back: FileResponse;
+  try {
+    back = await decidingStale(made.path, () => api.read(made.path));
+  } catch (e) {
+    if (isMissingFileError(e)) return null;
+    throw e;
+  }
+  const seed = isExcalidraw(made.path) ? NEW_DIAGRAM_SEED : NEW_DRAFT_SEED;
+  return back.content === seed || made.sent.includes(back.content) ? back : null;
+}
+
 /// Save the text of a tab whose draft is gone as a new draft and move the tab
 /// to it: the missing state's Save as new draft. Answers whether the text was
 /// written.
@@ -5159,9 +5211,21 @@ const savingAsNewDraft = new Set<string>();
 /// A step that fails leaves the tab as it was, missing its file with its
 /// text, and the status line says why. So does a drawing's text that does
 /// not parse, which no save writes: a board opened over it could replace it.
-/// A draft made before its write failed stays, listed with the others, as
-/// does one whose making got no answer in time.
+///
+/// A draft made before its write failed or got no answer is kept for the
+/// tab, so the tab's next ask makes no second draft, which could hold the
+/// text twice where the first write landed. That ask reads the draft it
+/// made. Where it holds the seed it was made with, or a text the tab sent
+/// it, the ask writes the tab's text into it again, naming what it read, so
+/// a change another writer makes after the read is met as the write conflict
+/// and not replaced. Where it is gone or holds other text, it is let go and
+/// a new draft is made. A draft whose making got no answer in time is one
+/// the page cannot name: the server may have made it, holding only a new
+/// draft's seed, and the next ask makes another. A workspace's window lists
+/// its drafts again after either failure, so such a draft shows with the
+/// others.
 export async function saveGoneDraftAsNewDraft(tabId: string): Promise<boolean> {
+  letGoOfDraftsMadeForClosedTabs();
   const tab = liveFileTabById(tabId);
   if (!tab || !holdsGoneDraftText(tab) || savingAsNewDraft.has(tabId)) return false;
   const from = tab.path;
@@ -5173,21 +5237,41 @@ export async function saveGoneDraftAsNewDraft(tabId: string): Promise<boolean> {
     return false;
   }
   savingAsNewDraft.add(tabId);
-  let made: { path: string; name: string } | null = null;
+  let made = takeDraftMadeFor(tabId, from);
   let written: FileWriteResponse;
   try {
-    made = drawing ? await api.createDiagram() : await api.createDraft();
-    // This window knows of the draft from here: a list asked for before the
-    // draft existed does not have it, and is not read as saying it is gone
-    // once the tab is on it.
-    noteDraftBorn(made.path);
-    written = await api.write(made.path, content);
+    let base: FileResponse | null = null;
+    if (made !== null) {
+      base = await readDraftMadeFor(made);
+      if (base === null) made = null;
+    }
+    if (made === null) {
+      const created = drawing ? await api.createDiagram() : await api.createDraft();
+      made = { from, path: created.path, name: created.name, sent: [] };
+      // This window knows of the draft from here: a list asked for before
+      // the draft existed does not have it, and is not read as saying it is
+      // gone once the tab is on it.
+      noteDraftBorn(made.path);
+    }
+    // Noted before the write goes out, which can land with no answer heard.
+    if (!made.sent.includes(content)) made.sent.push(content);
+    written = base === null
+      ? await api.write(made.path, content)
+      : await api.write(made.path, content, base.mtime_ns ?? null, base.mtime ?? null,
+          base.authority_version ?? null, base.content, base.authority_epoch ?? null);
   } catch (e) {
-    // The text was not written, whatever became of the draft: one made
-    // before its write failed, or one whose making got no answer in time,
-    // is listed with the others.
-    if (made) void refreshDrafts();
-    const why = reportUncertainOutcome("making the new draft", e, refreshDrafts) ?? (e as Error).message;
+    // The text is not known to be written, whatever became of the draft. One
+    // that was made is kept for the tab's next ask. A workspace's window
+    // lists its drafts again, which shows that draft, or one whose making
+    // got no answer in time if it is there. A standalone tenant serves no
+    // list: its window's tree shows a draft when it next lists the drafts
+    // directory.
+    const relist = isDraftClientPath(from) ? refreshDrafts : null;
+    if (made) {
+      draftsMadeForGoneTabs.set(tabId, made);
+      void relist?.();
+    }
+    const why = reportUncertainOutcome("making the new draft", e, relist) ?? (e as Error).message;
     notify(`Save as new draft failed: ${why}`);
     return false;
   } finally {

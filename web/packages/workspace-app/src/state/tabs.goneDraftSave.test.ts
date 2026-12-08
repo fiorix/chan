@@ -6,7 +6,10 @@
 // there with the tokens of that write, so the tab is on a draft that exists
 // and reads saved. It asks nothing of the draft that is gone, which has
 // nothing left to inspect or to promote. A step that fails leaves the tab as
-// it was, missing its file with its text, and the status line says why.
+// it was, missing its file with its text, and the status line says why. A
+// draft made before its write failed or got no answer is kept for the tab:
+// the next ask writes into it again where it still holds what the tab's
+// attempts left in it, and makes no second draft.
 //
 // The draft routes are stubbed, so each case reads the requests the save
 // made and the tab the layout holds afterwards.
@@ -14,7 +17,7 @@
 import { afterEach, beforeEach, describe, expect, test, vi, type MockInstance } from "vitest";
 
 import { draftPath } from "../__tests__/drafts";
-import { fileTab, readTab, resetLayout } from "../__tests__/tabs";
+import { closeTabsAndForgetKeptDrafts, fileTab, readTab, resetLayout } from "../__tests__/tabs";
 import { api } from "../api/client";
 import { ApiError, UncertainOutcomeError } from "../api/errors";
 import type { DraftList } from "../api/types";
@@ -26,6 +29,7 @@ import { isDirty, reloadTabFromDisk, saveGoneDraftAsNewDraft, type FileTab } fro
 const TAB = "gone-draft";
 const GONE = draftPath("untitled-9");
 const NEW = draftPath("untitled-10");
+const NEWER = draftPath("untitled-11");
 const GONE_DRAWING = draftPath("untitled-9", "untitled.excalidraw");
 const NEW_DRAWING = draftPath("untitled-10", "untitled.excalidraw");
 const TEXT = "# Draft\n\nwords on disk\n";
@@ -75,10 +79,10 @@ beforeEach(() => {
   notice = vi.spyOn(notifications, "notify");
 });
 
-afterEach(() => {
+afterEach(async () => {
   editorToolsPrefs.stripTrailingWhitespaceOnSave = false;
   vi.restoreAllMocks();
-  resetLayout([]);
+  await closeTabsAndForgetKeptDrafts();
   resetDraftsForTests();
 });
 
@@ -300,6 +304,260 @@ describe("Save as new draft that fails", () => {
       tab: { path: GONE_DRAWING, content: unparsed, saved: BOARD, missing: true, unsaved: true, mtimeNs: "10" },
     });
     expect(notice).toHaveBeenLastCalledWith(expect.stringMatching(/^Save as new draft failed: the drawing does not parse \(.+\)$/));
+  });
+});
+
+describe("Save as new draft, asked again after an attempt that made a draft", () => {
+  type Routes = ReturnType<typeof routes>;
+  const AS_IT_WAS = { path: GONE, content: TEXT, saved: TEXT, missing: true, unsaved: false, mtimeNs: "10" };
+  const ON_THE_FIRST = { path: NEW, content: TEXT, saved: TEXT, missing: false, unsaved: false, mtimeNs: "12" };
+  const stale = () => new ApiError(409, "draft `untitled-9` session closed", { code: "draft_stale", name: "untitled-9" });
+
+  /// The first ask: the draft is made, and its write fails or gets no answer.
+  async function madeAndNotWritten(r: Routes, why: unknown = new TypeError("Failed to fetch")): Promise<void> {
+    r.write.mockRejectedValueOnce(why);
+    expect(await saveGoneDraftAsNewDraft(TAB)).toBe(false);
+  }
+
+  /// A second draft is made: the server answers with it, and lists it with
+  /// `others`.
+  function makesAnother(r: Routes, ...others: Array<[name: string, path: string]>): void {
+    r.createDraft.mockResolvedValue({ path: NEWER, name: "untitled-11" });
+    r.list.mockResolvedValue({
+      drafts: [...others, ["untitled-11", NEWER] as const].map(([name, path]) => ({
+        name, draftId: `life-${name}`, path, hasAttachments: false, busy: false,
+      })),
+      warnings: [],
+    });
+  }
+
+  /// The files route's read of the draft the first ask made, holding
+  /// `content`; any other draft is the gone one.
+  function holds(r: Routes, content: string, over: { authority_version?: number; authority_epoch?: string } = {},
+    at = NEW): void {
+    r.read.mockImplementation(async (path) => {
+      if (path !== at) throw stale();
+      return { path, content, mtime: 11, mtime_ns: "11", writable: true, ...over };
+    });
+  }
+
+  test("writes into the draft the first attempt made, over the seed it still holds, and makes no second draft", async () => {
+    const r = routes();
+    gone();
+    await madeAndNotWritten(r);
+    holds(r, DRAFT_SEED);
+
+    const saved = await saveGoneDraftAsNewDraft(TAB);
+
+    expect({ saved, made: r.createDraft.mock.calls.length, read: r.read.mock.calls, written: r.write.mock.calls,
+      tab: held() }).toEqual({
+      saved: true, made: 1, read: [[NEW]],
+      // The second write names what the read found, so text another writer
+      // put there after the read is met as the write conflict.
+      written: [[NEW, TEXT], [NEW, TEXT, "11", 11, null, DRAFT_SEED, null]],
+      tab: ON_THE_FIRST,
+    });
+    expect(notice).toHaveBeenLastCalledWith("Saved as new draft untitled-10");
+  });
+
+  test("writes into it again where the first write landed and only its answer was lost", async () => {
+    const r = routes();
+    gone();
+    await madeAndNotWritten(r);
+    holds(r, TEXT);
+
+    const saved = await saveGoneDraftAsNewDraft(TAB);
+
+    expect({ saved, made: r.createDraft.mock.calls.length, written: r.write.mock.calls, tab: held() }).toEqual({
+      saved: true, made: 1, written: [[NEW, TEXT], [NEW, TEXT, "11", 11, null, TEXT, null]], tab: ON_THE_FIRST,
+    });
+  });
+
+  test("names the version and the session object of a draft a live session holds", async () => {
+    const r = routes();
+    gone();
+    await madeAndNotWritten(r);
+    holds(r, DRAFT_SEED, { authority_version: 4, authority_epoch: "object-1" });
+
+    const saved = await saveGoneDraftAsNewDraft(TAB);
+
+    expect({ saved, written: r.write.mock.calls.at(-1) }).toEqual({
+      saved: true, written: [NEW, TEXT, "11", 11, 4, DRAFT_SEED, "object-1"],
+    });
+  });
+
+  test("still makes one draft over three asks, and takes a text an earlier ask sent as its own", async () => {
+    const r = routes();
+    gone();
+    await madeAndNotWritten(r);
+    // The tab's text changes between the asks, and the second ask's write
+    // gets no answer either.
+    readTab(TAB)!.content = "a later text\n";
+    holds(r, DRAFT_SEED);
+    await madeAndNotWritten(r);
+    // The first ask's write is the one that landed.
+    holds(r, TEXT);
+
+    const saved = await saveGoneDraftAsNewDraft(TAB);
+
+    expect({ saved, made: r.createDraft.mock.calls.length, written: r.write.mock.calls, tab: held() }).toEqual({
+      saved: true, made: 1,
+      written: [[NEW, TEXT], [NEW, "a later text\n", "11", 11, null, DRAFT_SEED, null],
+        [NEW, "a later text\n", "11", 11, null, TEXT, null]],
+      tab: { ...ON_THE_FIRST, content: "a later text\n", saved: "a later text\n" },
+    });
+  });
+
+  test("of a drawing writes into the drawing the first attempt made", async () => {
+    const r = routes();
+    gone(BOARD, BOARD, { path: GONE_DRAWING, fileKind: "text", mode: "source" });
+    await madeAndNotWritten(r);
+    holds(r, BOARD_SEED, {}, NEW_DRAWING);
+
+    const saved = await saveGoneDraftAsNewDraft(TAB);
+
+    expect({ saved, made: r.createDiagram.mock.calls.length + r.createDraft.mock.calls.length,
+      written: r.write.mock.calls, path: readTab(TAB)?.path }).toEqual({
+      saved: true, made: 1, written: [[NEW_DRAWING, BOARD], [NEW_DRAWING, BOARD, "11", 11, null, BOARD_SEED, null]],
+      path: NEW_DRAWING,
+    });
+  });
+
+  test("makes another draft where the first holds text that is not the tab's, and writes nothing over that text", async () => {
+    const r = routes();
+    gone();
+    await madeAndNotWritten(r);
+    // Another tab or window opened the draft the first ask left and typed.
+    holds(r, "typed there since\n");
+    makesAnother(r, ["untitled-10", NEW]);
+
+    const saved = await saveGoneDraftAsNewDraft(TAB);
+
+    expect({ saved, made: r.createDraft.mock.calls.length, written: r.write.mock.calls, tab: held() }).toEqual({
+      saved: true, made: 2, written: [[NEW, TEXT], [NEWER, TEXT]], tab: { ...ON_THE_FIRST, path: NEWER },
+    });
+    expect(notice).toHaveBeenLastCalledWith("Saved as new draft untitled-11");
+  });
+
+  test.each([
+    ["answers that its file is gone", (r: Routes) => r.read.mockRejectedValue(new ApiError(404, "no such file"))],
+    // The server answers a request on a lifetime that ended as stale, and
+    // the list, which no longer has the draft, says it is gone.
+    ["is gone from the drafts list", (r: Routes) => r.list.mockResolvedValueOnce({ drafts: [], warnings: [] })],
+  ])("makes another draft where the first %s", async (_what, goes) => {
+    const r = routes();
+    gone();
+    await madeAndNotWritten(r);
+    makesAnother(r);
+    goes(r);
+
+    const saved = await saveGoneDraftAsNewDraft(TAB);
+
+    expect({ saved, made: r.createDraft.mock.calls.length, written: r.write.mock.calls, tab: held() }).toEqual({
+      saved: true, made: 2, written: [[NEW, TEXT], [NEWER, TEXT]], tab: { ...ON_THE_FIRST, path: NEWER },
+    });
+  });
+
+  test("that cannot read the draft it made leaves the tab as it was, and the next ask writes into that draft", async () => {
+    const r = routes();
+    gone();
+    await madeAndNotWritten(r);
+    r.read.mockRejectedValue(new TypeError("Failed to fetch"));
+
+    const unread = await saveGoneDraftAsNewDraft(TAB);
+    const after = { made: r.createDraft.mock.calls.length, writes: r.write.mock.calls.length, tab: held(),
+      said: notice.mock.calls.at(-1)?.[0] };
+    holds(r, DRAFT_SEED);
+    const saved = await saveGoneDraftAsNewDraft(TAB);
+
+    expect({ unread, after, saved, made: r.createDraft.mock.calls.length, tab: held() }).toEqual({
+      unread: false,
+      after: { made: 1, writes: 1, tab: AS_IT_WAS, said: "Save as new draft failed: Failed to fetch" },
+      saved: true, made: 1, tab: ON_THE_FIRST,
+    });
+  });
+
+  test("that meets another writer's change between its read and its write leaves the tab and that change as they were", async () => {
+    const r = routes();
+    gone();
+    await madeAndNotWritten(r);
+    holds(r, DRAFT_SEED);
+    r.write.mockRejectedValueOnce(new ApiError(409, "file changed on disk since it was read", { code: "write_conflict" }));
+
+    const saved = await saveGoneDraftAsNewDraft(TAB);
+
+    expect({ saved, made: r.createDraft.mock.calls.length, written: r.write.mock.calls, tab: held() }).toEqual({
+      saved: false, made: 1, written: [[NEW, TEXT], [NEW, TEXT, "11", 11, null, DRAFT_SEED, null]], tab: AS_IT_WAS,
+    });
+    expect(notice).toHaveBeenLastCalledWith("Save as new draft failed: file changed on disk since it was read");
+  });
+
+  test("makes a new draft for a tab that has left the gone draft the first was made for", async () => {
+    const r = routes();
+    gone();
+    await madeAndNotWritten(r);
+    // The tab is on another draft by now, which went too, with that draft's
+    // text: the draft made for the first one may hold the first one's text.
+    const elsewhere = draftPath("untitled-12");
+    const t = readTab(TAB)!;
+    t.path = elsewhere;
+    t.fileMissing = { path: elsewhere, fragment: null };
+    t.content = "another draft's words\n";
+    t.saved = "another draft's words\n";
+    holds(r, TEXT);
+    makesAnother(r, ["untitled-10", NEW]);
+
+    const saved = await saveGoneDraftAsNewDraft(TAB);
+
+    expect({ saved, made: r.createDraft.mock.calls.length, read: r.read.mock.calls.length, written: r.write.mock.calls,
+      tab: held() }).toEqual({
+      saved: true, made: 2, read: 0, written: [[NEW, TEXT], [NEWER, "another draft's words\n"]],
+      tab: { ...ON_THE_FIRST, path: NEWER, content: "another draft's words\n", saved: "another draft's words\n" },
+    });
+  });
+
+  test("makes a new draft for a tab of the same id once the tab the first was made for has closed", async () => {
+    const r = routes();
+    gone();
+    await madeAndNotWritten(r);
+    // The tab closes, and another tab's ask runs while it is closed.
+    const other = draftPath("untitled-12");
+    resetLayout([fileTab({ id: "other-tab", path: other, content: "x\n", saved: "x\n",
+      fileMissing: { path: other, fragment: null } })]);
+    r.createDraft.mockResolvedValue({ path: draftPath("untitled-13"), name: "untitled-13" });
+    await saveGoneDraftAsNewDraft("other-tab");
+    gone();
+    holds(r, DRAFT_SEED);
+    makesAnother(r, ["untitled-10", NEW], ["untitled-13", draftPath("untitled-13")]);
+    const before = { made: r.createDraft.mock.calls.length, read: r.read.mock.calls.length };
+
+    const saved = await saveGoneDraftAsNewDraft(TAB);
+
+    expect({ saved, made: r.createDraft.mock.calls.length - before.made, read: r.read.mock.calls.length - before.read,
+      written: r.write.mock.calls.at(-1), tab: held() }).toEqual({
+      saved: true, made: 1, read: 0, written: [NEWER, TEXT], tab: { ...ON_THE_FIRST, path: NEWER },
+    });
+  });
+
+  test("makes a new draft where the tab is back on a gone draft after it moved onto the one made for it", async () => {
+    const r = routes();
+    gone();
+    await madeAndNotWritten(r);
+    holds(r, DRAFT_SEED);
+    expect(await saveGoneDraftAsNewDraft(TAB)).toBe(true);
+    // The draft the tab moved onto is the tab's file now, no longer one kept
+    // for a retry: a later ask from the same gone path makes its own.
+    gone();
+    holds(r, TEXT);
+    makesAnother(r, ["untitled-10", NEW]);
+    const reads = r.read.mock.calls.length;
+
+    const saved = await saveGoneDraftAsNewDraft(TAB);
+
+    expect({ saved, made: r.createDraft.mock.calls.length, read: r.read.mock.calls.length - reads,
+      written: r.write.mock.calls.at(-1), tab: held() }).toEqual({
+      saved: true, made: 2, read: 0, written: [NEWER, TEXT], tab: { ...ON_THE_FIRST, path: NEWER },
+    });
   });
 });
 

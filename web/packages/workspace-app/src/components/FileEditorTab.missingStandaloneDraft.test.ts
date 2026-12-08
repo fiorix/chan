@@ -23,8 +23,9 @@ vi.mock("../state/windowCaps", async (importOriginal) => ({
 
 import FileEditorTab from "./FileEditorTab.svelte";
 import { serveMeta } from "../__tests__/standalone";
-import { fileTab } from "../__tests__/tabs";
+import { closeTabsAndForgetKeptDrafts, fileTab } from "../__tests__/tabs";
 import { api } from "../api/client";
+import { UncertainOutcomeError } from "../api/errors";
 import { setFetchImpl } from "../api/transport";
 import { trackTimers, type TimerTrack } from "../demo/timers";
 import { confirmState, resolveConfirm } from "../state/confirm.svelte";
@@ -102,6 +103,7 @@ afterEach(async () => {
   await settle();
   flushPendingBufferWrites();
   localStorage.clear();
+  await closeTabsAndForgetKeptDrafts();
   standaloneDrafts.dir = null;
   setFetchImpl(null);
   serveMeta("chan-files", false);
@@ -299,6 +301,7 @@ describe("Save as new draft, from the missing state of a standalone window's dra
       actions: labels(target),
       offeredAgain: !button(target, "Save as new draft").disabled,
       record: stored(GONE),
+      lists: r.list.mock.calls.length,
     }).toEqual({
       status: "Save as new draft failed: the disk is full",
       tab: { path: GONE, content: TEXT, saved: TEXT, missing: true },
@@ -306,6 +309,23 @@ describe("Save as new draft, from the missing state of a standalone window's dra
       actions: ["Save as new draft", "Re-open", "Find", "Close"],
       offeredAgain: true,
       record: TEXT,
+      // The tenant serves no drafts list, so none is asked for.
+      lists: 0,
+    });
+  });
+
+  test("whose making gets no answer in time says the draft may have been made, and asks for no list", async () => {
+    const r = routes();
+    r.createDraft.mockRejectedValue(new UncertainOutcomeError("POST", "/api/drafts/new", 10_000));
+    const { target, tab } = await host(goneTab(TEXT));
+
+    button(target, "Save as new draft").click();
+    await vi.waitFor(() => expect(ui.status).not.toBeNull());
+    await settle();
+
+    expect({ status: ui.status, path: tab.path, written: r.write.mock.calls.length, lists: r.list.mock.calls.length }).toEqual({
+      status: "Save as new draft failed: making the new draft may have completed: no answer within 10 s",
+      path: GONE, written: 0, lists: 0,
     });
   });
 });

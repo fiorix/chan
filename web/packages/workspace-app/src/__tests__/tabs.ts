@@ -8,6 +8,7 @@
 
 import {
   layout,
+  saveGoneDraftAsNewDraft,
   type FileTab,
   type LeafNode,
   type Tab,
@@ -70,6 +71,16 @@ export function resetLayout(tabs: Tab[] = [], pane: Partial<LeafNode> = {}): Lea
   layout.nodes = { [node.id]: node };
   layout.focusColor = "blue";
   return layout.nodes[node.id] as LeafNode;
+}
+
+/// Close every tab and let go of each draft a Save as new draft kept for its
+/// tab's next ask. An ask lets go of those kept for tabs that have closed, so
+/// one ask of no tab, in an empty layout, leaves none: a test that failed a
+/// save on purpose does not hand its draft to the next test's tab of the same
+/// id.
+export async function closeTabsAndForgetKeptDrafts(): Promise<void> {
+  resetLayout([]);
+  await saveGoneDraftAsNewDraft("no-tab");
 }
 
 /// The file tab with `id`, read back through the store wherever it sits in

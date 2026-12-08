@@ -15,7 +15,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import FileEditorTab from "./FileEditorTab.svelte";
 import { demoFile, draftPath } from "../__tests__/drafts";
-import { fileTab } from "../__tests__/tabs";
+import { closeTabsAndForgetKeptDrafts, fileTab } from "../__tests__/tabs";
 import { api } from "../api/client";
 import { installDemoWorkspace, uninstallDemoWorkspace } from "../demo/install";
 import type { MockWorkspaceStore } from "../demo/store";
@@ -89,6 +89,7 @@ afterEach(async () => {
   flushPendingBufferWrites();
   localStorage.clear();
   resetDraftsForTests();
+  await closeTabsAndForgetKeptDrafts();
   uninstallDemoWorkspace();
   timers.release();
   vi.restoreAllMocks();
