@@ -454,6 +454,16 @@ fn flush_frame(st: &SceneState) -> String {
     })
 }
 
+/// The file a drawing's reload found, read under the session's io lock.
+enum ReloadDisk {
+    /// The file's text and its stat.
+    Read(String, FileStat),
+    /// No file is at the path.
+    Gone,
+    /// A file it cannot read, or a disk it cannot look at.
+    Unusable,
+}
+
 /// The frame that tells a drawing's pages the disk side its conflict holds
 /// now, by the file's time (none for a gone file).
 fn conflict_frame(disk_mtime_ns: Option<i64>) -> String {
@@ -1531,10 +1541,13 @@ impl SceneSession {
         st.fan(&serialize(&ServerFrame::Removed));
     }
 
-    /// Resolve a conflict in favor of the retained disk side. A valid
-    /// scene is adopted through replace semantics; a retained removal
-    /// becomes `Removed`. Invalid or unreadable input leaves the
-    /// conflict intact.
+    /// Resolve a conflict in favor of the file as it is now, read under
+    /// `io_lock` as a document session's reload reads it, never the disk
+    /// side the conflict last took in. A valid scene is adopted through
+    /// replace semantics, at the file's time and size; a gone file leaves the
+    /// session removed, its pages told `removed`. A file it cannot read or
+    /// that holds no drawing, or a disk it cannot look at, leaves the
+    /// conflict intact and fails.
     ///
     /// A reload that resolves records the state it leaves before it lets go
     /// of `io_lock`, which the reaper must take, as a document session's
@@ -1549,7 +1562,20 @@ impl SceneSession {
         chosen: &ChosenOver,
     ) -> Resolution {
         let _io = self.io_lock.lock().await;
-        let resolution = self.reload_conflict_locked(editors, chosen);
+        let ws = Arc::clone(workspace);
+        let path = self.path.clone();
+        let disk = tokio::task::spawn_blocking(move || match ws.read_text_with_stat(&path) {
+            Ok((text, stat)) => ReloadDisk::Read(text, stat),
+            // `try_exists`, not `exists`: an unreachable mount is not a gone
+            // file, and its session is not removed.
+            Err(_) => match ws.try_exists(&path) {
+                Ok(false) => ReloadDisk::Gone,
+                _ => ReloadDisk::Unusable,
+            },
+        })
+        .await
+        .unwrap_or(ReloadDisk::Unusable);
+        let resolution = self.reload_conflict_locked(editors, chosen, disk);
         if resolution == Resolution::Resolved {
             #[cfg(test)]
             self.wait_at_resolve_gate().await;
@@ -1560,8 +1586,14 @@ impl SceneSession {
         resolution
     }
 
-    /// [`Self::reload_conflict`] with `io_lock` held by the caller.
-    fn reload_conflict_locked(&self, editors: &Freezes, chosen: &ChosenOver) -> Resolution {
+    /// [`Self::reload_conflict`] with `io_lock` held by the caller, which
+    /// read the file into `disk`.
+    fn reload_conflict_locked(
+        &self,
+        editors: &Freezes,
+        chosen: &ChosenOver,
+        disk: ReloadDisk,
+    ) -> Resolution {
         let mut st = self.lock_state();
         if editors.held() {
             return Resolution::Frozen;
@@ -1573,28 +1605,19 @@ impl SceneSession {
         if chosen.passed_by(st.version, None) {
             return Resolution::Stale;
         }
-        let (disk_version, disk_mtime_ns, disk_content) = match &st.session_state {
-            SessionState::Conflicted(conflict) => (
-                conflict.disk_version,
-                conflict.disk_mtime_ns,
-                conflict.disk_content.clone(),
-            ),
-            _ => return Resolution::Failed,
-        };
-        if disk_version == content_hash(REMOVED_DISK_MARKER) {
-            st.flushed_mtime_ns = None;
-            st.flushed_size = None;
-            st.set_session_state(SessionState::Removed);
-            st.flush_now = false;
-            st.clear_flush_failures();
-            st.fan(&serialize(&ServerFrame::Removed));
-            return Resolution::Resolved;
-        }
-        let disk_hash = content_hash(&disk_content);
-        if disk_version != disk_hash {
+        if !matches!(st.session_state, SessionState::Conflicted(_)) {
             return Resolution::Failed;
         }
-        let disk_budget = semantic_write_budget(Some(disk_content.len() as u64));
+        let (disk_content, disk_stat) = match disk {
+            ReloadDisk::Read(text, stat) => (text, stat),
+            ReloadDisk::Gone => {
+                Self::removed_locked(&mut st);
+                return Resolution::Resolved;
+            }
+            ReloadDisk::Unusable => return Resolution::Failed,
+        };
+        let disk_hash = content_hash(&disk_content);
+        let disk_budget = semantic_write_budget(Some(disk_stat.size));
         let disk_scene = match Scene::parse(&disk_content) {
             Ok(scene) => scene,
             Err(_) => return Resolution::Failed,
@@ -1614,14 +1637,14 @@ impl SceneSession {
             st.fan(&frame);
         }
         st.disk_echo.note_adopted(disk_hash);
-        st.flushed_mtime_ns = disk_mtime_ns;
-        st.flushed_size = None;
+        st.flushed_mtime_ns = disk_stat.mtime_ns;
+        st.flushed_size = disk_stat.mtime_ns.map(|_| disk_stat.size);
         let baseline_content = disk_scene.serialize_file();
         st.baseline = DurableBaseline {
             content_hash: content_hash(&baseline_content),
             verbatim: baseline_content == disk_content,
             content: baseline_content,
-            mtime_ns: disk_mtime_ns,
+            mtime_ns: disk_stat.mtime_ns,
             authority_version: st.version,
         };
         st.write_budget = disk_budget;
@@ -1631,8 +1654,8 @@ impl SceneSession {
         // A page reads an update as a scene the file lacks, so the update
         // alone would leave every page, the one that asked included,
         // waiting for a write that never comes; the flush frame says the
-        // file holds the scene and names its time, as a document's reload
-        // does. A reload that changed nothing sends the whole state.
+        // file holds the scene and names its time and size, as a document's
+        // reload does. A reload that changed nothing sends the whole state.
         let frame = if changed {
             flush_frame(&st)
         } else {
@@ -4277,8 +4300,9 @@ mod tests {
                 "type": "flush",
                 "dirty": false,
                 "mtime_ns": stat.mtime_ns.expect("the file's time").to_string(),
+                "size": stat.size,
             }),
-            "the reload leaves the session clean at the disk's time"
+            "the reload leaves the session clean at the disk's time and size"
         );
     }
 

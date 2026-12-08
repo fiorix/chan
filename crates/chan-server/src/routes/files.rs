@@ -13778,6 +13778,100 @@ mod scene_divert_tests {
         );
     }
 
+    /// A drawing's Reload takes the file as it is, as a document's does: it
+    /// reads the file under the session's io lock, whatever disk side the
+    /// conflict last took in. Another program writes the file again, removes
+    /// it, or writes into it what is no drawing, and the person reloads
+    /// before the conflict has taken the change in. Over a written file the
+    /// session installs the file's scene, and every page hears the change and
+    /// then a clean `flush` naming the file's time and size; over a gone file
+    /// the session is removed, its pages hear `removed`, and the Reload
+    /// answers 404 as a read of the path does; over what is no drawing the
+    /// Reload fails (409) and the session keeps its conflict and its scene.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_drawings_reload_takes_the_file_as_it_is_not_the_side_its_conflict_held() {
+        const LATER: i64 = 1_700_000_000_000_000_333;
+        let theirs_board = scene_body(json!([elem("z", 1, 1, "a1")]));
+        let mut outcomes = Vec::new();
+        for change in ["wrote", "removed", "garbled"] {
+            let (_cfg, root, state) = divert_app();
+            let workspace = state.try_workspace().unwrap();
+            let (_doc, canvas) = conflicted_note_and_board(&state).await;
+            let mut page = state
+                .scene_sessions
+                .attach(&workspace, "b.excalidraw", "win-2")
+                .await
+                .unwrap();
+            let mut frames = page.take_frames();
+            let _ = heard(&mut frames);
+            let path = root.path().join("b.excalidraw");
+            match change {
+                "wrote" => {
+                    workspace.write_text("b.excalidraw", &theirs_board).unwrap();
+                    set_file_time(&state, root.path(), "b.excalidraw", LATER);
+                }
+                "removed" => std::fs::remove_file(&path).unwrap(),
+                _ => std::fs::write(&path, "no drawing").unwrap(),
+            }
+            let version = canvas.session().http_read_view().authority_version;
+            let answer = resolve_over(&state, "b.excalidraw", "reload", version, None).await;
+            let status = answer.status();
+            let told = heard(&mut frames);
+            let removed = canvas.session().is_removed();
+            outcomes.push((
+                change,
+                status,
+                told.iter()
+                    .map(|frame| frame["type"].as_str().unwrap_or_default().to_string())
+                    .collect::<Vec<_>>(),
+                told.iter().find(|frame| frame["type"] == "flush").cloned(),
+                removed,
+                canvas.session().http_read_view().disk_conflicted,
+                (!removed).then(|| scene_ids(&canvas)),
+            ));
+        }
+        let strings = |types: &[&str]| types.iter().map(|t| t.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            outcomes,
+            [
+                (
+                    "wrote",
+                    StatusCode::OK,
+                    strings(&["update", "flush"]),
+                    Some(json!({
+                        "type": "flush",
+                        "dirty": false,
+                        "mtime_ns": LATER.to_string(),
+                        "size": theirs_board.len(),
+                    })),
+                    false,
+                    false,
+                    Some(vec!["z".to_string()]),
+                ),
+                (
+                    "removed",
+                    StatusCode::NOT_FOUND,
+                    strings(&["removed"]),
+                    None,
+                    true,
+                    false,
+                    None,
+                ),
+                (
+                    "garbled",
+                    StatusCode::CONFLICT,
+                    Vec::new(),
+                    None,
+                    false,
+                    true,
+                    Some(vec!["x".to_string()]),
+                ),
+            ],
+            "(the change, the Reload's answer, what the page heard, the flush it heard, the \
+             session removed, in conflict, its elements)"
+        );
+    }
+
     /// Reload from disk works in every state of a document session, and
     /// discards what the session holds unwritten. Asked over a version the
     /// session has passed since (a page that gave up on its request and

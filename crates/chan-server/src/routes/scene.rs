@@ -1569,7 +1569,12 @@ mod tests {
             outcomes.push((types, update_has_theirs, flush, page_read(&opening, &heard)));
         }
         server.abort();
-        let flush = json!({"type": "flush", "dirty": false, "mtime_ns": file_time.to_string()});
+        let flush = json!({
+            "type": "flush",
+            "dirty": false,
+            "mtime_ns": file_time.to_string(),
+            "size": disk.len(),
+        });
         let every_page = (
             vec!["update".to_string(), "flush".to_string()],
             true,
@@ -1593,7 +1598,8 @@ mod tests {
             ),
             "(the reload's status, its answer's disk_conflicted and mtime_ns, then for the \
              page that asked and the other: the frames it heard after the reload, whether \
-             the first is an update with the disk's element, its flush frame, and what it \
+             the first is an update with the disk's element, its flush frame (naming the \
+             file's time and size), and what it \
              reads (the server dirty, its file token); whether the file holds what the other \
              program wrote)"
         );
