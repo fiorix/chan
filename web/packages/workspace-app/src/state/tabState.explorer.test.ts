@@ -15,7 +15,9 @@
 //              or in the server's document at the tab's path;
 //   overwrite  no write of the page's lands over text another writer put in
 //              the file, or brings back text another writer removed, with no
-//              question;
+//              question, and no resolution of the page's takes out of a
+//              server's document the page has heard text another writer put
+//              there that the page had not shown when it asked;
 //   doubled    no text is in the server's document or the file twice by the
 //              page's hand;
 //   saved      a tab that reads saved, once every channel has gone quiet,
@@ -65,7 +67,8 @@
 // its file time, its disk conflict, its removed state and its attach fence;
 // the files route's preconditions in chan-server's order (create only, the base text, the
 // object and version, the file time), its 409 and 428 bodies, the resolve
-// route, the delete that asks for an empty file, and the move, which writes
+// route, which takes its side only over the object and version a request
+// names, the delete that asks for an empty file, and the move, which writes
 // the source's session first and is refused while it cannot.
 //
 // Outside the model: a server of another release but for its move, which
@@ -236,6 +239,10 @@ class World {
   /// What the person typed that the page has been told the server took: it
   /// has been in the tab's saved text.
   told = new Set<string>();
+  /// Every piece of text that has been in one of the page's tabs or editors,
+  /// and the server's session objects whose frames the page has heard.
+  shown = new Set<string>();
+  heard = new Set<string>();
   /// The schedule used an editor Hybrid Nav hides: text entered into it, or
   /// its banner's Reload pressed. The mode takes every key and hides the
   /// editors, so only input that passes both (an input method, a paste from
@@ -571,14 +578,43 @@ function get(path: string) {
     disk_conflicted: false, writable: true };
 }
 
-/// POST /api/session-conflicts/resolve. Its frames are queued before the
-/// answer is built, and the two travel apart.
-function resolve(path: string, action: "reload" | "overwrite") {
+/// What the page had shown when it sent a request: the text that had been in
+/// its tabs and editors, and the session objects it had heard.
+type Seen = { shown: Set<string>; heard: Set<string> };
+
+/// The object and version a resolution names, as the page showed them.
+type Over = { version: number | null; epoch: string | null };
+
+/// A resolution of the page's let `s`'s text go for `after`. It must not take
+/// out text another writer put in that document after the page last showed
+/// it: the person did not choose over that text. Only for a document whose
+/// frames the page had heard; a page that heard nothing of it names nothing
+/// it showed.
+function checkLetGo(s: Sess, after: string, seen: Seen): void {
+  if (!seen.heard.has(s.epoch)) return;
+  const kept = new Set(tokensOf(after));
+  for (const x of tokensOf(s.text)) {
+    if (kept.has(x) || seen.shown.has(x) || w.decided.has(x) || w.ext.get(s.path)?.get(x) !== "added") continue;
+    violate("overwrite", `a Reload took out ${x}, which another writer put in the server's document after the page last showed it: ${JSON.stringify(s.text)} -> ${JSON.stringify(after)}`);
+  }
+}
+
+/// POST /api/session-conflicts/resolve. A resolution that names another
+/// object than the session's, or a version the session has moved from, takes
+/// nothing (409 `stale_resolution`); one that names neither is judged without
+/// them. Its frames are queued before the answer is built, and the two travel
+/// apart.
+function resolve(path: string, action: "reload" | "overwrite", over: Over | null, seen: Seen) {
   sweep();
   const s = w.sessions.get(path);
   if (!s) throw new ApiError(404, "path has no live document or scene session");
+  if (over !== null && ((over.epoch !== null && over.epoch !== s.epoch) || (over.version !== null && over.version !== s.version))) {
+    const error = "the document changed since this choice was asked; nothing was resolved";
+    throw new ApiError(409, error, { error, code: "stale_resolution" });
+  }
   const file = w.files.get(path);
   if (action === "reload") {
+    checkLetGo(s, file ? lf(file.text) : "", seen);
     const was = s.conflicted;
     s.conflicted = false;
     s.dirty = false;
@@ -775,6 +811,7 @@ function deliverFrame(sock: Sock): void {
   const frame = sock.inbound.shift()!;
   if (sock.readyState !== 1) return;
   if (frame.type === "push-ok" || frame.type === "push-stale" || frame.type === "error") sock.answers += 1;
+  if (typeof frame.epoch === "string") w.heard.add(frame.epoch);
   w.removedHeard = frame.type === "removed" ? { sock, step: w.step } : w.removedHeard?.sock === sock ? null : w.removedHeard;
   if (frame.type === "__close") {
     sock.readyState = 3;
@@ -1070,6 +1107,7 @@ function checkStep(): void {
   }
   const removed = (x: string) => [...w.ext.values()].some((did) => did.get(x) === "removed");
   const held = tabTokens();
+  for (const x of held) w.shown.add(x);
   for (const path of [PATH_A, PATH_B]) for (const x of tokensOf(readEditorBuffer(path)?.content)) held.add(x);
   for (const x of w.typed) {
     if (held.has(x) || w.landed.has(x) || taken.has(x) || w.released.has(x) || removed(x)) continue;
@@ -1193,8 +1231,10 @@ function install(): void {
   vi.spyOn(api, "read").mockImplementation((path) => held("GET", () => get(path)) as ReturnType<typeof api.read>);
   vi.spyOn(api, "readStream").mockImplementation((path, opts) =>
     held("GET", () => get(path), opts?.signal) as ReturnType<typeof api.readStream>);
-  vi.spyOn(api, "resolveSessionConflict").mockImplementation((path, action) =>
-    held("RESOLVE", () => resolve(path, action)) as ReturnType<typeof api.resolveSessionConflict>);
+  vi.spyOn(api, "resolveSessionConflict").mockImplementation((path, action, over) => {
+    const seen = { shown: new Set([...w.shown, ...tabTokens()]), heard: new Set(w.heard) };
+    return held("RESOLVE", () => resolve(path, action, over ?? null, seen)) as ReturnType<typeof api.resolveSessionConflict>;
+  });
   vi.spyOn(api, "remove").mockImplementation((path, opts) => held("DELETE", () => remove(path, opts?.ifEmpty === true)) as ReturnType<typeof api.remove>);
   vi.spyOn(api, "move").mockImplementation((from, to) => held("MOVE", () => move(from, to)) as unknown as ReturnType<typeof api.move>);
   vi.spyOn(api, "search").mockResolvedValue([]);
@@ -1587,6 +1627,15 @@ const SCHEDULES: Record<string, readonly string[]> = {
     "dial wsAll type reload yes rename type",
     "dial wsAll remove reload type type",
     "dial wsAll type srvRead wsAll srvClosed ws reload type",
+  ],
+  "a resolution that reaches the server after another writer's edit takes nothing, and the page asks again over what it reads": [
+    "dial wsAll slow reload peer srvHttp http wsAll",
+    "dial wsAll slow reload peer srvHttp http wsAll http yes http wsAll",
+    "dial wsAll slow reload peer srvHttp http wsAll http no",
+    "dial wsAll type srvRead wsAll slow reload yes peer srvHttp http wsAll http yes http wsAll",
+    "dial wsAll type srvRead wsAll extEdit wsAll slow reload yes peer srvHttp http wsAll http yes http wsAll",
+    "dial wsAll type srvRead wsAll extEdit wsAll slow overwriteDisk yes peer srvHttp http wsAll http yes http wsAll",
+    "dial wsAll type srvRead wsAll extEdit wsAll slow overwriteDisk yes peerInLine srvHttp http revert http wsAll",
   ],
   "a Reload's answer older than the session's frames changes nothing the session has said since": [
     "dial reload peer extEdit",

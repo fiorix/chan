@@ -4320,6 +4320,8 @@ describe("autosave", () => {
     conflictDialog.tabId = tab.id;
     conflictDialog.path = tab.path;
     conflictDialog.diskConflicted = true;
+    conflictDialog.currentAuthorityVersion = 7;
+    conflictDialog.currentAuthorityEpoch = "object-7";
     const resolve = vi.spyOn(api, "resolveSessionConflict").mockResolvedValue({
       path: tab.path,
       content: "disk\n",
@@ -4333,7 +4335,7 @@ describe("autosave", () => {
 
     await reloadConflictedTab();
 
-    expect(resolve).toHaveBeenCalledWith(tab.path, "reload");
+    expect(resolve).toHaveBeenCalledWith(tab.path, "reload", { version: 7, epoch: "object-7" });
     expect(read).not.toHaveBeenCalled();
     const resolved = activePane().tabs[0] as FileTab;
     expect(resolved.content).toBe("disk\n");
@@ -4350,6 +4352,8 @@ describe("autosave", () => {
     conflictDialog.tabId = tab.id;
     conflictDialog.path = tab.path;
     conflictDialog.diskConflicted = true;
+    conflictDialog.currentAuthorityVersion = 7;
+    conflictDialog.currentAuthorityEpoch = "object-7";
     const resolve = vi.spyOn(api, "resolveSessionConflict").mockResolvedValue({
       path: tab.path,
       content: "authority\n",
@@ -4363,7 +4367,7 @@ describe("autosave", () => {
 
     await overwriteConflictedTab();
 
-    expect(resolve).toHaveBeenCalledWith(tab.path, "overwrite");
+    expect(resolve).toHaveBeenCalledWith(tab.path, "overwrite", { version: 7, epoch: "object-7" });
     expect(write).not.toHaveBeenCalled();
     const resolved = activePane().tabs[0] as FileTab;
     expect(resolved.saved).toBe("authority\n");

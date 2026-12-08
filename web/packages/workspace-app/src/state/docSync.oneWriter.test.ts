@@ -1311,10 +1311,10 @@ describe("Overwrite disk whose answer is older than what the session has heard s
     if (confirmState.open) resolveConfirm(true);
     for (let i = 0; i < 10 && answer === undefined; i++) await micro();
     const resolved = writer().diskConflicted === true;
-    // The tab types again and the server takes it, then another program
+    // Another window types and the server takes it (this page's own edits
+    // wait for the answer, which the request holds), then another program
     // writes the file once more: the session says the conflict that makes.
-    append(f.view, "Z"); await micro();
-    f.authority.process(f.socket);
+    f.authority.take("helloYP");
     f.authority.disk = "again";
     f.authority.conflict(true);
     await f.socket.drain(); await f.observerSocket.drain();
@@ -1324,7 +1324,7 @@ describe("Overwrite disk whose answer is older than what the session has heard s
     await micro();
 
     expect({ resolved, said, after: writer().diskConflicted === true, server: f.authority.conflicted,
-      text: text(f.view) }).toEqual({ resolved: false, said: true, after: true, server: true, text: "helloYZ" });
+      text: text(f.view) }).toEqual({ resolved: false, said: true, after: true, server: true, text: "helloYP" });
   });
 
   // The session's shadow is at the version the answer names, so nothing the
@@ -10451,6 +10451,70 @@ describe("text typed while a Reload's request to the resolve route is on its way
     append(view, "Z"); await micro();
 
     expect({ path: tab.path, state: tab.doc?.state, pushes: socket.pushes().length }).toEqual({ path: "notes/a.md", state: "attached", pushes: 1 });
+  });
+
+  /// A resolution `choose` asks for, its request held on its way as
+  /// `reloadOnItsWay`'s is; the server answers it as its `action`.
+  async function choiceOnItsWay(f: Fixture, choose: () => Promise<void>, action: "reload" | "overwrite") {
+    let arrive: (() => void) | undefined;
+    vi.spyOn(api, "resolveSessionConflict").mockImplementation(async () => {
+      await new Promise<void>((resolve) => { arrive = resolve; });
+      return action === "reload" ? f.authority.resolveReload() : f.authority.resolveOverwrite();
+    });
+    const choosing = choose();
+    await micro();
+    if (confirmState.open) resolveConfirm(true);
+    for (let i = 0; i < 10 && arrive === undefined; i++) await micro();
+    return { arrive: arrive!, choosing };
+  }
+
+  /// The conflict dialog open on the writer over the server's disk conflict,
+  /// as a classic save that met it opens it.
+  function dialogOverTheWriter(): void {
+    Object.assign(conflictDialog, { open: true, kind: "classic", tabId: "writer", path: "notes/a.md", currentMtime: null,
+      currentMtimeNs: null, currentAuthorityVersion: null, currentAuthorityEpoch: null, diskConflicted: true });
+  }
+
+  // The conflict dialog's Use disk text sends the request Reload from disk
+  // sends, and holds the path the same: a second tab of the file that types
+  // while it is out keeps its text.
+  test("Z typed in a second tab of the file while the conflict dialog's Reload is out is held, and that tab keeps it", async () => {
+    const f = await setup();
+    dialogOverTheWriter();
+    const { arrive, choosing } = await choiceOnItsWay(f, () => reloadConflictedTab(), "reload");
+    append(f.observer, "Z"); await micro();
+    const out = { pushes: f.observerSocket.pushes().length, editor: text(f.observer) };
+    await readBeforeTheReload(f.authority, f.observerSocket, f.socket);
+    arrive();
+    await choosing;
+    await f.authority.settle();
+
+    expect({ out, pushes: f.observerSocket.pushes().length, editor: text(f.observer), tab: readTab("observer")!.content,
+      server: f.authority.text.toString() }).toEqual({
+      out: { pushes: 0, editor: "helloZ" }, pushes: 1, editor: "helloZ", tab: "helloZ", server: "helloZ",
+    });
+  });
+
+  // An Overwrite writes what the session holds when its request arrives, and
+  // is refused where the session moved past what the choice named: an edit
+  // typed after the choice waits for the answer, and goes then.
+  test.each([
+    ["the conflict dialog's Overwrite", () => { dialogOverTheWriter(); return overwriteConflictedTab(); }],
+    ["the banner's Overwrite disk", () => overwriteDiskConflict("writer")],
+  ] as const)("Z typed in a second tab of the file while %s is out is held, and sent once the answer is in", async (_choice, choose) => {
+    const f = await setup();
+    f.authority.conflict(true);
+    await f.socket.drain(); await f.observerSocket.drain();
+    const { arrive, choosing } = await choiceOnItsWay(f, choose, "overwrite");
+    append(f.observer, "Z"); await micro();
+    const out = f.observerSocket.pushes().length;
+    await readBeforeTheReload(f.authority, f.observerSocket, f.socket);
+    arrive();
+    await choosing;
+    await f.authority.settle();
+
+    expect({ out, pushes: f.observerSocket.pushes().length, editor: text(f.observer), server: f.authority.text.toString() })
+      .toEqual({ out: 0, pushes: 1, editor: "helloZ", server: "helloZ" });
   });
 });
 

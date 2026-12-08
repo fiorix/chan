@@ -625,6 +625,14 @@ function numericHeader(res: Response, name: string): number | null {
 
 type FileStreamMeta = Omit<FileResponse, "content"> & { size?: number };
 
+/// What a person was shown of a live session when they chose a conflict's
+/// resolution: its version and the id of the session object that counts it,
+/// null where the page holds none.
+export type ChosenOver = {
+  version: number | null;
+  epoch: string | null;
+};
+
 export type FileReadStreamProgress = {
   loadedBytes: number;
   totalBytes: number | null;
@@ -1042,13 +1050,27 @@ const calls = {
   readStream: readFileStream,
   /// An overwrite writes the session's text over the disk, a change the
   /// document's session announces; a reload only reads the disk.
+  ///
+  /// `chosen` is what the person was shown when they chose: the session's
+  /// version and the id of the object that counts it, each named where the
+  /// page holds it. The server takes the side only while the session holds
+  /// that version of that object, and refuses it otherwise with 409
+  /// `stale_resolution`, taking nothing.
   resolveSessionConflict: (
     path: string,
     action: "reload" | "overwrite",
-  ) =>
-    action === "overwrite"
-      ? mutate<FileResponse>("POST", "/api/session-conflicts/resolve", { path, action })
-      : req<FileResponse>("POST", "/api/session-conflicts/resolve", { path, action }),
+    chosen: ChosenOver,
+  ) => {
+    const body = {
+      path,
+      action,
+      ...(chosen.version !== null ? { authority_version: chosen.version } : {}),
+      ...(chosen.epoch !== null ? { authority_epoch: chosen.epoch } : {}),
+    };
+    return action === "overwrite"
+      ? mutate<FileResponse>("POST", "/api/session-conflicts/resolve", body)
+      : req<FileResponse>("POST", "/api/session-conflicts/resolve", body);
+  },
   /// Persist raw UTF-8 text progressively. A changed write under a
   /// live authority requires both its open-time mtime and authority
   /// version; stale values reject with structured retry metadata.

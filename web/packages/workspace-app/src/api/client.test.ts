@@ -817,7 +817,7 @@ describe("raw file writes", () => {
       ),
     );
 
-    const result = await api.resolveSessionConflict("notes/a.md", "reload");
+    const result = await api.resolveSessionConflict("notes/a.md", "reload", { version: null, epoch: null });
 
     const [url, init] = fetchMock.mock.calls[0]!;
     expect(String(url)).toContain("/api/session-conflicts/resolve");
@@ -827,6 +827,24 @@ describe("raw file writes", () => {
       action: "reload",
     });
     expect(result.content).toBe("disk\n");
+  });
+
+  test("a resolution names the session's version and object it was chosen over, and leaves out what the page does not hold", async () => {
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
+      new Response(
+        JSON.stringify({ path: "notes/a.md", content: "x\n", mtime: 2, mtime_ns: "200", authority_version: 8, disk_conflicted: false, writable: true }),
+        { status: 200 },
+      ));
+
+    await api.resolveSessionConflict("notes/a.md", "reload", { version: 8, epoch: "object-1" });
+    await api.resolveSessionConflict("notes/a.md", "overwrite", { version: 3, epoch: null });
+    await api.resolveSessionConflict("notes/a.md", "reload", { version: null, epoch: null });
+
+    expect(fetchMock.mock.calls.map(([, init]) => JSON.parse(String(init?.body)))).toEqual([
+      { path: "notes/a.md", action: "reload", authority_version: 8, authority_epoch: "object-1" },
+      { path: "notes/a.md", action: "overwrite", authority_version: 3 },
+      { path: "notes/a.md", action: "reload" },
+    ]);
   });
 
   test("sends text directly with disk and authority preconditions in the query", async () => {

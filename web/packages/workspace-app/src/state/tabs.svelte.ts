@@ -10,7 +10,7 @@ import { programSummary, programVisual, type ProgramStatus } from "./programStat
 import type { TmuxConsent } from "./tmuxConsent";
 import type { TmuxPaneRef } from "./tmux";
 import type { TerminalProgram } from "./terminalProgram";
-import { api, sessionWindowId, usesStandaloneFiles } from "../api/client";
+import { api, sessionWindowId, usesStandaloneFiles, type ChosenOver } from "../api/client";
 import { ApiError, apiErrorCode, errorText } from "../api/errors";
 import {
   clientPathOf,
@@ -7221,11 +7221,12 @@ export async function reloadConflictedTab(): Promise<void> {
     flushTabEdits([found.tab]);
     const over = found.tab.content;
     try {
-      const response = await api.resolveSessionConflict(path, "reload");
-      // Resolved again after the round trip, in which a move can replace the
-      // tab and a rename can take it off the path the answer is for.
-      const live = liveFileTabById(tabId);
-      if (live && live.path === path) adoptDiskResolution(live, response, over);
+      await sendResolution(path, "reload", chosenInDialog(asked), (response) => {
+        // Resolved again after the round trip, in which a move can replace
+        // the tab and a rename can take it off the path the answer is for.
+        const live = liveFileTabById(tabId);
+        if (live && live.path === path) adoptDiskResolution(live, response, over);
+      });
     } catch (e) {
       // No session holds the path (404): the file decides, as for a tab
       // with no session. Any other refusal resolved nothing, and the
@@ -7258,14 +7259,8 @@ export async function reloadConflictedTab(): Promise<void> {
 /// question opened meanwhile.
 async function askConflictAgain(asked: ConflictEntry, path: string): Promise<void> {
   if (conflictDialog.open || asked.tabId === null) return;
-  let read: FileResponse;
-  try {
-    read = await api.read(path);
-  } catch (e) {
-    notify(`${path} could not be read to ask again: ${(e as Error).message}. The tab keeps its text.`);
-    return;
-  }
-  if (conflictDialog.open) return;
+  const read = await readToAskAgain(path);
+  if (read === null || conflictDialog.open) return;
   const live = liveFileTabById(asked.tabId);
   if (!live || live.path !== path) return;
   showConflict({
@@ -7276,6 +7271,47 @@ async function askConflictAgain(asked: ConflictEntry, path: string): Promise<voi
     currentAuthorityEpoch: read.authority_epoch ?? null,
     diskConflicted: read.disk_conflicted ?? false,
   });
+}
+
+/// Read `path` once to ask a resolution's question again, after the server
+/// refused the answer to it; null where the read fails, which the status line
+/// says, and nothing is asked.
+async function readToAskAgain(path: string): Promise<FileResponse | null> {
+  try {
+    return await api.read(path);
+  } catch (e) {
+    notify(`${path} could not be read to ask again: ${(e as Error).message}. The tab keeps its text.`);
+    return null;
+  }
+}
+
+/// What the conflict dialog showed of the session when the person answered:
+/// the version and object the refusal or the read that opened it named. A tab
+/// the dialog asks about takes no frame of the session, so that is all the
+/// person was shown of it.
+function chosenInDialog(asked: ConflictEntry): ChosenOver {
+  return { version: asked.currentAuthorityVersion, epoch: asked.currentAuthorityEpoch };
+}
+
+/// What a tab showed of its session when the person chose: the version and
+/// object of the base it names. While an editor carries the tab's text
+/// through collab that base is the session's shadow, as the editor shows it;
+/// otherwise it is the base the tab's text descends from, which the session
+/// may have passed, and the server then refuses the choice and the page asks
+/// again.
+function chosenOnTab(t: FileTab): ChosenOver {
+  return { version: t.authorityVersion ?? null, epoch: t.authorityEpoch ?? null };
+}
+
+/// Whether the resolve route refused a resolution as chosen over a version, or
+/// an object, the session no longer holds: it took nothing.
+function isStaleResolution(e: unknown): boolean {
+  return e instanceof ApiError && e.status === 409 && apiErrorCode(e) === "stale_resolution";
+}
+
+/// What a read of the path names, to choose over again.
+function chosenInRead(read: FileResponse): ChosenOver {
+  return { version: read.authority_version ?? null, epoch: read.authority_epoch ?? null };
 }
 
 /// Resolve a live-session conflict explicitly, or adopt the
@@ -7301,9 +7337,10 @@ export async function overwriteConflictedTab(): Promise<void> {
   if (diskConflicted) {
     const path = found.tab.path;
     try {
-      const response = await api.resolveSessionConflict(path, "overwrite");
-      const live = liveFileTabById(tabId);
-      if (live && live.path === path) adoptConflictResolution(live, response, "server");
+      await sendResolution(path, "overwrite", chosenInDialog(asked), (response) => {
+        const live = liveFileTabById(tabId);
+        if (live && live.path === path) adoptConflictResolution(live, response, "server");
+      });
     } catch (e) {
       const uncertain = reportUncertainOutcome("Overwrite", e, null);
       notify(uncertain ?? `Overwrite failed: ${(e as Error).message}`);
@@ -7482,10 +7519,11 @@ export type LiveSessionKind = {
   /// `leavingPath` says a rename is taking the tab from the path the
   /// session holds.
   release: (tabId: string, immediate: boolean, leavingPath?: boolean) => void;
-  /// A Reload's request to the resolve route for `path` is out (`out`), or
-  /// its answer has been dealt with. A kind that sends edits holds those of
-  /// every session it has at that path meanwhile.
-  reloading?: (path: string, out: boolean) => void;
+  /// A resolution's request to the resolve route for `path` is out (`out`),
+  /// a Reload's or an Overwrite's, or its answer has been dealt with. A kind
+  /// that sends edits holds those of every session it has at that path
+  /// meanwhile.
+  resolving?: (path: string, out: boolean) => void;
   /// Does `tabId`'s session hold the tab's classic save? A document
   /// session answers true in every state until it has stopped for good,
   /// whatever its socket's state: it is the tab's one writer, and a write
@@ -7531,7 +7569,7 @@ const docSavePausedQueries: ((tabId: string) => boolean)[] = [];
 const docUnflushedQueries: ((tabId: string) => boolean)[] = [];
 const docFallbackSavedHooks: ((tabId: string) => void)[] = [];
 const docTookDiskHooks: ((tabId: string) => void)[] = [];
-const docReloadingHooks: ((path: string, out: boolean) => void)[] = [];
+const docResolvingHooks: ((path: string, out: boolean) => void)[] = [];
 const docResolutionHooks: ((tabId: string, answer: ResolvedText, took: ResolutionTook) => boolean)[] = [];
 const docFirstAttachChoices: ((tabId: string, action: "reload" | "overwrite") => boolean)[] = [];
 
@@ -7545,7 +7583,7 @@ export function registerLiveSessionKind(kind: LiveSessionKind): void {
   docUnflushedQueries.push(kind.unflushed);
   docFallbackSavedHooks.push(kind.fallbackSaved);
   docTookDiskHooks.push(kind.tookDisk);
-  if (kind.reloading) docReloadingHooks.push(kind.reloading);
+  if (kind.resolving) docResolvingHooks.push(kind.resolving);
   docResolutionHooks.push(kind.tookResolution);
   if (kind.firstAttachChoice) docFirstAttachChoices.push(kind.firstAttachChoice);
 }
@@ -10726,50 +10764,94 @@ function sessionReloads(t: FileTab): boolean {
   return isDocAttached(t) || t.diskConflicted === true || docSavePausedQueries.some((q) => q(t.id));
 }
 
-/// Tell the live sessions that a Reload's request to the resolve route for
-/// `path` is out, or dealt with. The server discards what its session at that
-/// path holds unwritten when the request reaches it, which can be after
-/// frames the page sent later: text typed since the Reload was asked for is
-/// not what the person gave up, so no session of this page at that path
-/// sends any of it until the answer is in and adopted or set aside. The
-/// request names the path, not the tab that asked: a second tab of the file
-/// sends into the same document, and so does the session that takes the tab
-/// once a rename has brought it back to the path. The classic conflict
-/// dialog's Reload has no such session to tell: a session that takes the tab
-/// dismisses that dialog.
-function reloadIsOut(path: string, out: boolean): void {
-  for (const hook of docReloadingHooks) hook(path, out);
+/// Tell the live sessions that a resolution's request to the resolve route
+/// for `path` is out, or dealt with (`sendResolution`).
+function resolutionIsOut(path: string, out: boolean): void {
+  for (const hook of docResolvingHooks) hook(path, out);
+}
+
+/// Send a disk conflict's resolution for `path` and hand its answer to
+/// `take`: the one way a choice of the page reaches the resolve route, the
+/// dialog's Reload and Overwrite, Reload from disk and Overwrite disk alike.
+///
+/// The request names what the person chose over (`chosen`), and the server
+/// takes the side only while its session holds that, refusing it otherwise
+/// (`stale_resolution`). While the request is out no session of this page at
+/// the path sends an edit (`resolutionIsOut`): the server discards what its
+/// session there holds unwritten at a Reload, and writes it at an Overwrite,
+/// when the request reaches it, which can be after a push the page sent
+/// later. Text typed since the choice is not what the person gave up or
+/// chose to write, so it is held, never the server's to discard, and no edit
+/// the page sends after the choice makes the server refuse it. The hold
+/// is by the path the request names, not the tab that asked: a second tab of
+/// the file sends into the same document, and so does the session that takes
+/// the tab once a rename has brought it back to the path. It ends once `take`
+/// has dealt with the answer, at a refusal, or where the transport gives up
+/// on the request, and what was held goes then; a refusal is the caller's to
+/// handle, after the hold.
+async function sendResolution<T>(
+  path: string,
+  action: "reload" | "overwrite",
+  chosen: ChosenOver,
+  take: (response: FileResponse) => T,
+): Promise<T> {
+  resolutionIsOut(path, true);
+  try {
+    return take(await api.resolveSessionConflict(path, action, chosen));
+  } finally {
+    resolutionIsOut(path, false);
+  }
 }
 
 /// The Reload itself, the person having chosen the file's text: through the
-/// resolve route where a session holds the tab, by a load otherwise.
-async function takeDiskText(t: FileTab): Promise<void> {
+/// resolve route where a session holds the tab, by a load otherwise. The
+/// request names what the person chose over (`chosen`): by default what the
+/// tab shows as the person answers.
+async function takeDiskText(t: FileTab, chosen: ChosenOver = chosenOnTab(t)): Promise<void> {
   if (sessionReloads(t)) {
     const path = t.path;
     const over = t.content;
-    reloadIsOut(path, true);
     try {
-      const response = await api.resolveSessionConflict(path, "reload");
-      const live = liveFileTabById(t.id);
-      if (live && live.path === path) adoptDiskResolution(live, response, over);
-      return;
+      await sendResolution(path, "reload", chosen, (response) => {
+        const live = liveFileTabById(t.id);
+        if (live && live.path === path) adoptDiskResolution(live, response, over);
+      });
     } catch (e) {
       // 404 = no live session after all; the classic re-fetch below is
       // the honest fallback. Anything else means a LIVE session could
       // not adopt the disk (unreadable file) -- falling back would hit
       // the diverted GET and re-serve the stale authority as if it
-      // were a reload, so surface the failure instead.
-      if (!(e instanceof ApiError && e.status === 404)) {
-        notify(`Reload from disk failed: ${(e as Error).message}`);
-        return;
-      }
-      await loadWhereNoSessionResolved(t.id, path, over);
-      return;
-    } finally {
-      reloadIsOut(path, false);
+      // were a reload, so surface the failure instead. A refusal over a
+      // session that moved on is asked again, the hold off by then, so
+      // what is typed while the question is open goes as any edit does.
+      if (isStaleResolution(e)) await askReloadAgain(t.id, path);
+      else if (!(e instanceof ApiError && e.status === 404)) notify(`Reload from disk failed: ${(e as Error).message}`);
+      else await loadWhereNoSessionResolved(t.id, path, over);
     }
+    return;
   }
   await loadTabContent(t.id, t.path);
+}
+
+/// The resolve route refused a Reload from disk: the session had taken an
+/// edit after the person chose (another window's, or one this page sent after
+/// it gave up on an earlier Reload's request), or another session object holds
+/// the path, and nothing was discarded. The page reads the path once and asks
+/// again over what that read names, so the person chooses over the text the
+/// server holds now; a no, or a read that fails, sends nothing. Only while the
+/// tab is still at that path.
+async function askReloadAgain(tabId: string, path: string): Promise<void> {
+  const read = await readToAskAgain(path);
+  if (read === null || liveFileTabById(tabId)?.path !== path) return;
+  const ok = await uiConfirm({
+    title: "Reload from disk?",
+    message: `${path} changed after Reload from disk was chosen, and nothing was reloaded. ${DOC_DISK_CONFLICT_BODY}`,
+    confirmLabel: "Use disk text (replace everyone's live edits)",
+    destructive: true,
+  });
+  const asked = liveFileTabById(tabId);
+  if (!ok || !asked || asked.path !== path) return;
+  await takeDiskText(asked, chosenInRead(read));
 }
 
 /// A Reload whose resolve route found no session to resolve (404): the
@@ -10793,9 +10875,20 @@ async function loadWhereNoSessionResolved(tabId: string, path: string, over: str
 export async function overwriteDiskConflict(tabId: string): Promise<void> {
   const found = findFileTabById(tabId);
   if (!found || !found.tab.diskConflicted || found.tab.doc?.firstAttachChoice) return;
+  await askOverwriteDisk(tabId, DOC_DISK_CONFLICT_BODY, null);
+}
+
+/// Ask Overwrite disk's question with `message` and, on yes, send it, naming
+/// `chosen`, or what the tab shows as the person answers where that is null.
+/// The server refuses an Overwrite chosen over a version the session has
+/// passed, or another session object, and writes nothing: the page reads the
+/// path once and, where a disk conflict still stands, asks again over what
+/// that read names. It sends nothing more where the conflict is over, the
+/// person says no, or the read fails.
+async function askOverwriteDisk(tabId: string, message: string, chosen: ChosenOver | null): Promise<void> {
   const ok = await uiConfirm({
     title: "Choose the live document or the disk file",
-    message: DOC_DISK_CONFLICT_BODY,
+    message,
     confirmLabel: "Overwrite disk (revert external edits)",
     destructive: true,
   });
@@ -10807,13 +10900,28 @@ export async function overwriteDiskConflict(tabId: string): Promise<void> {
   if (!asked || !asked.diskConflicted || asked.doc?.firstAttachChoice) return;
   const path = asked.path;
   try {
-    const response = await api.resolveSessionConflict(path, "overwrite");
-    const live = liveFileTabById(tabId);
-    if (live && live.path === path) adoptConflictResolution(live, response, "server");
+    await sendResolution(path, "overwrite", chosen ?? chosenOnTab(asked), (response) => {
+      const live = liveFileTabById(tabId);
+      if (live && live.path === path) adoptConflictResolution(live, response, "server");
+    });
   } catch (e) {
-    notify(
-      reportUncertainOutcome("Overwrite disk", e, null) ??
-        `Overwrite disk failed: ${(e as Error).message}`,
+    if (!isStaleResolution(e)) {
+      notify(
+        reportUncertainOutcome("Overwrite disk", e, null) ??
+          `Overwrite disk failed: ${(e as Error).message}`,
+      );
+      return;
+    }
+    const read = await readToAskAgain(path);
+    if (read === null || liveFileTabById(tabId)?.path !== path) return;
+    if (read.disk_conflicted !== true) {
+      notify(`Overwrite disk was not applied: ${path} changed after it was chosen, and its conflict with the disk is over.`);
+      return;
+    }
+    await askOverwriteDisk(
+      tabId,
+      `${path} changed after Overwrite disk was chosen, and nothing was written. ${DOC_DISK_CONFLICT_BODY}`,
+      chosenInRead(read),
     );
   }
 }

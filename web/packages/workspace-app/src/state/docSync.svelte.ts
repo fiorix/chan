@@ -560,26 +560,28 @@ type FlushWaiter = {
 
 const registry = new Map<string, DocSession>();
 
-/// The paths a Reload's request to the resolve route is out for, each with
-/// the number of such requests. The server discards what its session at the
-/// path holds unwritten when the request reaches it, and it can reach it
-/// after a push the page sent later: text typed since the Reload was asked
-/// for would be taken, then discarded, and the discard would come back as
-/// another writer's change. So no session at such a path pushes
-/// (`maybePush`), whichever tab it is for and whenever it took its tab; what
-/// was typed goes once the answer is in.
-const reloadsOut = new Map<string, number>();
+/// The paths a resolution's request to the resolve route (a Reload's or an
+/// Overwrite's) is out for, each with the number of such requests. The server
+/// discards what its session at the path holds unwritten at a Reload, and
+/// writes it at an Overwrite, when the request reaches it, and it can reach
+/// it after a push the page sent later: text typed since the choice would be
+/// taken, then discarded, and the discard would come back as another
+/// writer's change, or would move the session past what the choice named and
+/// have it refused. So no session at such a path pushes (`maybePush`),
+/// whichever tab it is for and whenever it took its tab; what was typed goes
+/// once the answer is in.
+const resolutionsOut = new Map<string, number>();
 
-/// A Reload's request for `path` is out, or its answer has been dealt with.
-/// The last one in for a path lets the sessions there send again.
-function reloadOutAt(path: string, out: boolean): void {
-  const n = (reloadsOut.get(path) ?? 0) + (out ? 1 : -1);
+/// A resolution's request for `path` is out, or its answer has been dealt
+/// with. The last one in for a path lets the sessions there send again.
+function resolutionOutAt(path: string, out: boolean): void {
+  const n = (resolutionsOut.get(path) ?? 0) + (out ? 1 : -1);
   if (n > 0) {
-    reloadsOut.set(path, n);
+    resolutionsOut.set(path, n);
     return;
   }
-  reloadsOut.delete(path);
-  for (const session of [...registry.values()]) if (session.path === path) session.reloadSettled();
+  resolutionsOut.delete(path);
+  for (const session of [...registry.values()]) if (session.path === path) session.resolutionSettled();
 }
 
 /// The text a session's last word from the server said was written, by tab
@@ -1797,8 +1799,8 @@ export class DocSession {
     if (this.awaitingInitialSnapshot || this.firstAttachChoice) return;
     // The session said its file went: nothing more is sent into it.
     if (this.removedTimer !== null) return;
-    // A Reload's request for this path is on its way to the server.
-    if (reloadsOut.has(this.path)) return;
+    // A resolution's request for this path is on its way to the server.
+    if (resolutionsOut.has(this.path)) return;
     // A degraded or off session has no socket the server answered, or has
     // stopped for good with its socket not yet closed by the server:
     // nothing is sent on either. Promotion to `attached` re-opens the pump.
@@ -2827,9 +2829,9 @@ export class DocSession {
     this.checkFlushWaiters();
   }
 
-  /// No Reload's request is out for this session's path any more
-  /// (`reloadsOut`): what was held goes.
-  reloadSettled(): void {
+  /// No resolution's request is out for this session's path any more
+  /// (`resolutionsOut`): what was held goes.
+  resolutionSettled(): void {
     this.maybePush();
     this.checkFlushWaiters();
   }
@@ -3478,7 +3480,7 @@ export function docSyncRosterChanged(): void {
 export function resetDocSyncForTests(): void {
   for (const s of [...registry.values()]) s.release({ immediate: true });
   registry.clear();
-  reloadsOut.clear();
+  resolutionsOut.clear();
   writtenBeforeLoss.clear();
   serverSupportsDocSync = null;
 }
@@ -3543,8 +3545,8 @@ registerLiveSessionKind({
   release(tabId: string, immediate: boolean, leavingPath?: boolean) {
     releaseDocSession(tabId, { immediate, leavingPath });
   },
-  reloading(path: string, out: boolean) {
-    reloadOutAt(path, out);
+  resolving(path: string, out: boolean) {
+    resolutionOutAt(path, out);
   },
   // True in every state of a session that has not stopped for good,
   // whatever its socket's state.

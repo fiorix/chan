@@ -1,0 +1,299 @@
+// @vitest-environment jsdom
+//
+// A disk conflict's resolution decides only over what the page showed the
+// person. Every resolve names the session's version and the id of the object
+// that counts it, as the question showed them: the conflict dialog's from the
+// refusal or the read that opened it, Reload from disk's and Overwrite disk's
+// from the tab, whose base follows the session while an editor carries its
+// text. chan-server refuses a resolve the session has moved past (409
+// `stale_resolution`) and takes nothing. The page then reads the path once and
+// asks the question again over what that read names, and sends nothing more
+// until the person answers it: a refused request is never sent again blind.
+
+import { afterEach, beforeEach, describe, expect, test, vi, type MockInstance } from "vitest";
+import { api } from "../api/client";
+import { ApiError } from "../api/errors";
+import type { FileResponse } from "../api/types";
+import {
+  conflictDialog,
+  dismissConflict,
+  forceReloadFromDisk,
+  overwriteConflictedTab,
+  overwriteDiskConflict,
+  registerLiveSessionKind,
+  reloadConflictedTab,
+  type FileTab,
+} from "./tabs.svelte";
+import { confirmState, resolveConfirm } from "./confirm.svelte";
+import { setNotifyHandler } from "./notify.svelte";
+import { fileTab, readTab, resetLayout } from "../__tests__/tabs";
+
+const TAB = "stale-resolution-tab";
+
+const KINDS = {
+  document: { path: "notes/a.md", epoch: "object-1" as string | null },
+  drawing: { path: "boards/a.excalidraw", epoch: null as string | null },
+} as const;
+type Kind = keyof typeof KINDS;
+
+/// A tab the server's session holds in disk conflict, as the page last
+/// heard it: at version 3 of the kind's object.
+function conflicted(kind: Kind): FileTab {
+  const k = KINDS[kind];
+  return fileTab({
+    id: TAB,
+    path: k.path,
+    fileKind: kind === "document" ? "document" : "text",
+    mode: "source",
+    content: "base",
+    saved: "base",
+    savedMtime: 1,
+    savedMtimeNs: "100",
+    authorityVersion: 3,
+    authorityEpoch: k.epoch,
+    diskConflicted: true,
+  });
+}
+
+/// The conflict dialog a save that met the server's disk conflict opened,
+/// naming version 3 of the kind's object.
+function dialogFor(kind: Kind): void {
+  Object.assign(conflictDialog, {
+    open: true, kind: "classic", tabId: TAB, path: KINDS[kind].path, currentMtime: 1, currentMtimeNs: "100",
+    currentAuthorityVersion: 3, currentAuthorityEpoch: KINDS[kind].epoch, diskConflicted: true,
+  });
+}
+
+/// What the resolve route answers: the session's text at version 4.
+function answer(kind: Kind, content: string): FileResponse {
+  return { path: KINDS[kind].path, content, mtime: 2, mtime_ns: "2000000000", authority_version: 4,
+    authority_epoch: KINDS[kind].epoch ?? undefined, disk_conflicted: false, writable: true };
+}
+
+/// What a read of the path finds once the session has moved on: version 5,
+/// still in conflict unless `conflicted` says otherwise.
+function moved(kind: Kind, conflicted = true): FileResponse {
+  return { path: KINDS[kind].path, content: "moved on", mtime: 1, mtime_ns: "100", authority_version: 5,
+    authority_epoch: KINDS[kind].epoch ?? undefined, disk_conflicted: conflicted, writable: true };
+}
+
+function stale(kind: Kind): ApiError {
+  const error = `the ${kind} changed since this choice was asked; nothing was resolved`;
+  return new ApiError(409, error, { error, code: "stale_resolution" });
+}
+
+/// The four ways a person resolves a disk conflict, each started and its
+/// first question answered yes.
+const CHOICES = {
+  "the dialog's Reload": async (kind: Kind) => {
+    dialogFor(kind);
+    await reloadConflictedTab();
+  },
+  "the dialog's Overwrite": async (kind: Kind) => {
+    dialogFor(kind);
+    await overwriteConflictedTab();
+  },
+  "Reload from disk": async (_kind: Kind) => {
+    const reloading = forceReloadFromDisk(TAB);
+    await vi.waitFor(() => expect(confirmState.open).toBe(true));
+    resolveConfirm(true);
+    await reloading;
+  },
+  "the banner's Overwrite disk": async (_kind: Kind) => {
+    const overwriting = overwriteDiskConflict(TAB);
+    await vi.waitFor(() => expect(confirmState.open).toBe(true));
+    resolveConfirm(true);
+    await overwriting;
+  },
+} as const;
+type Choice = keyof typeof CHOICES;
+const ACTION: Record<Choice, "reload" | "overwrite"> = {
+  "the dialog's Reload": "reload",
+  "the dialog's Overwrite": "overwrite",
+  "Reload from disk": "reload",
+  "the banner's Overwrite disk": "overwrite",
+};
+
+let notes: string[] = [];
+/// Each resolution's hold on the sessions at its path, as the live session
+/// kinds hear it: `true` when the request goes out, `false` when it is
+/// dealt with.
+let holds: boolean[] = [];
+
+registerLiveSessionKind({
+  save: async () => "classic",
+  release: () => {},
+  resolving: (_path, out) => {
+    holds.push(out);
+  },
+  savePaused: () => false,
+  unflushed: () => false,
+  fallbackSaved: () => {},
+  tookDisk: () => {},
+  tookResolution: () => false,
+});
+
+let resolveSpy: MockInstance;
+let readSpy: MockInstance;
+
+beforeEach(() => {
+  notes = [];
+  holds = [];
+  setNotifyHandler((msg) => notes.push(msg));
+  window.history.replaceState(null, "", "/?t=token&w=w-ws");
+});
+
+afterEach(() => {
+  setNotifyHandler(() => {});
+  if (confirmState.open) resolveConfirm(false);
+  dismissConflict();
+  vi.restoreAllMocks();
+  window.history.replaceState(null, "", "/");
+});
+
+describe("a resolution names what the page showed", () => {
+  test.each([
+    ["document", "the dialog's Reload"],
+    ["document", "the dialog's Overwrite"],
+    ["document", "Reload from disk"],
+    ["document", "the banner's Overwrite disk"],
+    ["drawing", "the dialog's Reload"],
+    ["drawing", "the dialog's Overwrite"],
+    ["drawing", "Reload from disk"],
+    ["drawing", "the banner's Overwrite disk"],
+  ] as const)("a %s, %s: the request names version 3 of the object the page holds", async (kind, choice) => {
+    resetLayout([conflicted(kind)]);
+    resolveSpy = vi.spyOn(api, "resolveSessionConflict").mockResolvedValue(answer(kind, "base"));
+    await CHOICES[choice](kind);
+
+    expect(resolveSpy.mock.calls).toEqual([[KINDS[kind].path, ACTION[choice], { version: 3, epoch: KINDS[kind].epoch }]]);
+  });
+
+  test("Reload from disk names the version the tab holds when the person answers, not one it held before", async () => {
+    resetLayout([conflicted("document")]);
+    resolveSpy = vi.spyOn(api, "resolveSessionConflict").mockResolvedValue(answer("document", "base"));
+    const reloading = forceReloadFromDisk(TAB);
+    await vi.waitFor(() => expect(confirmState.open).toBe(true));
+    // The session's frames move the base the tab names while the question
+    // is open, as an editor that carries the tab's text takes them.
+    readTab(TAB)!.authorityVersion = 7;
+    resolveConfirm(true);
+    await reloading;
+
+    expect(resolveSpy.mock.calls).toEqual([["notes/a.md", "reload", { version: 7, epoch: "object-1" }]]);
+  });
+});
+
+describe("a resolution the server refuses as asked over a version it has moved past", () => {
+  test.each([
+    ["document", "the dialog's Reload"],
+    ["document", "the dialog's Overwrite"],
+    ["drawing", "the dialog's Reload"],
+    ["drawing", "the dialog's Overwrite"],
+  ] as const)("a %s, %s: the page reads the path once and asks the dialog's question again over what it read", async (kind, choice) => {
+    resetLayout([conflicted(kind)]);
+    resolveSpy = vi.spyOn(api, "resolveSessionConflict")
+      .mockRejectedValueOnce(stale(kind))
+      .mockResolvedValue(answer(kind, "base"));
+    readSpy = vi.spyOn(api, "read").mockResolvedValue(moved(kind));
+    await CHOICES[choice](kind);
+
+    expect({ reads: readSpy.mock.calls.length, resolves: resolveSpy.mock.calls.length, open: conflictDialog.open,
+      version: conflictDialog.currentAuthorityVersion, epoch: conflictDialog.currentAuthorityEpoch })
+      .toEqual({ reads: 1, resolves: 1, open: true, version: 5, epoch: KINDS[kind].epoch });
+
+    // Answered again, the request names what the read found.
+    await (ACTION[choice] === "reload" ? reloadConflictedTab() : overwriteConflictedTab());
+    expect(resolveSpy.mock.calls.at(-1)).toEqual([KINDS[kind].path, ACTION[choice], { version: 5, epoch: KINDS[kind].epoch }]);
+  });
+
+  test.each([
+    ["document", "Reload from disk"],
+    ["document", "the banner's Overwrite disk"],
+    ["drawing", "Reload from disk"],
+    ["drawing", "the banner's Overwrite disk"],
+  ] as const)("a %s, %s: the page reads the path once, asks again saying why, and sends what the read named only on yes", async (kind, choice) => {
+    resetLayout([conflicted(kind)]);
+    resolveSpy = vi.spyOn(api, "resolveSessionConflict")
+      .mockRejectedValueOnce(stale(kind))
+      .mockResolvedValue(answer(kind, "base"));
+    readSpy = vi.spyOn(api, "read").mockResolvedValue(moved(kind));
+    const done = CHOICES[choice](kind);
+    await vi.waitFor(() => expect(readSpy).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => expect(confirmState.open).toBe(true));
+
+    expect({ resolves: resolveSpy.mock.calls.length, says: confirmState.message.includes(`${KINDS[kind].path} changed after`) })
+      .toEqual({ resolves: 1, says: true });
+    resolveConfirm(true);
+    await done;
+    await vi.waitFor(() => expect(resolveSpy).toHaveBeenCalledTimes(2));
+    expect(resolveSpy.mock.calls[1]).toEqual([KINDS[kind].path, ACTION[choice], { version: 5, epoch: KINDS[kind].epoch }]);
+  });
+
+  test.each([
+    ["Reload from disk"],
+    ["the banner's Overwrite disk"],
+  ] as const)("%s answered no the second time: nothing more is sent and the tab keeps its text", async (choice) => {
+    resetLayout([conflicted("document")]);
+    resolveSpy = vi.spyOn(api, "resolveSessionConflict")
+      .mockRejectedValueOnce(stale("document"))
+      .mockResolvedValue(answer("document", "the disk's"));
+    readSpy = vi.spyOn(api, "read").mockResolvedValue(moved("document"));
+    const done = CHOICES[choice]("document");
+    await vi.waitFor(() => expect(readSpy).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => expect(confirmState.open).toBe(true));
+    resolveConfirm(false);
+    await done;
+
+    expect({ resolves: resolveSpy.mock.calls.length, content: readTab(TAB)!.content }).toEqual({ resolves: 1, content: "base" });
+  });
+
+  test("Reload from disk lets the sessions at the path send again before it asks the second time", async () => {
+    resetLayout([conflicted("document")]);
+    resolveSpy = vi.spyOn(api, "resolveSessionConflict")
+      .mockRejectedValueOnce(stale("document"))
+      .mockResolvedValue(answer("document", "base"));
+    readSpy = vi.spyOn(api, "read").mockResolvedValue(moved("document"));
+    const done = CHOICES["Reload from disk"]("document");
+    await vi.waitFor(() => expect(readSpy).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => expect(confirmState.open).toBe(true));
+
+    expect(holds).toEqual([true, false]);
+    resolveConfirm(true);
+    await done;
+    await vi.waitFor(() => expect(holds).toEqual([true, false, true, false]));
+  });
+
+  test("Overwrite disk refused where the read finds the conflict over: nothing is asked or sent again", async () => {
+    resetLayout([conflicted("document")]);
+    resolveSpy = vi.spyOn(api, "resolveSessionConflict").mockRejectedValueOnce(stale("document"));
+    readSpy = vi.spyOn(api, "read").mockResolvedValue(moved("document", false));
+    await CHOICES["the banner's Overwrite disk"]("document");
+    await vi.waitFor(() => expect(readSpy).toHaveBeenCalledTimes(1));
+
+    expect({ resolves: resolveSpy.mock.calls.length, asking: confirmState.open, said: notes.at(-1) }).toEqual({
+      resolves: 1,
+      asking: false,
+      said: "Overwrite disk was not applied: notes/a.md changed after it was chosen, and its conflict with the disk is over.",
+    });
+  });
+
+  test("a read that fails asks nothing, and the status line says so", async () => {
+    resetLayout([conflicted("document")]);
+    resolveSpy = vi.spyOn(api, "resolveSessionConflict").mockRejectedValueOnce(stale("document"));
+    readSpy = vi.spyOn(api, "read").mockRejectedValue(new Error("offline"));
+    const done = forceReloadFromDisk(TAB);
+    await vi.waitFor(() => expect(confirmState.open).toBe(true));
+    resolveConfirm(true);
+    await done;
+    await vi.waitFor(() => expect(readSpy).toHaveBeenCalledTimes(1));
+
+    expect({ resolves: resolveSpy.mock.calls.length, asking: confirmState.open, said: notes.at(-1),
+      content: readTab(TAB)!.content }).toEqual({
+      resolves: 1,
+      asking: false,
+      said: "notes/a.md could not be read to ask again: offline. The tab keeps its text.",
+      content: "base",
+    });
+  });
+});

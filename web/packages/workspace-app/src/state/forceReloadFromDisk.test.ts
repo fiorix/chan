@@ -103,7 +103,7 @@ describe("forceReloadFromDisk", () => {
     await Promise.resolve();
     resolveConfirm(true);
     await done;
-    expect(resolveSpy).toHaveBeenCalledWith("notes/a.md", "reload");
+    expect(resolveSpy).toHaveBeenCalledWith("notes/a.md", "reload", { version: null, epoch: null });
     expect(readStreamSpy).not.toHaveBeenCalled();
     const t = readTab(tab.id)!;
     expect(t.content).toBe("disk content");
@@ -127,7 +127,7 @@ describe("forceReloadFromDisk", () => {
     const tab = fileTab({ doc: { state: "attached", peers: 0 } });
     resetLayout([tab]);
     await forceReloadFromDisk(tab.id);
-    expect(resolveSpy).toHaveBeenCalledWith("notes/a.md", "reload");
+    expect(resolveSpy).toHaveBeenCalledWith("notes/a.md", "reload", { version: null, epoch: null });
     expect(readTab(tab.id)?.content).toBe("disk content");
   });
 
@@ -181,7 +181,7 @@ describe("overwriteDiskConflict", () => {
     await Promise.resolve();
     resolveConfirm(true);
     await done;
-    expect(resolveSpy).toHaveBeenCalledWith("notes/a.md", "overwrite");
+    expect(resolveSpy).toHaveBeenCalledWith("notes/a.md", "overwrite", { version: null, epoch: null });
     expect(readTab(tab.id)?.diskConflicted).toBe(false);
   });
 

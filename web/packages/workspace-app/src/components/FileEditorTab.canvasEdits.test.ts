@@ -1314,7 +1314,7 @@ describe("a live drawing", () => {
     resolveConfirm(true);
     await reload;
     await tick();
-    expect(resolved).toHaveBeenCalledWith(tab.path, "reload");
+    expect(resolved).toHaveBeenCalledWith(tab.path, "reload", { version: tab.authorityVersion ?? null, epoch: tab.authorityEpoch ?? null });
     expect(tab.content).toContain('"stroke"');
     expect(board.elements).toContainEqual(STROKE);
   });
@@ -1877,7 +1877,7 @@ describe("a live drawing", () => {
       await vi.advanceTimersByTimeAsync(400);
       vi.useRealTimers();
 
-      expect({ picked, asked: asked.mock.calls, reloaded, reattached: state(tab, board), pushed: next.pushes() }).toEqual({
+      expect({ picked, asked: asked.mock.calls.map(([path, action]) => [path, action]), reloaded, reattached: state(tab, board), pushed: next.pushes() }).toEqual({
         picked: { session: "reconnecting", background: PICKED, buffer: true, held: true },
         asked: [[tab.path, "reload"]],
         reloaded: GONE,
@@ -1906,7 +1906,7 @@ describe("a live drawing", () => {
       await vi.advanceTimersByTimeAsync(400);
       vi.useRealTimers();
 
-      expect({ picked, asked: asked.mock.calls, reloaded, reattached: state(tab, board), pushed: next.pushes() }).toEqual({
+      expect({ picked, asked: asked.mock.calls.map(([path, action]) => [path, action]), reloaded, reattached: state(tab, board), pushed: next.pushes() }).toEqual({
         picked: { session: "degraded", background: PICKED, buffer: true, held: true },
         asked: [[tab.path, "reload"]],
         reloaded: GONE,
@@ -1949,7 +1949,7 @@ describe("a live drawing", () => {
       await vi.advanceTimersByTimeAsync(400);
       vi.useRealTimers();
 
-      expect({ picked, asked: asked.mock.calls, reloaded, reattached: { ...state(tab, board), session: tab.doc?.state },
+      expect({ picked, asked: asked.mock.calls.map(([path, action]) => [path, action]), reloaded, reattached: { ...state(tab, board), session: tab.doc?.state },
         pushed: next.pushes() }).toEqual({
         picked: { session: "attached", offered: [PICKED], background: PICKED, buffer: true, held: true },
         asked: [[tab.path, "reload"]],
@@ -2016,7 +2016,7 @@ describe("a live drawing", () => {
 
       expect({
         picked,
-        asked: asked.mock.calls,
+        asked: asked.mock.calls.map(([path, action]) => [path, action]),
         held,
         background: board.appState.viewBackgroundColor,
         offered: backgroundsPushed(next),
