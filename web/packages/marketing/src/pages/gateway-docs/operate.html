@@ -23,7 +23,7 @@
   <details class="doc-details">
     <summary>Details and limits</summary>
     <ul>
-      <li>An account is found by its uuid, its email, or its username, tried in that order.</li>
+      <li>An account is found by its uuid, by <code>oidc:&lt;sub&gt;</code>, its subject at an OpenID Connect issuer, by its email, or by its username, tried in that order.</li>
       <li><code>user unblock</code> lets an account sign in again; its tokens stay revoked.</li>
       <li>Deleting an account, with <code>user delete</code> or by its holder on the account page, also disconnects its devservers.</li>
       <li>The controller caps every account at 100 connected devservers, <code>MAX_DEVSERVERS_PER_USER</code> in <code>devserver-control.env</code>; a policy limit applies within that.</li>

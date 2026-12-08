@@ -97,7 +97,7 @@ chan-gateway-admin fleet status
 chan-gateway-admin overview [--since <duration>]
 ```
 
-`<ident>` resolves in this order: a uuid (exact); an email (exact, case-insensitive); a username (exact).
+`<ident>` resolves in this order: a uuid (exact); `oidc:<sub>`, the user linked to that subject at the gateway's OpenID Connect issuer; an email (exact, case-insensitive); a username (exact). A username is lowercase letters, digits and hyphens only, so it never holds the `:` of the prefix. Identity resolves `oidc:<sub>` (`GET /admin/v1/users/by-oidc-subject`), composing the stored subject from its configured issuer, so any command given one needs `CHAN_ADMIN_IDENTITY_TOKEN` too. A gateway without an issuer refuses it with exit code 2, and no linked user exits 3.
 
 `token create` is the only token command that talks to identity-service (`POST /admin/v1/tokens`); every other token command goes through profile-service. `--scope` defaults to `tunnel`; repeat it for several scopes. The minted secret prints exactly once and is never retrievable again.
 

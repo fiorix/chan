@@ -12,7 +12,7 @@ The runtime is single-threaded because commands are sequential and short-lived; 
 
 ### Identity resolution
 
-A user-facing `<ident>` resolves by uuid, then email, then exact username. Ambiguous and missing matches are distinct operator errors. Email resolution scans every page of the substring result before declaring an exact email absent, deduplicating repeated ids across pages, so a match beyond the first page remains addressable; offset pagination is not a transaction snapshot, so a concurrent deletion can still shift later rows.
+A user-facing `<ident>` resolves by uuid, then `oidc:<sub>`, then email, then exact username. `oidc:<sub>` goes to identity, the only service that knows the OpenID Connect issuer the stored subject is composed from, so the profile client carries the identity URL and bearer and checks them only when such an ident is given; the prefix is read before the email rule because a subject may hold `@`, and a username never holds its `:`. Ambiguous and missing matches are distinct operator errors. Email resolution scans every page of the substring result before declaring an exact email absent, deduplicating repeated ids across pages, so a match beyond the first page remains addressable; offset pagination is not a transaction snapshot, so a concurrent deletion can still shift later rows.
 
 ### Composite mutations
 

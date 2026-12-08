@@ -49,8 +49,9 @@ struct Cli {
     workspace_url: Option<String>,
 
     /// HTTP URL of identity-service's internal admin listener (token mint,
-    /// OAuth sessions, policy, access and delete composites, fleet admission).
-    /// Defaults to CHAN_ADMIN_IDENTITY_URL or http://127.0.0.1:7004.
+    /// OAuth sessions, policy, access and delete composites, fleet admission,
+    /// and the `oidc:<sub>` lookup). Defaults to CHAN_ADMIN_IDENTITY_URL or
+    /// http://127.0.0.1:7004.
     #[arg(long, global = true, env = "CHAN_ADMIN_IDENTITY_URL")]
     identity_url: Option<String>,
 
@@ -277,9 +278,9 @@ enum FlagCmd {
         #[arg(long, help = "skip the y/N prompt")]
         yes: bool,
     },
-    /// Grant a flag to one user. `<ident>` is a uuid, email, or
-    /// username. Defaults to --enabled; pass --disabled to record
-    /// an explicit "deny" override when the flag default is on.
+    /// Grant a flag to one user. `<ident>` is a uuid, `oidc:<sub>`,
+    /// email, or username. Defaults to --enabled; pass --disabled to
+    /// record an explicit "deny" override when the flag default is on.
     Grant {
         key: String,
         ident: String,
@@ -328,7 +329,8 @@ enum ProxyCmd {
 enum UserCmd {
     /// List users with optional filters.
     List(UserListArgs),
-    /// Show one user. `<ident>` is a uuid, email, or username.
+    /// Show one user. `<ident>` is a uuid, `oidc:<sub>`, email, or
+    /// username.
     Get { ident: String },
     /// Create a user (provisioned without OAuth identities).
     Create {
@@ -470,6 +472,12 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
     let identity_token = cli.identity_token.clone();
     let operator_token = cli.operator_token.clone();
     let json = cli.json;
+    // Any command that takes a user may be given `oidc:<sub>`, which only
+    // identity can resolve; its bearer is required only then.
+    let oidc = OidcLookup {
+        url: cli.identity_url.clone(),
+        token: identity_token.clone(),
+    };
     match cli.cmd {
         Cmd::User {
             cmd: UserCmd::Block { ident, reason },
@@ -484,7 +492,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 "CHAN_ADMIN_IDENTITY_TOKEN",
                 "--identity-token",
             )?;
-            let profile = build_profile_client(cli.profile_url.as_deref(), profile_token)?;
+            let profile = build_profile_client(cli.profile_url.as_deref(), profile_token, &oidc)?;
             let identity = build_identity_client(cli.identity_url.as_deref(), identity_token)?;
             let u = profile.resolve_user(&ident).await?;
             profile.block_user(u.id, reason.as_deref()).await?;
@@ -521,7 +529,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 "CHAN_ADMIN_IDENTITY_TOKEN",
                 "--identity-token",
             )?;
-            let profile = build_profile_client(cli.profile_url.as_deref(), profile_token)?;
+            let profile = build_profile_client(cli.profile_url.as_deref(), profile_token, &oidc)?;
             let identity = build_identity_client(cli.identity_url.as_deref(), identity_token)?;
             let u = profile.resolve_user(&ident).await?;
             if !yes && !confirm(&format!("delete user {} <{}>?", u.username, u.email))? {
@@ -537,7 +545,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 "CHAN_ADMIN_PROFILE_TOKEN",
                 "--profile-token",
             )?;
-            let client = build_profile_client(cli.profile_url.as_deref(), token)?;
+            let client = build_profile_client(cli.profile_url.as_deref(), token, &oidc)?;
             user(&client, json, cmd).await
         }
         Cmd::Token {
@@ -569,7 +577,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 "CHAN_ADMIN_PROFILE_TOKEN",
                 "--profile-token",
             )?;
-            let client = build_profile_client(cli.profile_url.as_deref(), token)?;
+            let client = build_profile_client(cli.profile_url.as_deref(), token, &oidc)?;
             token_cmd(&client, json, cmd).await
         }
         Cmd::Tunnel { cmd } => {
@@ -584,7 +592,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 "--profile-token",
             )?;
             let workspace = build_workspace_client(cli.workspace_url.as_deref(), operator_token)?;
-            let profile = build_profile_client(cli.profile_url.as_deref(), profile_token)?;
+            let profile = build_profile_client(cli.profile_url.as_deref(), profile_token, &oidc)?;
             tunnel_cmd(&workspace, &profile, json, cmd).await
         }
         Cmd::Proxy { cmd } => {
@@ -602,7 +610,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 "CHAN_ADMIN_PROFILE_TOKEN",
                 "--profile-token",
             )?;
-            let client = build_profile_client(cli.profile_url.as_deref(), token)?;
+            let client = build_profile_client(cli.profile_url.as_deref(), token, &oidc)?;
             flag_cmd(&client, json, cmd).await
         }
         Cmd::Policy { cmd } => {
@@ -616,7 +624,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 "CHAN_ADMIN_IDENTITY_TOKEN",
                 "--identity-token",
             )?;
-            let profile = build_profile_client(cli.profile_url.as_deref(), profile_token)?;
+            let profile = build_profile_client(cli.profile_url.as_deref(), profile_token, &oidc)?;
             let identity = build_identity_client(cli.identity_url.as_deref(), identity_token)?;
             policy_cmd(&identity, &profile, json, cmd).await
         }
@@ -633,7 +641,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 "CHAN_ADMIN_IDENTITY_TOKEN",
                 "--identity-token",
             )?;
-            let profile = build_profile_client(cli.profile_url.as_deref(), profile_token)?;
+            let profile = build_profile_client(cli.profile_url.as_deref(), profile_token, &oidc)?;
             let identity = build_identity_client(cli.identity_url.as_deref(), identity_token)?;
             oauth_session_cmd(&identity, &profile, json, cmd).await
         }
@@ -650,7 +658,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 "CHAN_ADMIN_OPERATOR_TOKEN",
                 "--operator-token",
             )?;
-            let profile = build_profile_client(cli.profile_url.as_deref(), profile_token)?;
+            let profile = build_profile_client(cli.profile_url.as_deref(), profile_token, &oidc)?;
             let workspace = build_workspace_client(cli.workspace_url.as_deref(), operator_token)?;
             tenant_session_cmd(&workspace, &profile, json, cmd).await
         }
@@ -660,7 +668,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 "CHAN_ADMIN_PROFILE_TOKEN",
                 "--profile-token",
             )?;
-            let profile = build_profile_client(cli.profile_url.as_deref(), token)?;
+            let profile = build_profile_client(cli.profile_url.as_deref(), token, &oidc)?;
             audit_cmd(&profile, json, cmd).await
         }
         Cmd::Fleet { cmd } => {
@@ -688,7 +696,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 "CHAN_ADMIN_OPERATOR_TOKEN",
                 "--operator-token",
             )?;
-            let profile = build_profile_client(cli.profile_url.as_deref(), profile_token)?;
+            let profile = build_profile_client(cli.profile_url.as_deref(), profile_token, &oidc)?;
             let identity = build_identity_client(cli.identity_url.as_deref(), identity_token)?;
             let workspace = build_workspace_client(cli.workspace_url.as_deref(), operator_token)?;
             overview_cmd(&profile, &identity, &workspace, json, &since).await
@@ -706,12 +714,17 @@ fn required_token<'a>(
         .ok_or_else(|| anyhow!("{environment} not set; pass {flag} or export it"))
 }
 
-fn build_profile_client(url: Option<&str>, token: &str) -> anyhow::Result<AdminClient> {
+fn build_profile_client(
+    url: Option<&str>,
+    token: &str,
+    oidc: &OidcLookup,
+) -> anyhow::Result<AdminClient> {
     let url = url
         .map(|s| s.to_string())
         .unwrap_or_else(|| "http://127.0.0.1:7001".to_string());
     validate_admin_url("CHAN_ADMIN_PROFILE_URL", &url)?;
-    AdminClient::new(url, token.to_string()).context("build profile admin client")
+    let client = AdminClient::new(url, token.to_string()).context("build profile admin client")?;
+    Ok(client.with_oidc_lookup(oidc.clone()))
 }
 
 fn build_workspace_client(url: Option<&str>, token: &str) -> anyhow::Result<WorkspaceClient> {
@@ -1210,6 +1223,39 @@ struct AdminClient {
     base: url::Url,
     http: Client,
     token: String,
+    oidc: OidcLookup,
+}
+
+/// The prefix of an `<ident>` that names a user by their subject at the
+/// gateway's OpenID Connect issuer. A username is `[a-z0-9-]` only
+/// (`gateway_common::validators::valid_username`), so it never holds `:`.
+const OIDC_IDENT_PREFIX: &str = "oidc:";
+
+/// Where an `oidc:<sub>` ident is resolved: identity, which alone knows the
+/// configured issuer the stored subject is composed from. The URL and
+/// bearer are checked only when such an ident is given.
+#[derive(Clone, Default)]
+struct OidcLookup {
+    url: Option<String>,
+    token: Option<String>,
+}
+
+impl OidcLookup {
+    async fn resolve(&self, subject: &str) -> anyhow::Result<User> {
+        if subject.is_empty() {
+            return Err(ClientError::BadInput(
+                "oidc: takes the user's subject at the issuer, as in oidc:<sub>".into(),
+            )
+            .into());
+        }
+        let token = required_token(
+            self.token.as_deref(),
+            "CHAN_ADMIN_IDENTITY_TOKEN",
+            "--identity-token",
+        )?;
+        let identity = build_identity_client(self.url.as_deref(), token)?;
+        identity.user_by_oidc_subject(subject).await
+    }
 }
 
 #[derive(Debug)]
@@ -1240,7 +1286,17 @@ impl AdminClient {
             .connect_timeout(std::time::Duration::from_secs(2))
             .user_agent(concat!("chan-gateway-admin/", env!("CARGO_PKG_VERSION")))
             .build()?;
-        Ok(Self { base, http, token })
+        Ok(Self {
+            base,
+            http,
+            token,
+            oidc: OidcLookup::default(),
+        })
+    }
+
+    fn with_oidc_lookup(mut self, oidc: OidcLookup) -> Self {
+        self.oidc = oidc;
+        self
     }
 
     fn url(&self, path: &str) -> url::Url {
@@ -1256,11 +1312,16 @@ impl AdminClient {
             .header(header::AUTHORIZATION, format!("Bearer {}", self.token))
     }
 
-    /// Resolve `<ident>` by UUID, exact email, or exact username.
-    /// Email lookup scans substring-result pages and requires one exact match.
+    /// Resolve `<ident>` by UUID, `oidc:<sub>`, exact email, or exact
+    /// username. Email lookup scans substring-result pages and requires one
+    /// exact match. The `oidc:` prefix is read before the email rule, since
+    /// a subject may hold `@`.
     async fn resolve_user(&self, ident: &str) -> anyhow::Result<User> {
         if let Ok(id) = Uuid::parse_str(ident) {
             return self.get_user(id).await;
+        }
+        if let Some(subject) = ident.strip_prefix(OIDC_IDENT_PREFIX) {
+            return self.oidc.resolve(subject).await;
         }
         if ident.contains('@') {
             let mut hits = Vec::new();
@@ -1825,6 +1886,39 @@ impl IdentityClient {
         match response.status() {
             StatusCode::OK => Ok(response.json().await?),
             status => Err(upstream(status, response).await.into()),
+        }
+    }
+
+    /// The user linked to `subject` at the gateway's OpenID Connect issuer.
+    async fn user_by_oidc_subject(&self, subject: &str) -> anyhow::Result<User> {
+        let mut url = self.url("/admin/v1/users/by-oidc-subject");
+        url.query_pairs_mut().append_pair("sub", subject);
+        let res = self
+            .http
+            .get(url)
+            .header(header::AUTHORIZATION, format!("Bearer {}", self.token))
+            .send()
+            .await?;
+        match res.status() {
+            StatusCode::OK => Ok(res.json().await?),
+            // As with token minting, a disabled admin surface also answers
+            // 404; name both causes.
+            StatusCode::NOT_FOUND => Err(anyhow::Error::from(ClientError::NotFound).context(
+                "no user is linked to that OIDC subject, or the identity admin surface \
+                 is disabled (set IDENTITY_ADMIN_TOKEN on identity-service)",
+            )),
+            StatusCode::CONFLICT => Err(ClientError::BadInput(
+                "identity has no OpenID Connect issuer configured, so no user has an \
+                 oidc: subject"
+                    .into(),
+            )
+            .into()),
+            StatusCode::UNAUTHORIZED => Err(anyhow!(
+                "identity rejected the admin bearer; CHAN_ADMIN_IDENTITY_TOKEN must \
+                 match identity-service's IDENTITY_ADMIN_TOKEN"
+            )),
+            StatusCode::BAD_REQUEST => Err(ClientError::BadInput(read_body(res).await).into()),
+            s => Err(upstream(s, res).await.into()),
         }
     }
 
@@ -2872,6 +2966,158 @@ mod tests {
             .expect("report request completes");
         });
         (format!("http://{address}"), server)
+    }
+
+    /// Answers one request with `status` and a JSON `body`, and hands back
+    /// the request's head.
+    async fn capture_stub(
+        status: StatusCode,
+        body: &str,
+    ) -> (String, tokio::task::JoinHandle<String>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let response = format!(
+            "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let server = tokio::spawn(async move {
+            tokio::time::timeout(std::time::Duration::from_secs(5), async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    request.push(stream.read_u8().await.unwrap());
+                    assert!(request.len() < 8192);
+                }
+                stream.write_all(response.as_bytes()).await.unwrap();
+                String::from_utf8(request).unwrap()
+            })
+            .await
+            .expect("the lookup request completes")
+        });
+        (format!("http://{address}"), server)
+    }
+
+    /// A profile client whose `oidc:` lookups go to `identity_url`; its own
+    /// URL refuses connections, so a lookup that reached profile fails.
+    fn client_with_oidc_lookup(identity_url: Option<String>, token: Option<&str>) -> AdminClient {
+        let refused = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let profile_url = format!("http://{}", refused.local_addr().unwrap());
+        drop(refused);
+        AdminClient::new(profile_url, "profile-token".into())
+            .unwrap()
+            .with_oidc_lookup(OidcLookup {
+                url: identity_url,
+                token: token.map(str::to_owned),
+            })
+    }
+
+    const LOOKUP_USER: &str = r#"{"id":"6f9619ff-8b86-d011-b42d-00cf4fc964ff","email":"member@example.test","display_name":null,"username":"member","username_edits":0,"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z","blocked_at":null,"block_reason":null}"#;
+
+    #[tokio::test]
+    async fn an_oidc_ident_is_resolved_by_identity_with_the_subject_encoded() {
+        let (url, server) = capture_stub(StatusCode::OK, LOOKUP_USER).await;
+        let client = client_with_oidc_lookup(Some(url), Some("identity-token"));
+        // A subject may hold `@`, so the prefix is read before the email rule.
+        let user = client
+            .resolve_user("oidc:a b@c/d?e&f=g+h%i#j\u{e9}")
+            .await
+            .unwrap();
+        let request = server.await.unwrap();
+        assert_eq!(user.id.to_string(), "6f9619ff-8b86-d011-b42d-00cf4fc964ff");
+        assert!(
+            request.starts_with(
+                "GET /admin/v1/users/by-oidc-subject?sub=a+b%40c%2Fd%3Fe%26f%3Dg%2Bh%25i%23j%C3%A9 HTTP/1.1\r\n"
+            ),
+            "{request}"
+        );
+        assert!(
+            request
+                .to_ascii_lowercase()
+                .contains("authorization: bearer identity-token\r\n"),
+            "{request}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_oidc_ident_answers_not_found_and_not_configured_by_exit_code() {
+        for (status, body, exit_code, message) in [
+            (
+                StatusCode::NOT_FOUND,
+                r#"{"error":"not found"}"#,
+                EXIT_NOT_FOUND,
+                "no user is linked to that OIDC subject",
+            ),
+            (
+                StatusCode::CONFLICT,
+                r#"{"error":"no OpenID Connect issuer is configured"}"#,
+                EXIT_INPUT,
+                "identity has no OpenID Connect issuer configured",
+            ),
+            (
+                StatusCode::UNAUTHORIZED,
+                r#"{"error":"unauthorized"}"#,
+                1,
+                "CHAN_ADMIN_IDENTITY_TOKEN must match",
+            ),
+        ] {
+            let (url, server) = capture_stub(status, body).await;
+            let client = client_with_oidc_lookup(Some(url), Some("identity-token"));
+            let error = client.resolve_user("oidc:member-1").await.unwrap_err();
+            server.await.unwrap();
+            assert_eq!(exit_code_for(&error), exit_code, "{status}: {error:#}");
+            assert!(format!("{error:#}").contains(message), "{error:#}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_oidc_ident_needs_a_subject_and_the_identity_bearer() {
+        // Neither reaches a network: no URL is given.
+        let client = client_with_oidc_lookup(None, Some("identity-token"));
+        let error = client.resolve_user("oidc:").await.unwrap_err();
+        assert_eq!(exit_code_for(&error), EXIT_INPUT, "{error:#}");
+
+        let client = client_with_oidc_lookup(None, None);
+        let error = client.resolve_user("oidc:member-1").await.unwrap_err();
+        assert!(
+            error.to_string().contains("CHAN_ADMIN_IDENTITY_TOKEN"),
+            "{error}"
+        );
+        assert_eq!(exit_code_for(&error), 1);
+    }
+
+    #[tokio::test]
+    async fn user_get_takes_an_oidc_ident_with_the_identity_flags() {
+        let (url, server) = capture_stub(StatusCode::OK, LOOKUP_USER).await;
+        let mut cli = Cli::try_parse_from([
+            "chan-gateway-admin",
+            "--json",
+            "--profile-token",
+            "profile-secret",
+            "--identity-url",
+            &url,
+            "--identity-token",
+            "identity-secret",
+            "user",
+            "get",
+            "oidc:member-1",
+        ])
+        .unwrap();
+        // clap's `env` feature may have filled it from the shell.
+        cli.profile_url = Some("http://127.0.0.1:9".into());
+        run(cli).await.unwrap();
+        let request = server.await.unwrap();
+        assert!(
+            request.starts_with("GET /admin/v1/users/by-oidc-subject?sub=member-1 HTTP/1.1\r\n"),
+            "{request}"
+        );
+        assert!(
+            request
+                .to_ascii_lowercase()
+                .contains("authorization: bearer identity-secret\r\n"),
+            "{request}"
+        );
     }
 
     #[tokio::test]

@@ -229,7 +229,7 @@ chan-gateway-admin user unblock alice@example.com
 # Audit log for a user (login / logout / login_denied / blocked / ...)
 chan-gateway-admin user audit alice@example.com
 
-# Find a user (uuid, email substring, or exact username all work)
+# Find a user by uuid, oidc:<sub>, exact email or exact username, tried in that order
 chan-gateway-admin user get alice
 
 # List, with filters
