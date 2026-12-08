@@ -416,7 +416,8 @@ function changedLineRuns(a: readonly string[], b: readonly string[]): { fromA: n
 /// whole and a line the two texts hold alike is not sent again.
 ///
 /// An edit built this way is still the difference of two texts, so the
-/// session maps it under no other writer's update (`holdsTextBuiltEdit`).
+/// session maps it under another writer's update only where that update
+/// touches none of the lines it replaces (`touchesTextBuiltEdit`).
 ///
 /// A line goes with the newline after it, and a run that reaches the end of
 /// the text goes with the newline before each line, as the last line has
@@ -1784,18 +1785,47 @@ export class DocSession {
   /// Such an edit is the difference from the server's text to the editor's.
   /// It is not what the person typed: a difference of two texts cannot say
   /// which characters anyone typed, and one of whole lines says only which
-  /// lines differ. Mapped under another writer's update, it would put that
-  /// writer's change where the difference happened to cut, or send back a
-  /// line that writer had changed. So it is sent only on the text it was
-  /// built from: where another writer's update, or the stale answer that
-  /// names one, meets it before its own echo, the session holds the editor's
-  /// text and asks which text to keep, and sends nothing.
+  /// lines differ. Mapped under another writer's update to those lines, it
+  /// would put that writer's change where the difference happened to cut, or
+  /// send back a line that writer had changed. So where another writer's
+  /// update meets it before its own echo and touches the lines it replaces
+  /// (`touchesTextBuiltEdit`), the session holds the editor's text and asks
+  /// which text to keep, and sends nothing. An update that touches none of
+  /// them is taken as any update is, and the edit is sent again on the text
+  /// that holds it.
   private holdsTextBuiltEdit(): boolean {
     if (this.textBuilt === null || !this.view || !this.collabInstalled) return false;
     try {
       return getClientID(this.view.state) === this.textBuilt && sendableUpdates(this.view.state).length > 0;
     } catch {
       return false;
+    }
+  }
+
+  /// Whether `updates`, another writer's on the text the shadow held before
+  /// them, touch the edit the session built from two texts: one of them
+  /// changes a range that overlaps or abuts a run of lines that edit
+  /// replaces. The edit replaces whole lines and keeps whole lines, so an
+  /// update that changes text strictly inside lines it keeps commutes with
+  /// it: the two are the same two changes in either order, each to its own
+  /// lines, and collab's mapping of one under the other loses and doubles
+  /// nothing. An update at a replaced line, or at either end of a run, where
+  /// its text could belong on either side, is not one the page can place.
+  private touchesTextBuiltEdit(updates: readonly { changes: ChangeSet }[]): boolean {
+    try {
+      const [built] = sendableUpdates(this.view!.state);
+      if (!built || updates.length === 0) return true;
+      let theirs = updates[0]!.changes;
+      for (const u of updates.slice(1)) theirs = theirs.compose(u.changes);
+      let touches = false;
+      built.changes.iterChangedRanges((fromA, toA) => {
+        theirs.iterChangedRanges((from, to) => {
+          if (from <= toA && fromA <= to) touches = true;
+        });
+      });
+      return touches;
+    } catch {
+      return true;
     }
   }
 
@@ -2434,12 +2464,10 @@ export class DocSession {
         // The latch is set before the settle, so nothing the settle attaches
         // pushes, or attaches against a shadow the named version passes.
         this.staleLatch = this.shadowVersion < f.version ? f.version : null;
-        // The answer names another writer's update the shadow has not
-        // reached. An edit built from two texts is not sent again over it:
-        // the editor's text is held, and the settle below names the base
-        // that text descends from. An answer that names a version the shadow
-        // is at already is of a push from before the edit was built.
-        if (this.staleLatch !== null && this.holdsTextBuiltEdit()) this.holdLocalText("combine");
+        // An answer that names another writer's update the shadow has not
+        // reached says nothing of what that update changes. Nothing is sent
+        // until it is heard (the latch), and an edit built from two texts is
+        // judged against it then (`onUpdates`).
         this.clearPushInFlight("settled");
         this.maybePush();
         // No push is in flight from here: a held line said while one was is
@@ -3193,12 +3221,26 @@ export class DocSession {
     const judging = this.firstAttachBase !== null && !this.collabInstalled;
     if (judging) this.tryAttach();
     if (this.view && hadCollab && this.collabInstalled && !this.firstAttachChoice) {
-      if (parsed.length > 0 && parsed[0]!.clientID !== this.textBuilt && this.holdsTextBuiltEdit()) {
-        // Another writer's update before the echo of an edit built from two
-        // texts: the editor takes none of it, since taking it would map that
-        // edit under it. The shadow has moved, the tab goes on naming the
-        // text the edit was built from, and the person chooses.
-        this.holdLocalText("combine");
+      if (parsed.length > 0 && parsed[0]!.clientID !== this.textBuilt && this.holdsTextBuiltEdit() &&
+          this.touchesTextBuiltEdit(parsed)) {
+        // Another writer's update, before the echo of an edit built from two
+        // texts, to the lines that edit replaces: the editor takes none of
+        // it, since taking it would map the edit under it.
+        if (this.view.state.doc.toString() === this.shadowText.toString()) {
+          // The update made the server's text the editor's, as the tab's own
+          // write of that text over the files route does when it lands after
+          // the attach: the editor holds nothing of its own past it, so it
+          // attaches at the shadow with nothing to send and nothing asked.
+          this.tryAttach(null);
+        } else {
+          // The shadow has moved, the tab goes on naming the text the edit
+          // was built from, and the person chooses. That text is the shadow
+          // the editor had taken in: the push's own base, or a later one
+          // where updates that touched nothing of the edit came first. The
+          // push's answer names it as the base the text descends from.
+          if (this.batch && this.batch.remountBase === undefined) this.batch.remountBase = this.tabBase();
+          this.holdLocalText("combine");
+        }
       } else {
         try {
           // The ONLY writer of remote changes into the view. Own-clientID
