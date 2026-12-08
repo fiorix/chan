@@ -98,7 +98,7 @@ The Active table keeps to the 80-column table rule in [`.agents/writing-rules.md
 [latesave]: v0.139.0/a-classic-save-that-lands-after-a-tabs-first-attach-doubles-its-edit.md
 [closeask]: v0.139.0/a-native-hide-close-or-quit-does-not-ask-a-page-about-unconfirmed-edits.md
 [pathgate]: v0.139.0/a-link-rewrite-or-an-mcp-write-goes-around-a-live-session-and-a-conflict-answer-drops-the-other-side.md
-[oidc]: v0.139.0/the-gateway-signs-people-in-only-through-github-google-and-gitlab.md
+[oidc]: v0.138.0/the-gateway-signs-people-in-only-through-github-google-and-gitlab.md
 [drawlate]: v0.139.0/a-boards-push-applied-after-the-source-write-can-replace-its-text-or-bring-back-an-element-it-deleted.md
 [wgmacwait]: done/a-wireguard-resolution-test-times-out-on-the-macos-runner-at-a-tagged-release.md
 [clipin]: done/the-desktop-makefile-runs-any-installed-tauri-cli-without-checking-its-version.md
