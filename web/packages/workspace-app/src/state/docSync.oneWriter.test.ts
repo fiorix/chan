@@ -10310,6 +10310,13 @@ describe("text typed while a Reload's request to the resolve route is on its way
     for (let i = 0; i < 10 && arrive === undefined; i++) await micro();
     return { arrive: arrive!, reloading };
   }
+  /// The server reads every frame the page has sent it so far, which is
+  /// before the Reload's request reaches it, and each socket hears the
+  /// answers.
+  async function readBeforeTheReload(authority: Authority, sent: Socket, ...others: Socket[]) {
+    while (sent.outbound.length) authority.process(sent);
+    for (const socket of [sent, ...others]) await socket.drain();
+  }
 
   // The server discards what its session holds unwritten when the Reload
   // reaches it. Text typed after the Reload was asked for is not what the
@@ -10319,6 +10326,7 @@ describe("text typed while a Reload's request to the resolve route is on its way
     const { arrive, reloading } = await reloadOnItsWay(f);
     append(f.view, "Z"); await micro();
     const out = { pushes: f.socket.pushes().length, editor: text(f.view) };
+    await readBeforeTheReload(f.authority, f.socket, f.observerSocket);
     arrive();
     await reloading;
     await f.authority.settle();
@@ -10355,6 +10363,94 @@ describe("text typed while a Reload's request to the resolve route is on its way
     await micro();
 
     expect({ out, pushes: f.socket.pushes().length, editor: text(f.view) }).toEqual({ out: 0, pushes: 1, editor: "helloZ" });
+  });
+
+  // The server's Reload acts on the document at the path it names, whichever
+  // tab asked for it: a second tab of the file sends into that document too.
+  test("Z typed in a second tab of the file while the request is out is held as well, and that tab keeps it", async () => {
+    const f = await setup();
+    const { arrive, reloading } = await reloadOnItsWay(f);
+    append(f.observer, "Z"); await micro();
+    const out = { pushes: f.observerSocket.pushes().length, editor: text(f.observer) };
+    await readBeforeTheReload(f.authority, f.observerSocket, f.socket);
+    arrive();
+    await reloading;
+    await f.authority.settle();
+
+    expect({ out, pushes: f.observerSocket.pushes().length, editor: text(f.observer), tab: readTab("observer")!.content,
+      server: f.authority.text.toString() }).toEqual({
+      out: { pushes: 0, editor: "helloZ" }, pushes: 1, editor: "helloZ", tab: "helloZ", server: "helloZ",
+    });
+  });
+
+  // A rename releases the tab's session, and the one that takes the tab once
+  // it is back at the path is another object: the request names the path, so
+  // that session holds what is typed too.
+  test("Z typed after the tab was renamed away and back while the request is out is held by the session that takes it there", async () => {
+    const f = await setup();
+    const { arrive, reloading } = await reloadOnItsWay(f);
+    for (const view of [f.view, f.observer]) { view.destroy(); editors.splice(editors.indexOf(view), 1); }
+    rekeyTabsForRename("notes/a.md", "notes/b.md");
+    rekeyTabsForRename("notes/b.md", "notes/a.md");
+    const tab = writer();
+    const session = acquireDocSession(tab)!;
+    const socket = last();
+    const view = mount(tab, session);
+    await micro();
+    f.authority.attach(socket); await socket.drain();
+    append(view, "Z"); await micro();
+    const out = { path: tab.path, state: tab.doc?.state, pushes: socket.pushes().length, editor: text(view) };
+    await readBeforeTheReload(f.authority, socket);
+    arrive();
+    await reloading;
+    await f.authority.settle();
+
+    expect({ out, pushes: socket.pushes().length, editor: text(view), tab: writer().content, server: f.authority.text.toString() }).toEqual({
+      out: { path: "notes/a.md", state: "attached", pushes: 0, editor: "helloZ" }, pushes: 1, editor: "helloZ", tab: "helloZ", server: "helloZ",
+    });
+  });
+
+  // A guard: a Reload out for one file holds nothing of another file's tab.
+  test("Z typed in a tab renamed to another path while the request is out is sent at once", async () => {
+    const f = await setup();
+    const { arrive, reloading } = await reloadOnItsWay(f);
+    for (const view of [f.view, f.observer]) { view.destroy(); editors.splice(editors.indexOf(view), 1); }
+    rekeyTabsForRename("notes/a.md", "notes/b.md");
+    const tab = writer();
+    const authority = new Authority("hello");
+    server = authority;
+    const session = acquireDocSession(tab)!;
+    const socket = last();
+    const view = mount(tab, session);
+    await micro();
+    authority.attach(socket); await socket.drain();
+    append(view, "Z"); await micro();
+    const out = { path: tab.path, pushes: socket.pushes().length };
+    arrive();
+    await reloading;
+
+    expect(out).toEqual({ path: "notes/b.md", pushes: 1 });
+  });
+
+  // The hold ends for the path the request named, wherever the tab that
+  // asked is by then: a session that takes a tab at that path later sends.
+  test("once the answer is in, a session at the path sends at once, though the tab that asked had left the path when it came", async () => {
+    const f = await setup();
+    const { arrive, reloading } = await reloadOnItsWay(f);
+    for (const view of [f.view, f.observer]) { view.destroy(); editors.splice(editors.indexOf(view), 1); }
+    rekeyTabsForRename("notes/a.md", "notes/b.md");
+    arrive();
+    await reloading;
+    rekeyTabsForRename("notes/b.md", "notes/a.md");
+    const tab = writer();
+    const session = acquireDocSession(tab)!;
+    const socket = last();
+    const view = mount(tab, session);
+    await micro();
+    f.authority.attach(socket); await socket.drain();
+    append(view, "Z"); await micro();
+
+    expect({ path: tab.path, state: tab.doc?.state, pushes: socket.pushes().length }).toEqual({ path: "notes/a.md", state: "attached", pushes: 1 });
   });
 });
 

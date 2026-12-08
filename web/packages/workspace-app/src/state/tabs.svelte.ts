@@ -7482,10 +7482,10 @@ export type LiveSessionKind = {
   /// `leavingPath` says a rename is taking the tab from the path the
   /// session holds.
   release: (tabId: string, immediate: boolean, leavingPath?: boolean) => void;
-  /// A Reload's request to the resolve route for `tabId` is out (`out`), or
-  /// its answer has been dealt with. A kind that sends edits holds them
-  /// meanwhile.
-  reloading?: (tabId: string, out: boolean) => void;
+  /// A Reload's request to the resolve route for `path` is out (`out`), or
+  /// its answer has been dealt with. A kind that sends edits holds those of
+  /// every session it has at that path meanwhile.
+  reloading?: (path: string, out: boolean) => void;
   /// Does `tabId`'s session hold the tab's classic save? A document
   /// session answers true in every state until it has stopped for good,
   /// whatever its socket's state: it is the tab's one writer, and a write
@@ -7531,7 +7531,7 @@ const docSavePausedQueries: ((tabId: string) => boolean)[] = [];
 const docUnflushedQueries: ((tabId: string) => boolean)[] = [];
 const docFallbackSavedHooks: ((tabId: string) => void)[] = [];
 const docTookDiskHooks: ((tabId: string) => void)[] = [];
-const docReloadingHooks: ((tabId: string, out: boolean) => void)[] = [];
+const docReloadingHooks: ((path: string, out: boolean) => void)[] = [];
 const docResolutionHooks: ((tabId: string, answer: ResolvedText, took: ResolutionTook) => boolean)[] = [];
 const docFirstAttachChoices: ((tabId: string, action: "reload" | "overwrite") => boolean)[] = [];
 
@@ -10726,15 +10726,19 @@ function sessionReloads(t: FileTab): boolean {
   return isDocAttached(t) || t.diskConflicted === true || docSavePausedQueries.some((q) => q(t.id));
 }
 
-/// Tell a tab's live session that a Reload's request to the resolve route is
-/// out, or dealt with. The server discards what its session holds unwritten
-/// when that request reaches it, which can be after frames the page sent
-/// later: text typed since the Reload was asked for is not what the person
-/// gave up, so the session sends none of it until the answer is in and
-/// adopted or set aside. The classic conflict dialog's Reload has no such
-/// session to tell: a session that takes the tab dismisses that dialog.
-function reloadIsOut(tabId: string, out: boolean): void {
-  for (const hook of docReloadingHooks) hook(tabId, out);
+/// Tell the live sessions that a Reload's request to the resolve route for
+/// `path` is out, or dealt with. The server discards what its session at that
+/// path holds unwritten when the request reaches it, which can be after
+/// frames the page sent later: text typed since the Reload was asked for is
+/// not what the person gave up, so no session of this page at that path
+/// sends any of it until the answer is in and adopted or set aside. The
+/// request names the path, not the tab that asked: a second tab of the file
+/// sends into the same document, and so does the session that takes the tab
+/// once a rename has brought it back to the path. The classic conflict
+/// dialog's Reload has no such session to tell: a session that takes the tab
+/// dismisses that dialog.
+function reloadIsOut(path: string, out: boolean): void {
+  for (const hook of docReloadingHooks) hook(path, out);
 }
 
 /// The Reload itself, the person having chosen the file's text: through the
@@ -10743,7 +10747,7 @@ async function takeDiskText(t: FileTab): Promise<void> {
   if (sessionReloads(t)) {
     const path = t.path;
     const over = t.content;
-    reloadIsOut(t.id, true);
+    reloadIsOut(path, true);
     try {
       const response = await api.resolveSessionConflict(path, "reload");
       const live = liveFileTabById(t.id);
@@ -10762,7 +10766,7 @@ async function takeDiskText(t: FileTab): Promise<void> {
       await loadWhereNoSessionResolved(t.id, path, over);
       return;
     } finally {
-      reloadIsOut(t.id, false);
+      reloadIsOut(path, false);
     }
   }
   await loadTabContent(t.id, t.path);

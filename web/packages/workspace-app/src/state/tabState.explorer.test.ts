@@ -1542,6 +1542,9 @@ const SCHEDULES: Record<string, readonly string[]> = {
     "dial peer wsAll reload slow yes type",
     "dial wsAll slow reload type srvRead wsAll srvHttp http wsAll",
     "dial wsAll slow reload type srvHttp http wsAll srvRead wsAll",
+    // The tab renamed away and back while the request is out: the session
+    // that takes it at the path again is another object.
+    "type reload slow yes rename http rename typeInLine http",
   ],
   "a request the server judges after what came while it was on its way": [
     "slow reload extEdit srvHttp http",
