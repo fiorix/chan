@@ -13,9 +13,10 @@
 # syntax-checks what it renders. Asset names must match
 # web/packages/marketing/scripts/release-assets.mjs.
 #
-# GITHUB_REPOSITORY (owner/name, default hexcroft/chan) names the repository
-# whose release assets the definitions download. Actions sets it to the
-# repository running the release. HOMEBREW_TAP_OWNER (default fiorix) owns
+# GITHUB_REPOSITORY (owner/name) names the repository whose release assets
+# the definitions download. Actions sets it to the repository running the
+# release; a local run defaults to fiorix/chan, which GitHub redirects to
+# hexcroft/chan once the repository has moved. HOMEBREW_TAP_OWNER (default fiorix) owns
 # the tap the definitions are published to, <owner>/homebrew-tap, and names
 # it in their caveats.
 
@@ -60,7 +61,7 @@ command -v ruby >/dev/null 2>&1 || {
     exit 1
 }
 [ -f "$tpl" ] || { echo "error: no template at $tpl" >&2; exit 1; }
-github_repo="${GITHUB_REPOSITORY:-hexcroft/chan}"
+github_repo="${GITHUB_REPOSITORY:-fiorix/chan}"
 [[ "$github_repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || {
     echo "error: GITHUB_REPOSITORY must be owner/name, got '$github_repo'" >&2
     exit 1

@@ -111,7 +111,8 @@ generate-release-metadata.mjs. The script downloads asset bytes to compute
 SHA256 values (unless the GitHub API already reports a "sha256:<hex>" digest
 for the asset) and reads updater signature assets for signed platform entries.
 The releases are read from --repo, else from GITHUB_REPOSITORY (set by
-GitHub Actions), else from the repository named in scripts/repo.mjs.
+GitHub Actions), else from fiorix/chan, the local fallback in
+scripts/repo.mjs, which GitHub redirects once the repository has moved.
 
 With --latest-count N the output is an array of manifests, newest first: the
 requested tag (or the latest GA release) plus its GA predecessors, so /dl

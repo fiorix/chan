@@ -12,10 +12,11 @@
 # release URL, and the copy is placed beside it, where makepkg uses it instead
 # of downloading. Without it the published asset is hashed.
 #
-# GITHUB_REPOSITORY (owner/name, default hexcroft/chan) names the repository
-# whose archive and release assets the recipe sources. Actions sets it to the
-# repository running the release, so a recipe always points at the releases it
-# was built from.
+# GITHUB_REPOSITORY (owner/name) names the repository whose archive and
+# release assets the recipe sources. Actions sets it to the repository running
+# the release, so a recipe always points at the releases it was built from. A
+# local run defaults to fiorix/chan, which GitHub redirects to hexcroft/chan
+# once the repository has moved.
 
 set -euo pipefail
 
@@ -42,7 +43,7 @@ fi
     echo "error: pkgrel must be a positive integer, got '$pkgrel'" >&2
     exit 1
 }
-github_repo="${GITHUB_REPOSITORY:-hexcroft/chan}"
+github_repo="${GITHUB_REPOSITORY:-fiorix/chan}"
 [[ "$github_repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || {
     echo "error: GITHUB_REPOSITORY must be owner/name, got '$github_repo'" >&2
     exit 1

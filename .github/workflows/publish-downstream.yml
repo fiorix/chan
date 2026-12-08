@@ -493,7 +493,7 @@ jobs:
         if: env.SKIP_PPA != '1' && env.PUBLISH == 'true'
         run: |
           packaging/distros/debian/upload.sh
-          echo "After the binary builds finish, run for both packages on each series: packaging/distros/debian/lp-builds.sh <source-name> <full-debian-version> <series>"
+          echo "After the binary builds finish, run for both packages on each series: PPA=$PPA packaging/distros/debian/lp-builds.sh <source-name> <full-debian-version> <series>"
 
       # The report names only what the steps observed: a dry run that claims
       # work it did not do is worse than no dry run, and so is one that blames
@@ -845,10 +845,16 @@ jobs:
           url="$(sed -n 's/^[[:space:]]*source = //p' /tmp/generated/.SRCINFO)"
           pinned="$(sed -n 's/^[[:space:]]*sha256sums = //p' /tmp/generated/.SRCINFO)"
           asset="$(basename "$url")"
-          if [ "$url" != "https://github.com/$GITHUB_REPOSITORY/releases/download/$RELEASE_TAG/$asset" ]; then
-            echo "::error::the recipe sources $url, not an asset of $RELEASE_TAG"
-            exit 1
-          fi
+          # A tag cut before the move to hexcroft/chan renders fiorix/chan,
+          # the same repository under the name GitHub redirects from.
+          case "$url" in
+            "https://github.com/$GITHUB_REPOSITORY/releases/download/$RELEASE_TAG/$asset" | \
+            "https://github.com/fiorix/chan/releases/download/$RELEASE_TAG/$asset") ;;
+            *)
+              echo "::error::the recipe sources $url, not an asset of $RELEASE_TAG"
+              exit 1
+              ;;
+          esac
           if [ ! -f "/tmp/asset/$asset" ]; then
             echo "::error::aur-bin-validate retained no $asset"
             exit 1
