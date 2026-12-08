@@ -234,8 +234,9 @@ describe("every read that carries the version carries the id to the tab", () => 
     conflictDialog.tabId = "file-1";
     conflictDialog.path = "notes/a.md";
     conflictDialog.diskConflicted = true;
-    // A read named the disk side the conflict holds.
+    // A read named the disk side the conflict holds, its time and its name.
     conflictDialog.diskMtimeNs = "200";
+    conflictDialog.diskSide = "side@200";
     vi.spyOn(api, "resolveSessionConflict").mockResolvedValue({ ...meta(OTHER), content: "resolved" });
 
     await (action === "reload" ? reloadConflictedTab() : overwriteConflictedTab());

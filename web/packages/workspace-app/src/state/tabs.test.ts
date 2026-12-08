@@ -4302,12 +4302,14 @@ describe("autosave", () => {
       writable: true,
     });
     const write = vi.spyOn(api, "write");
-    // A read named the disk side the conflict holds, which the request names.
+    // A read named the disk side the conflict holds, its time and its name,
+    // which the request names.
     conflictDialog.diskMtimeNs = "250";
+    conflictDialog.diskSide = "side@250";
 
     await overwriteConflictedTab();
 
-    expect(resolve).toHaveBeenCalledWith(tab.path, "overwrite", { version: 7, epoch: "object-7", diskMtimeNs: "250" });
+    expect(resolve).toHaveBeenCalledWith(tab.path, "overwrite", { version: 7, epoch: "object-7", diskMtimeNs: "250", diskSide: "side@250" });
     expect(write).not.toHaveBeenCalled();
     const resolved = activePane().tabs[0] as FileTab;
     expect(resolved.saved).toBe("authority\n");
