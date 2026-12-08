@@ -1172,6 +1172,7 @@ impl SceneSession {
             authority_version: st.version,
             epoch: None,
             disk_conflicted: st.session_state.conflict_disk_mtime_ns().is_some(),
+            conflict_mtime_ns: st.session_state.conflict_disk_mtime_ns(),
         }
     }
 
@@ -1621,7 +1622,9 @@ impl SceneSession {
     /// failed write met a newer conflict or the file's removal, which the
     /// session then holds instead. While `editors` is frozen the session
     /// takes nothing, and so it does where it is no longer at the version
-    /// the person chose over (`chosen`, [`Resolution::Stale`]).
+    /// the person chose over, or, where the request names the disk side it
+    /// was shown, its file is not that one any more (`chosen`,
+    /// [`Resolution::Stale`]).
     pub(crate) async fn overwrite_conflict(
         self: &Arc<Self>,
         workspace: &Arc<Workspace>,
@@ -1630,6 +1633,9 @@ impl SceneSession {
         chosen: &ChosenOver,
     ) -> Resolution {
         let io = self.lock_io().await;
+        // Under the io lock, which every reconcile takes, so the conflict
+        // takes no other disk side between the look and the write.
+        let disk_shown = chosen.shows_the_disk_at(workspace, &self.path).await;
         let (conflict, flushed_mtime_ns, flushed_size, verbatim) = {
             let mut st = self.lock_state();
             if editors.held() {
@@ -1639,7 +1645,7 @@ impl SceneSession {
             if self.closed.load(Ordering::SeqCst) {
                 return Resolution::Closed;
             }
-            if chosen.passed_by(st.version, None) {
+            if chosen.passed_by(st.version, None) || !disk_shown {
                 return Resolution::Stale;
             }
             if !matches!(st.session_state, SessionState::Conflicted(_)) {

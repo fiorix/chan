@@ -360,12 +360,17 @@ pub(crate) enum Resolution {
 /// version and, for a document, the id of the session object that counts it.
 /// A resolution takes its side only while the session holds that version of
 /// that object, so it never discards or writes over text that reached the
-/// session after the choice. A field the request leaves out is not compared,
-/// so a request that names neither is judged as before.
+/// session after the choice. An overwrite also takes it only while the file
+/// is the one its conflict showed, so it never writes over another program's
+/// change to the file made since. A field the request leaves out is not
+/// compared, so a request that names none is judged as before.
 #[derive(Clone, Debug)]
 pub(crate) struct ChosenOver {
     pub(crate) version: Option<u64>,
     pub(crate) epoch: Option<String>,
+    /// The disk side of the conflict the person was shown: the file's time
+    /// as the conflict named it, or `Some(None)` for a file that was gone.
+    pub(crate) disk_mtime_ns: Option<Option<i64>>,
 }
 
 impl ChosenOver {
@@ -375,6 +380,7 @@ impl ChosenOver {
     pub(crate) const UNNAMED: Self = Self {
         version: None,
         epoch: None,
+        disk_mtime_ns: None,
     };
 
     /// Whether a session at `version`, of the object `epoch` where it names
@@ -386,6 +392,41 @@ impl ChosenOver {
             (Some(named), Some(own)) if named != own
         );
         other_object || self.version.is_some_and(|named| named != version)
+    }
+
+    /// Whether the file at `path` is the one this choice was made over: a
+    /// file at the time the choice names, or no file where it names a gone
+    /// one. Another program's write, removal or creation of the file since
+    /// makes it another, and so does a disk that cannot be looked at. A
+    /// choice that names no disk side looks at nothing and is not compared.
+    ///
+    /// The caller looks under the session's io lock, which every reconcile
+    /// takes. The write that follows compares the file's time with the
+    /// conflict's token, so a change after the look that moves the file's
+    /// time fails it; like that compare, the look cannot see a change that
+    /// leaves the file's time as it was.
+    pub(crate) async fn shows_the_disk_at(
+        &self,
+        workspace: &std::sync::Arc<chan_workspace::Workspace>,
+        path: &str,
+    ) -> bool {
+        let Some(named) = self.disk_mtime_ns else {
+            return true;
+        };
+        let (workspace, path) = (std::sync::Arc::clone(workspace), path.to_string());
+        let now = tokio::task::spawn_blocking(move || match workspace.stat(&path) {
+            Ok(stat) => Some(stat.mtime_ns),
+            // `try_exists`, as the reconciler reads absence: an error is not
+            // a gone file.
+            Err(_) => match workspace.try_exists(&path) {
+                Ok(false) => Some(None),
+                _ => None,
+            },
+        })
+        .await
+        .ok()
+        .flatten();
+        now == Some(named)
     }
 }
 
@@ -475,6 +516,9 @@ pub(crate) struct HttpReadView {
     /// As [`HttpWriteView::epoch`].
     pub(crate) epoch: Option<String>,
     pub(crate) disk_conflicted: bool,
+    /// The disk side of the conflict the session holds, as
+    /// [`HttpWriteView::conflict_mtime_ns`]: `None` while it holds none.
+    pub(crate) conflict_mtime_ns: Option<Option<i64>>,
 }
 
 impl SessionState {

@@ -309,6 +309,12 @@ pub(crate) struct FileResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) authority_epoch: Option<String>,
     pub(crate) disk_conflicted: bool,
+    /// While `disk_conflicted`, the disk side of the session's conflict: the
+    /// file's time as a decimal string, or null where that side is a gone
+    /// file. Absent otherwise. An overwrite names it back as
+    /// `disk_mtime_ns`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) conflict_disk_mtime_ns: Option<Option<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) path_class: Option<chan_workspace::PathClass>,
     /// Filesystem-level writability. False when the path lacks the
@@ -338,6 +344,9 @@ pub(crate) enum FileStreamEvent<'a> {
         #[serde(skip_serializing_if = "Option::is_none")]
         authority_epoch: Option<&'a str>,
         disk_conflicted: bool,
+        /// As [`FileResponse::conflict_disk_mtime_ns`].
+        #[serde(skip_serializing_if = "Option::is_none")]
+        conflict_disk_mtime_ns: Option<Option<String>>,
         #[serde(skip_serializing_if = "Option::is_none")]
         path_class: Option<chan_workspace::PathClass>,
         writable: bool,
@@ -492,6 +501,7 @@ where
                     authority_version: None,
                     authority_epoch: None,
                     disk_conflicted: false,
+                    conflict_disk_mtime_ns: None,
                     path_class: path_class_for_wire(workspace, path),
                     writable: workspace_path_writable(workspace, path),
                     max_editable_bytes: chan_workspace::TEXT_WRITE_LIMIT,
@@ -545,6 +555,7 @@ where
                     authority_version: None,
                     authority_epoch: None,
                     disk_conflicted: false,
+                    conflict_disk_mtime_ns: None,
                     path_class: None,
                     writable: files.ensure_writable(path, pin.id()).is_ok(),
                     max_editable_bytes: chan_workspace::TEXT_WRITE_LIMIT,
@@ -1673,6 +1684,7 @@ async fn disk_read_response(
             authority_version: None,
             authority_epoch: None,
             disk_conflicted: false,
+            conflict_disk_mtime_ns: None,
             writable,
             max_editable_bytes: chan_workspace::TEXT_WRITE_LIMIT,
         })
@@ -1767,6 +1779,7 @@ async fn read_draft_file(
                 authority_version: None,
                 authority_epoch: None,
                 disk_conflicted: false,
+                conflict_disk_mtime_ns: None,
                 writable,
                 max_editable_bytes: chan_workspace::TEXT_WRITE_LIMIT,
             })
@@ -1847,6 +1860,23 @@ pub struct ConflictResolutionBody {
     /// names no object and compares none.
     #[serde(default)]
     authority_epoch: Option<String>,
+    /// The disk side of the conflict the person was shown, for an overwrite:
+    /// the file's time as the conflict named it, a decimal string, or null
+    /// for a file that was gone. An overwrite whose file another program
+    /// wrote, removed or created since takes nothing; a body that leaves the
+    /// field out is not compared. A reload does not read it.
+    #[serde(default, deserialize_with = "absent_null_or_value")]
+    disk_mtime_ns: Option<Option<String>>,
+}
+
+/// A body field that is absent (`None`, by `serde(default)`), null
+/// (`Some(None)`) or a value.
+fn absent_null_or_value<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
 }
 
 /// Resolve retained disk divergence explicitly. Ordinary PUT remains
@@ -1857,14 +1887,30 @@ pub struct ConflictResolutionBody {
 /// version, or a document's object, the session no longer holds is refused
 /// with 409 `stale_resolution` and takes nothing, so a reload never discards,
 /// and an overwrite never writes, text that reached the session after the
-/// choice. One that names neither is judged without them.
+/// choice. An overwrite that names the disk side its conflict showed is
+/// refused alike, writing nothing, where another program wrote, removed or
+/// created the file since. A field the body leaves out is not compared.
 pub async fn api_resolve_session_conflict(
     State(state): State<Arc<AppState>>,
     Json(body): Json<ConflictResolutionBody>,
 ) -> Response {
+    let disk_mtime_ns = match &body.disk_mtime_ns {
+        None => None,
+        Some(None) => Some(None),
+        Some(Some(named)) => match named.trim().parse::<i64>() {
+            Ok(ns) => Some(Some(ns)),
+            Err(_) => {
+                return err(
+                    StatusCode::BAD_REQUEST,
+                    "disk_mtime_ns must be a decimal nanosecond timestamp or null".into(),
+                )
+            }
+        },
+    };
     let chosen = ChosenOver {
         version: body.authority_version,
         epoch: body.authority_epoch.clone(),
+        disk_mtime_ns,
     };
     // Ahead of both registries: they are keyed by a bare path, and a
     // draft's path can spell a user file's.
@@ -2036,9 +2082,12 @@ async fn read_via_session(
         authority_version,
         epoch,
         disk_conflicted,
+        conflict_mtime_ns,
     } = view;
     let mtime = token.map(|ns| ns / 1_000_000_000);
     let mtime_ns = token.map(|ns| ns.to_string());
+    let conflict_disk_mtime_ns =
+        conflict_mtime_ns.map(|disk_side| disk_side.map(|ns| ns.to_string()));
     if query_flag(&query.download) {
         let mut response = (
             [
@@ -2095,6 +2144,7 @@ async fn read_via_session(
                 authority_version: Some(authority_version),
                 authority_epoch: epoch.as_deref(),
                 disk_conflicted,
+                conflict_disk_mtime_ns: conflict_disk_mtime_ns.clone(),
                 path_class,
                 writable,
                 max_editable_bytes: chan_workspace::TEXT_WRITE_LIMIT,
@@ -2123,6 +2173,7 @@ async fn read_via_session(
         authority_version: Some(authority_version),
         authority_epoch: epoch,
         disk_conflicted,
+        conflict_disk_mtime_ns,
         writable,
         max_editable_bytes: chan_workspace::TEXT_WRITE_LIMIT,
     })
@@ -9310,6 +9361,7 @@ mod tests {
             authority_version: None,
             authority_epoch: None,
             disk_conflicted: false,
+            conflict_disk_mtime_ns: None,
             path_class: Some(chan_workspace::PathClass {
                 kind: chan_workspace::PathKind::RegularFile,
                 permission: chan_workspace::PathPermission::ReadWrite,
@@ -12799,6 +12851,405 @@ mod scene_divert_tests {
                 "a {action} that names the version the session holds and no object"
             );
         }
+    }
+
+    /// A resolve request with the body given.
+    async fn resolve_with(
+        state: &std::sync::Arc<crate::state::AppState>,
+        body: Value,
+    ) -> axum::response::Response {
+        crate::router(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/session-conflicts/resolve")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    }
+
+    /// What a read of `path` names of its session's conflict with the disk,
+    /// as the page is told it: absent (`None`) where it names nothing.
+    async fn read_names_conflict_disk(
+        state: &std::sync::Arc<crate::state::AppState>,
+        path: &str,
+    ) -> Option<Value> {
+        let (status, read) = http(state, "GET", &format!("/api/fs/{path}"), "").await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "fixture: the read of {path}: {read}"
+        );
+        read.get("conflict_disk_mtime_ns").cloned()
+    }
+
+    /// Move the file time of `path` a second on, so a write within one tick
+    /// of the last still gives the file another time.
+    fn advance_mtime(root: &std::path::Path, path: &str) {
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(root.join(path))
+            .unwrap();
+        let later =
+            file.metadata().unwrap().modified().unwrap() + std::time::Duration::from_secs(1);
+        file.set_times(std::fs::FileTimes::new().set_modified(later))
+            .unwrap();
+    }
+
+    /// The watcher reports a change of each of `paths` on disk, and the
+    /// change holds past the corroboration window: each session at one of
+    /// them reconciles it as the watcher's loop and the flusher's tick do.
+    async fn watcher_reports(state: &std::sync::Arc<crate::state::AppState>, paths: &[&str]) {
+        let workspace = state.try_workspace().unwrap();
+        for path in paths {
+            let event = || {
+                WatchEvent::file(
+                    WatchKind::Modified,
+                    *path,
+                    chan_workspace::WorkspaceGeneration::default(),
+                )
+            };
+            state
+                .doc_sessions
+                .reconcile_event(&workspace, event())
+                .await;
+            state
+                .scene_sessions
+                .reconcile_event(&workspace, event())
+                .await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        state.doc_sessions.reconcile_pending(&workspace).await;
+        state.scene_sessions.reconcile_pending(&workspace).await;
+    }
+
+    /// A document session and a drawing session, each holding text its file
+    /// lacks, whose files another program removed: each is in a conflict
+    /// over its file's removal, which names no file time.
+    async fn conflicted_over_removal(
+        state: &std::sync::Arc<crate::state::AppState>,
+        root: &std::path::Path,
+    ) -> (
+        crate::doc_sessions::DocAttachHandle,
+        crate::scene_sessions::SceneAttachHandle,
+    ) {
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("n.md", "one\n").unwrap();
+        workspace
+            .write_text("b.excalidraw", &scene_body(json!([elem("x", 1, 1, "a1")])))
+            .unwrap();
+        let mut doc = state
+            .doc_sessions
+            .attach(&workspace, "n.md", "win-1", None)
+            .await
+            .unwrap();
+        let _ = doc.take_frames();
+        let mut canvas = state
+            .scene_sessions
+            .attach(&workspace, "b.excalidraw", "win-1")
+            .await
+            .unwrap();
+        let _ = canvas.take_frames();
+        doc.session().apply_replace("$test", "mine\n").unwrap();
+        canvas
+            .push(vec![elem("x", 2, 2, "a1")], None, None)
+            .unwrap();
+        std::fs::remove_file(root.join("n.md")).unwrap();
+        std::fs::remove_file(root.join("b.excalidraw")).unwrap();
+        watcher_reports(state, &["n.md", "b.excalidraw"]).await;
+        assert_eq!(
+            (
+                doc.session().http_write_view().conflict_mtime_ns,
+                canvas.session().http_write_view().conflict_mtime_ns,
+            ),
+            (Some(None), Some(None)),
+            "fixture: both sessions are in a conflict over their file's removal"
+        );
+        (doc, canvas)
+    }
+
+    /// The conflict's disk side as the page names it back: the file time as
+    /// a decimal string, or null for a file that was gone.
+    fn as_wire(token: Option<i64>) -> Value {
+        token.map_or(Value::Null, |ns| json!(ns.to_string()))
+    }
+
+    /// An overwrite that names the session's version the person was shown and
+    /// the disk side its conflict showed.
+    fn overwrite_over(path: &str, version: u64, disk: Value) -> Value {
+        json!({
+            "path": path,
+            "action": "overwrite",
+            "authority_version": version,
+            "disk_mtime_ns": disk,
+        })
+    }
+
+    /// An Overwrite decides only over the disk it was shown. One that names
+    /// the file time the session's conflict showed, or null where it showed
+    /// a gone file, is refused with 409 `stale_resolution` and writes nothing
+    /// once another program wrote the file, removed it or created it since:
+    /// the file keeps that program's change, and the session its text, still
+    /// in conflict. A document's conflict takes the change in, so a read
+    /// names its disk side as it is now, and an Overwrite naming that lands.
+    /// A drawing's conflict keeps the disk side it first held, which a read
+    /// names. Documents and drawings alike, but for that.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_overwrite_over_a_file_another_program_changed_since_takes_nothing() {
+        let theirs_board = scene_body(json!([elem("z", 1, 1, "a1")]));
+        let mut outcomes = Vec::new();
+        let mut expected = Vec::new();
+        for change in ["wrote", "removed", "created"] {
+            let (_cfg, root, state) = divert_app();
+            let workspace = state.try_workspace().unwrap();
+            let (doc, canvas) = if change == "created" {
+                conflicted_over_removal(&state, root.path()).await
+            } else {
+                conflicted_note_and_board(&state).await
+            };
+            let conflict_tokens = || {
+                (
+                    doc.session().http_write_view().conflict_mtime_ns,
+                    canvas.session().http_write_view().conflict_mtime_ns,
+                )
+            };
+            let (Some(doc_shown), Some(board_shown)) = conflict_tokens() else {
+                panic!("fixture: both sessions are in conflict");
+            };
+            let read_shown = (
+                read_names_conflict_disk(&state, "n.md").await,
+                read_names_conflict_disk(&state, "b.excalidraw").await,
+            );
+
+            match change {
+                "wrote" => {
+                    workspace.write_text("n.md", "later\n").unwrap();
+                    workspace.write_text("b.excalidraw", &theirs_board).unwrap();
+                }
+                "removed" => {
+                    std::fs::remove_file(root.path().join("n.md")).unwrap();
+                    std::fs::remove_file(root.path().join("b.excalidraw")).unwrap();
+                }
+                _ => {
+                    workspace.write_text("n.md", "again\n").unwrap();
+                    workspace.write_text("b.excalidraw", &theirs_board).unwrap();
+                }
+            }
+            if change != "removed" {
+                advance_mtime(root.path(), "n.md");
+                advance_mtime(root.path(), "b.excalidraw");
+            }
+            watcher_reports(&state, &["n.md", "b.excalidraw"]).await;
+            let (Some(doc_now), Some(board_now)) = conflict_tokens() else {
+                panic!("fixture: both sessions are still in conflict after the change");
+            };
+            assert!(
+                doc_now != doc_shown && board_now == board_shown,
+                "fixture: the document's conflict took the change in and the drawing's kept \
+                 its side: {doc_shown:?} -> {doc_now:?}, {board_shown:?} -> {board_now:?}"
+            );
+
+            let doc_version = doc.session().http_read_view().authority_version;
+            let board_version = canvas.session().http_read_view().authority_version;
+            let answer = |response: axum::response::Response| async move {
+                (response.status(), body_json(response).await)
+            };
+            let first_doc = answer(
+                resolve_with(
+                    &state,
+                    overwrite_over("n.md", doc_version, as_wire(doc_shown)),
+                )
+                .await,
+            )
+            .await;
+            let first_board = answer(
+                resolve_with(
+                    &state,
+                    overwrite_over("b.excalidraw", board_version, as_wire(board_shown)),
+                )
+                .await,
+            )
+            .await;
+            let disk = || {
+                (
+                    std::fs::read_to_string(root.path().join("n.md")).ok(),
+                    std::fs::read_to_string(root.path().join("b.excalidraw"))
+                        .ok()
+                        .map(|board| board.contains("\"z\"")),
+                )
+            };
+            let after_first = (
+                disk(),
+                doc.session().authority_view().0,
+                scene_ids(&canvas),
+                doc.session().http_read_view().disk_conflicted,
+                canvas.session().http_read_view().disk_conflicted,
+            );
+            let read_now = (
+                read_names_conflict_disk(&state, "n.md").await,
+                read_names_conflict_disk(&state, "b.excalidraw").await,
+            );
+            let doc_again = resolve_with(
+                &state,
+                overwrite_over(
+                    "n.md",
+                    doc_version,
+                    read_now.0.clone().unwrap_or(Value::Null),
+                ),
+            )
+            .await
+            .status();
+            outcomes.push((
+                change,
+                read_shown,
+                first_doc,
+                first_board,
+                after_first,
+                read_now,
+                doc_again,
+                std::fs::read_to_string(root.path().join("n.md")).ok(),
+            ));
+
+            let refused = |kind: &str| {
+                (
+                    StatusCode::CONFLICT,
+                    json!({
+                        "error": format!(
+                            "the {kind} changed since this choice was asked; nothing was resolved"
+                        ),
+                        "code": "stale_resolution",
+                    }),
+                )
+            };
+            let theirs = match change {
+                "wrote" => (Some("later\n".to_string()), Some(true)),
+                "removed" => (None, None),
+                _ => (Some("again\n".to_string()), Some(true)),
+            };
+            expected.push((
+                change,
+                (Some(as_wire(doc_shown)), Some(as_wire(board_shown))),
+                refused("document"),
+                refused("drawing"),
+                (
+                    theirs,
+                    "mine\n".to_string(),
+                    vec!["x".to_string()],
+                    true,
+                    true,
+                ),
+                (Some(as_wire(doc_now)), Some(as_wire(board_shown))),
+                StatusCode::OK,
+                Some("mine\n".to_string()),
+            ));
+        }
+        assert_eq!(
+            outcomes, expected,
+            "(the change, what a read named of each conflict's disk side when shown, the \
+             document's overwrite over it, the drawing's, then (the files, the document's \
+             text, the drawing's elements, both conflicts), what a read names now, the \
+             document's overwrite over that, n.md after it)"
+        );
+    }
+
+    /// An Overwrite that names the disk as it is lands, for a document and a
+    /// drawing alike: over the file at the time its conflict showed, and
+    /// over a gone file that is still gone, which the overwrite writes. A
+    /// disk side that is neither a decimal file time nor null is refused with
+    /// 400 and nothing is written.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_overwrite_naming_the_disk_as_it_is_lands() {
+        let mut outcomes = Vec::new();
+        for gone in [false, true] {
+            let (_cfg, root, state) = divert_app();
+            let (doc, canvas) = if gone {
+                conflicted_over_removal(&state, root.path()).await
+            } else {
+                conflicted_note_and_board(&state).await
+            };
+            let disk = || {
+                (
+                    std::fs::read_to_string(root.path().join("n.md")).ok(),
+                    std::fs::read_to_string(root.path().join("b.excalidraw")).ok(),
+                )
+            };
+            let before = disk();
+            let doc_version = doc.session().http_read_view().authority_version;
+            let board_version = canvas.session().http_read_view().authority_version;
+            let malformed =
+                resolve_with(&state, overwrite_over("n.md", doc_version, json!("soon")))
+                    .await
+                    .status();
+            let unchanged_by_malformed = disk() == before;
+            let read = (
+                read_names_conflict_disk(&state, "n.md").await,
+                read_names_conflict_disk(&state, "b.excalidraw").await,
+            );
+            let doc_answer = resolve_with(
+                &state,
+                overwrite_over("n.md", doc_version, read.0.clone().unwrap_or(Value::Null)),
+            )
+            .await
+            .status();
+            let board_answer = resolve_with(
+                &state,
+                overwrite_over(
+                    "b.excalidraw",
+                    board_version,
+                    read.1.clone().unwrap_or(Value::Null),
+                ),
+            )
+            .await
+            .status();
+            let (doc_file, board_file) = disk();
+            outcomes.push((
+                gone,
+                malformed,
+                unchanged_by_malformed,
+                read.0.as_ref().map(Value::is_null),
+                read.1.as_ref().map(Value::is_null),
+                doc_answer,
+                board_answer,
+                doc_file,
+                board_file.and_then(|board| {
+                    let board: Value = serde_json::from_str(&board).ok()?;
+                    board["elements"]
+                        .as_array()?
+                        .iter()
+                        .find(|element| element["id"] == "x")?["versionNonce"]
+                        .as_u64()
+                }),
+                doc.session().http_read_view().disk_conflicted,
+                canvas.session().http_read_view().disk_conflicted,
+            ));
+        }
+        let landed = |gone: bool| {
+            (
+                gone,
+                StatusCode::BAD_REQUEST,
+                true,
+                Some(gone),
+                Some(gone),
+                StatusCode::OK,
+                StatusCode::OK,
+                Some("mine\n".to_string()),
+                Some(2),
+                false,
+                false,
+            )
+        };
+        assert_eq!(
+            outcomes,
+            [landed(false), landed(true)],
+            "(the files were gone, a malformed disk side's answer, the files unchanged by it, \
+             a read names a gone file for the document and the drawing, the document's \
+             overwrite over what the read named, the drawing's, n.md, the version nonce of \
+             b.excalidraw's element (the session's is 2, the other program's 3), both \
+             conflicts after)"
+        );
     }
 
     /// Reload from disk works in every state of a document session, and

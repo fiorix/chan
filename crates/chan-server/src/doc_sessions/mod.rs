@@ -1655,6 +1655,7 @@ impl DocSession {
             authority_version: st.version,
             epoch: Some(self.epoch.clone()),
             disk_conflicted: st.session_state.conflict_disk_mtime_ns().is_some(),
+            conflict_mtime_ns: st.session_state.conflict_disk_mtime_ns(),
         }
     }
 
@@ -2549,7 +2550,9 @@ impl DocSession {
     /// conflict or the file's removal, which the session then holds instead.
     /// While `editors` is frozen, and once a close took the session, the
     /// session takes nothing, and so it does where it no longer holds what the
-    /// person chose over (`chosen`, [`Resolution::Stale`]).
+    /// person chose over (`chosen`, [`Resolution::Stale`]): a version it has
+    /// passed, another object, or, where the request names the disk side it
+    /// was shown, a file another program wrote, removed or created since.
     pub(crate) async fn overwrite_conflict(
         self: &Arc<Self>,
         workspace: &Arc<Workspace>,
@@ -2558,6 +2561,9 @@ impl DocSession {
         chosen: &ChosenOver,
     ) -> Resolution {
         let io = self.lock_io().await;
+        // Under the io lock, which every reconcile takes, so the conflict
+        // takes no other disk side between the look and the write.
+        let disk_shown = chosen.shows_the_disk_at(workspace, &self.path).await;
         let (conflict, flushed_mtime_ns, flushed_size, verbatim) = {
             let mut st = self.lock_state();
             if editors.held() {
@@ -2567,7 +2573,7 @@ impl DocSession {
             if self.closed.load(Ordering::SeqCst) {
                 return Resolution::Closed;
             }
-            if chosen.passed_by(st.version, Some(self.epoch())) {
+            if chosen.passed_by(st.version, Some(self.epoch())) || !disk_shown {
                 return Resolution::Stale;
             }
             if !matches!(st.session_state, SessionState::Conflicted(_)) {
