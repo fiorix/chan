@@ -2458,7 +2458,7 @@ export class DocSession {
         // push is not in doubt any more. Whether the tab's text is written
         // is not this frame's to say: the unsaved mark stays as it is.
         if (this.discardedVersion !== null) {
-          this.discardedVersion = null;
+          this.endFence();
           if (this.tab.saveError === DISCARDED_PUSH_REASON) this.tab.saveError = null;
           if (!this.batch && !this.pushInFlight) {
             this.pushOutcomeUnresolved = false;
@@ -2672,7 +2672,7 @@ export class DocSession {
     // A fence set for a push left at this path is this object's own, whatever
     // object the tab names as its base.
     if (this.discardedVersion !== null && ((otherObject && !leftCanLand) || f.version !== this.discardedVersion)) {
-      this.discardedVersion = null;
+      this.endFence();
       if (!this.batch && !this.pushInFlight) this.pushOutcomeUnresolved = false;
     }
     if (this.discardedVersion === null && this.tab.saveError === DISCARDED_PUSH_REASON) this.tab.saveError = null;
@@ -2837,7 +2837,7 @@ export class DocSession {
         const version = this.tab.authorityVersion ?? null;
         if (versionLineage(landable.epoch, this.tab.authorityEpoch) === "other" ||
             (version !== null && version !== landable.version)) {
-          this.discardedVersion = null;
+          this.endFence();
           if (!this.batch && !this.pushInFlight) {
             this.pushOutcomeUnresolved = false;
             this.tab.unresolvedLivePush = false;
@@ -2988,6 +2988,20 @@ export class DocSession {
     return false;
   }
 
+  /// End the wait on a discarded push that could still land: the server's
+  /// document left the version it could land at, another object serves the
+  /// path, or the session's object is gone. The push is answered, so the
+  /// record a rename left of it at this path ends too: left on the tab, a
+  /// later session here would read it again, and against a server that names
+  /// no object it would match a session built again at that number.
+  private endFence(): void {
+    this.discardedVersion = null;
+    const left = this.tab.pushesLeftBehind;
+    if (left === undefined) return;
+    const others = left.filter((p) => p.path !== this.path);
+    if (others.length !== left.length) this.tab.pushesLeftBehind = others.length > 0 ? others : undefined;
+  }
+
   private endFirstAttachChoice(): void {
     if (!this.firstAttachChoice) return;
     this.firstAttachChoice = false;
@@ -3043,7 +3057,7 @@ export class DocSession {
       this.tab.saveError = FIRST_ATTACH_CHOICE_REASON;
     }
     if (this.discardedVersion !== null && this.shadowVersion > this.discardedVersion) {
-      this.discardedVersion = null;
+      this.endFence();
       if (this.tab.saveError === DISCARDED_PUSH_REASON) this.tab.saveError = null;
       if (!this.pushInFlight) {
         this.pushOutcomeUnresolved = false;

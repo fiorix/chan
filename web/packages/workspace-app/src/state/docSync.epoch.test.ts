@@ -1851,6 +1851,34 @@ describe("a push in doubt at the path a rename took the tab from", () => {
     });
   });
 
+  // The record is of a push in doubt. Once that doubt ends, the record ends
+  // with it: left on the tab, it would be read again by a later session at
+  // the path, and against a server that names no object it would match a
+  // session built again at that number.
+  test.each([
+    ["the push landing and the object moving past its version", async (_f: Fixture, first: Authority) => { await first.settle(); }],
+    ["the server's closed frame", async (f: Fixture, first: Authority) => {
+      first.closed = true;
+      f.socket.inbound.push({ type: "closed", reason: "reset" });
+      await f.socket.drain();
+    }],
+    ["a snapshot of another object, after the socket is lost", async (f: Fixture, first: Authority) => {
+      const rebuilt = first.replacedBy("hello");
+      const next = await drop(f.socket);
+      rebuilt.attach(next); await next.drain();
+    }],
+  ] as const)("a push left at the path and still in doubt at the rename back, then %s: the record of it ends with the doubt", async (_how, settle) => {
+    const { f, first } = await away("theirs");
+    const socket = await back(f, first);
+    f.socket = socket;
+    const met = { fenced: f.session.isHoldingDiscardedBatch(), left: writer().pushesLeftBehind ?? null };
+    await settle(f, first);
+
+    expect({ met, fenced: f.session.isHoldingDiscardedBatch(), left: writer().pushesLeftBehind ?? null }).toEqual({
+      met: { fenced: true, left: [{ path: A, epoch: first.epoch, version: 0, sent: "helloA" }] }, fenced: false, left: null,
+    });
+  });
+
   // A guard: an answered push asks nothing. The object has moved past the
   // version the push could land at, so the text decides as for any tab.
   test("renamed away and back after the push landed: the object has moved on, and nothing is asked", async () => {
