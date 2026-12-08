@@ -420,9 +420,11 @@ describe("docSync narrow post-wake reconnection", () => {
     releaseDocSession(tab.id);
   });
 
-  test("wake with an unanswered batch dials for a fresh snapshot, keeps the batch for judgment, never resends accepted text, and preserves timeout sentences", async () => {
+  test("wake with an unanswered batch dials for a fresh snapshot, keeps the batch for judgment, never applies accepted text twice, and preserves timeout sentences", async () => {
     // Case 1: server accepted "A" at v1; wake expedites a fresh snapshot dial,
-    // holds "B" typed pre-snapshot, and pushes only "B" at v1 (never resending "A").
+    // holds "B" typed pre-snapshot, and pushes it at v1 as the whole line it
+    // changed, which replaces the line the server holds: "A" is in the
+    // document once.
     const { tab: t1, s0: a0, view: v1, cleanup: c1 } = await openAttachedBoundDoc("wake-batch-accepted.md");
     typeAtEnd(v1, "A");
     await flushMicro();
@@ -449,10 +451,9 @@ describe("docSync narrow post-wake reconnection", () => {
     await flushMicro();
     expect(a1.frames("push")).toHaveLength(1);
     expect(a1.frames("push")[0]!.version).toBe(1);
-    const onlyB = a1.frames("push")[0]!.updates as { clientID: string; changes: unknown }[];
-    expect(JSON.stringify(onlyB)).toContain('"B"');
-    expect(JSON.stringify(onlyB)).not.toContain('"A"');
-    a1.frame({ type: "updates", version: 1, updates: onlyB });
+    const line = a1.frames("push")[0]!.updates as { clientID: string; changes: unknown }[];
+    expect(line.map((u) => u.changes)).toEqual([[[6, "helloAB"]]]);
+    a1.frame({ type: "updates", version: 1, updates: line });
     a1.frame({ type: "push-ok", version: 2 });
     a1.frame({ type: "flush", dirty: false, mtime_ns: "2000000000", size: 7 });
     await flushMicro();

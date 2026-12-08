@@ -60,6 +60,7 @@ import {
 import { EditorView, ViewPlugin } from "@codemirror/view";
 import {
   collab,
+  getClientID,
   getSyncedVersion,
   receiveUpdates,
   sendableUpdates,
@@ -352,7 +353,7 @@ function sameUpdates(a: readonly WireUpdate[], b: readonly WireUpdate[]): boolea
 
 /// The change from one text to another, as small as a diff of the two can
 /// make it, so history mapped through it keeps the person's own edits. It
-/// cannot say which characters anyone typed.
+/// cannot say which characters anyone typed, and no edit is sent from it.
 function textChange(from: string, to: string): ChangeSet {
   return ChangeSet.of(diff(from, to).map(c => ({
     from: c.fromA, to: c.toA, insert: to.slice(c.fromB, c.toB),
@@ -396,13 +397,17 @@ function changedLineRuns(a: readonly string[], b: readonly string[]): { fromA: n
 /// chan-server gives a text it learned whole (`synthetic_changes`): each run
 /// of changed lines is replaced by the lines that take its place, and the
 /// lines both texts hold alike are kept. It is what Overwrite server text
-/// sends, the difference from the server's text to the tab's, which is no
-/// edit of the tab's on a text it descends from. A diff of characters keeps
-/// every character the two texts share, inside the tab's own lines too, and
-/// another writer's change that lands before the server takes the overwrite
-/// then removes those characters from the tab's text. Here a line the tab's
-/// text changed is sent whole, so such a change takes or changes only lines
-/// the two texts held alike.
+/// sends, the difference from the server's text to the tab's, and what the
+/// session sends for an editor's text no collab carried while a push waited
+/// (`attachAfterBatch`, a snapshot that rules the push out in `onSnapshot`).
+/// A diff of characters keeps every character the two texts share: a line
+/// typed above a line that begins alike goes as that line's first
+/// characters and the rest, and another window's edit to the old line,
+/// mapped over that, lands in the typed line. Here a changed line is sent
+/// whole and a line the two texts hold alike is not sent again.
+///
+/// An edit built this way is still the difference of two texts, so the
+/// session maps it under no other writer's update (`holdsTextBuiltEdit`).
 ///
 /// A line goes with the newline after it, and a run that reaches the end of
 /// the text goes with the newline before each line, as the last line has
@@ -728,6 +733,14 @@ export class DocSession {
   /// later. Each answer to the choice sets it, and it ends when an attach
   /// installs collab.
   private overwriting = false;
+  /// The collab client id under which the bound editor's unconfirmed edits
+  /// begin with one the session built from two texts (`tryAttach`): the
+  /// difference from the server's text to the editor's, which is not the
+  /// edits the person made. It stands until that edit's own echo confirms
+  /// it, and while it stands another writer's update is not mapped under the
+  /// edit (`holdsTextBuiltEdit`). Null where the unconfirmed edits are all
+  /// the editor's own change sets.
+  private textBuilt: string | null = null;
 
   private cursors = new Map<number, PeerCursor>();
   private cursorTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1539,7 +1552,13 @@ export class DocSession {
   /// the base it named before. A first attach's judgment, which proves the
   /// tab's text is the server's or descends from it, names the shadow at once
   /// where no editor is bound to take it in or the bound one is still filling.
-  private tryAttach(pendingOverride?: ChangeSet | null, discardViewInput = false): void {
+  ///
+  /// Every edit this builds from two texts (the content diff, an Overwrite's
+  /// whole lines, a `pendingOverride` a caller built the same way) is marked
+  /// as one (`textBuilt`). `exactOverride` says `pendingOverride` is the
+  /// editor's own unconfirmed change sets, which carry no such mark unless
+  /// they began with a marked edit.
+  private tryAttach(pendingOverride?: ChangeSet | null, discardViewInput = false, exactOverride = false): void {
     // A session that has ended attaches nothing, whatever editor is bound.
     if (!this.ownsSaves()) return;
     if (!this.haveSnapshot) return;
@@ -1570,6 +1589,9 @@ export class DocSession {
       return;
     }
     this.attachQueued = false;
+    // The editor's own change sets, attached again, still begin with an edit
+    // built from two texts where they did before.
+    const built = !exactOverride || this.holdsTextBuiltEdit();
     const S = this.shadowText.toString();
     if (this.unboundBase !== null) {
       const base = this.unboundBase;
@@ -1643,13 +1665,15 @@ export class DocSession {
     // (3) install collab at the confirmed version with a FRESH clientID
     // per attachment: never per-SPA (split panes on one path would
     // mis-confirm each other's updates) and never window_id (same).
-    const collaboration = collab({ startVersion: this.shadowVersion, clientID: freshClientId() });
+    const clientID = freshClientId();
+    const collaboration = collab({ startVersion: this.shadowVersion, clientID });
     view.dispatch({ effects: this.slot.reconfigure(collaboration) });
     this.collabInstalled = true;
     this.unboundBase = null;
     this.firstAttachBase = null;
     this.firstAttachMustHold = false;
     this.overwriting = false;
+    this.textBuilt = pending !== null && built ? clientID : null;
     // An editor carries the tab's text at the shadow from here.
     this.stampShadow();
     this.tab.diskConflicted = this.shadowConflicted;
@@ -1685,6 +1709,27 @@ export class DocSession {
     if (this.retryStopped || this.awaitingInitialSnapshot) return;
     if (this.ws === null || this.ws.readyState !== WebSocket.OPEN) return;
     this.setStatus("attached");
+  }
+
+  /// Whether the bound editor's unconfirmed edits begin with one the session
+  /// built from two texts and the server has not confirmed.
+  ///
+  /// Such an edit is the difference from the server's text to the editor's.
+  /// It is not what the person typed: a difference of two texts cannot say
+  /// which characters anyone typed, and one of whole lines says only which
+  /// lines differ. Mapped under another writer's update, it would put that
+  /// writer's change where the difference happened to cut, or send back a
+  /// line that writer had changed. So it is sent only on the text it was
+  /// built from: where another writer's update, or the stale answer that
+  /// names one, meets it before its own echo, the session holds the editor's
+  /// text and asks which text to keep, and sends nothing.
+  private holdsTextBuiltEdit(): boolean {
+    if (this.textBuilt === null || !this.view || !this.collabInstalled) return false;
+    try {
+      return getClientID(this.view.state) === this.textBuilt && sendableUpdates(this.view.state).length > 0;
+    } catch {
+      return false;
+    }
   }
 
   // ---- pump ------------------------------------------------------------
@@ -1858,7 +1903,7 @@ export class DocSession {
         this.endMarkWhereWritten();
       }
       if (!this.view || batch.slot === this.slot) return;
-      this.tryAttach(textChange(this.shadowText.toString(), this.view.state.doc.toString()));
+      this.tryAttach(lineChange(this.shadowText.toString(), this.view.state.doc.toString()));
       return;
     }
     this.nameDescentBase(batch);
@@ -2262,6 +2307,12 @@ export class DocSession {
         // The latch is set before the settle, so nothing the settle attaches
         // pushes, or attaches against a shadow the named version passes.
         this.staleLatch = this.shadowVersion < f.version ? f.version : null;
+        // The answer names another writer's update the shadow has not
+        // reached. An edit built from two texts is not sent again over it:
+        // the editor's text is held, and the settle below names the base
+        // that text descends from. An answer that names a version the shadow
+        // is at already is of a push from before the edit was built.
+        if (this.staleLatch !== null && this.holdsTextBuiltEdit()) this.holdLocalText("combine");
         this.clearPushInFlight("settled");
         this.maybePush();
         // No push is in flight from here: a held line said while one was is
@@ -2499,6 +2550,9 @@ export class DocSession {
     const unwrittenLost = this.haveSnapshot && otherObject && f.doc !== this.shadowText.toString() &&
       (this.serverDirty || this.flushError !== null || this.shadowConflicted);
     let pendingOverride: ChangeSet | null | undefined;
+    // `pendingOverride` is the editor's own unconfirmed change sets, not a
+    // difference of two texts.
+    let exactOverride = false;
     // The snapshot leaves the tab's text descending from its own text: it
     // rules out a batch by a text the tab's descends from.
     let descendsFromSnapshot = false;
@@ -2514,7 +2568,7 @@ export class DocSession {
           hold ||= !keepState;
         }
       } else if (batchDescendsFrom(batch, f.doc, local)) {
-        pendingOverride = textChange(f.doc, local);
+        pendingOverride = lineChange(f.doc, local);
         descendsFromSnapshot = true;
       } else {
         hold = true;
@@ -2563,6 +2617,7 @@ export class DocSession {
             let combined = ChangeSet.empty(this.shadowText.length);
             for (const u of pending) combined = combined.compose(u.changes);
             pendingOverride = combined;
+            exactOverride = true;
           }
         } catch (e) {
           console.warn("[chan] doc resync: the editor's edits could not be read, holding them", e);
@@ -2651,7 +2706,7 @@ export class DocSession {
       // The tab names the snapshot once the editor has taken it in. An attach
       // that holds the editor's text instead (its history cannot be mapped)
       // leaves the tab naming the shadow that text descends from.
-      this.tryAttach(pendingOverride);
+      this.tryAttach(pendingOverride, false, exactOverride);
     } else if (this.firstAttachBase !== null) {
       this.tryAttach();
     } else {
@@ -2985,15 +3040,26 @@ export class DocSession {
     const judging = this.firstAttachBase !== null && !this.collabInstalled;
     if (judging) this.tryAttach();
     if (this.view && hadCollab && this.collabInstalled && !this.firstAttachChoice) {
-      try {
-        // The ONLY writer of remote changes into the view. Own-clientID
-        // echoes confirm pending updates instead of re-applying, and the
-        // transaction never enters local undo (pinned by test).
-        this.view.dispatch(receiveUpdates(this.view.state, parsed));
-      } catch (e) {
-        console.warn("[chan] receiveUpdates failed, resyncing", e);
-        this.hardResync();
-        return false;
+      if (parsed.length > 0 && parsed[0]!.clientID !== this.textBuilt && this.holdsTextBuiltEdit()) {
+        // Another writer's update before the echo of an edit built from two
+        // texts: the editor takes none of it, since taking it would map that
+        // edit under it. The shadow has moved, the tab goes on naming the
+        // text the edit was built from, and the person chooses.
+        this.holdLocalText("combine");
+      } else {
+        try {
+          // The ONLY writer of remote changes into the view. Own-clientID
+          // echoes confirm pending updates instead of re-applying, and the
+          // transaction never enters local undo (pinned by test).
+          this.view.dispatch(receiveUpdates(this.view.state, parsed));
+        } catch (e) {
+          console.warn("[chan] receiveUpdates failed, resyncing", e);
+          this.hardResync();
+          return false;
+        }
+        // The server confirms a client's updates in the order it sent them,
+        // so the first echo confirms the edit built from two texts.
+        if (this.textBuilt !== null && parsed.some((u) => u.clientID === this.textBuilt)) this.textBuilt = null;
       }
     }
     // The tab names the shadow as its saved text once the editor that

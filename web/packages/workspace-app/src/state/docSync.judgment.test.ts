@@ -307,7 +307,12 @@ describe("snapshots from a restarted authority", () => {
       const push = f.socket.pushes()[0]!;
       expect(push.version).toBe(version);
       expect(push.updates).toHaveLength(1);
-      expect(push.updates[0]!.changes).toEqual(ChangeSet.of({ from: document.length, insert: local.slice(document.length) }, document.length).toJSON());
+      // From the editor that sent the batch, what the object lacks goes as
+      // the whole line it changed; from one mounted since, as the characters
+      // the two texts differ by.
+      expect(push.updates[0]!.changes).toEqual(destroyed
+        ? ChangeSet.of({ from: document.length, insert: local.slice(document.length) }, document.length).toJSON()
+        : ChangeSet.of({ from: 0, to: document.length, insert: local }, document.length).toJSON());
     }
     await f.authority.settle();
     converged(f, local);
@@ -350,7 +355,8 @@ describe("equal-version snapshots", () => {
         const push = f.socket.pushes()[0]!;
         expect(push.version).toBe(version);
         expect(push.updates).toHaveLength(1);
-        expect(push.updates[0]!.changes).toEqual([document.length, [0, "B"]]);
+        // What was typed since goes as the whole line it changed.
+        expect(push.updates[0]!.changes).toEqual([[document.length, local]]);
         expect(push.updates[0]!.clientID).not.toBe(sent.updates[0]!.clientID);
       }
     }
@@ -1391,7 +1397,7 @@ describe("remount settlement boundaries", () => {
     expect(replacement.pushes()).toHaveLength(0);
   });
 
-  test("an echoed batch settles during redial and rebases a waiting remount's tail", async () => {
+  test("an echoed batch settles during redial, and a waiting remount's tail met by another writer's update is held and asked about", async () => {
     const f = await setup(); await pending(f);
     f.authority.process(f.socket);
     f.socket.deliver(); await micro();
@@ -1403,8 +1409,14 @@ describe("remount settlement boundaries", () => {
     f.authority.process(f.observerSocket); await f.observerSocket.drain();
     f.authority.attach(replacement); await replacement.drain();
     await f.authority.settle();
-    converged(f, "PhelloAB");
-    expect(f.session.firstAttachChoicePending()).toBe(false);
+    // The tail attached as the difference of two texts, which is not mapped
+    // under the other writer's update: the tab keeps its text and asks.
+    expect(f.session.firstAttachChoicePending()).toBe(true);
+    held(f, "helloAB");
+    expect([text(f.observer), f.authority.text.toString()]).toEqual(["PhelloA", "PhelloA"]);
+    // The tail went out once as the socket came up, before the catch-up was
+    // heard. The server answered it stale, and it is not sent again.
+    expect(replacement.pushes().map(push => push.version)).toEqual([1]);
   });
 
   test("a remount whose push the server took with nothing between attaches its tail as typed, mapping nothing, and sends it once", async () => {

@@ -843,13 +843,18 @@ describe("another object at a number the page holds", () => {
     expect({ dialog: conflictDialog.open, choice: f.session.firstAttachChoicePending() }).toEqual({ dialog: false, choice: false });
     expect(f.socket.pushes()).toHaveLength(document === local ? 0 : 1);
     if (document !== local) {
-      // The sent text there means the batch landed: only the tail goes. Its
-      // base there means it did not and no longer can: the whole edit goes,
-      // as a new edit of this object.
+      // The sent text there means the batch landed: only what was typed
+      // since is new. Its base there means it did not and no longer can: the
+      // whole edit is new, as an edit of this object. From the editor that
+      // sent the batch either goes as the whole line it changed, which
+      // replaces the line the object holds; from an editor mounted since, as
+      // the characters the two texts differ by.
       const push = f.socket.pushes()[0]!;
       expect(push).toMatchObject({ version, epoch: f.authority.epoch });
       expect(push.updates).toHaveLength(1);
-      expect(push.updates[0]!.changes).toEqual([document.length, [0, local.slice(document.length)]]);
+      expect(push.updates[0]!.changes).toEqual(destroyed
+        ? [document.length, [0, local.slice(document.length)]]
+        : [[document.length, local]]);
       expect(push.updates[0]!.clientID).not.toBe(sent.updates[0]!.clientID);
     }
     await f.authority.settle();
@@ -1033,7 +1038,7 @@ describe("the same object after a reconnect", () => {
     expect(sockets.slice(2).flatMap(s => s.pushes())).toHaveLength(0);
   });
 
-  test("an evicted log: the snapshot of the same object shows the sent text and only the tail goes", async () => {
+  test("an evicted log: the snapshot of the same object shows the sent text, and what was typed since goes once, as its whole line", async () => {
     const f = await setup();
     await pending(f);
     f.authority.process(f.socket);
@@ -1047,7 +1052,7 @@ describe("the same object after a reconnect", () => {
     expect(replacement.inbound[1]).toMatchObject({ version: 1, epoch: f.authority.epoch, doc: "helloA" });
     await replacement.drain();
     expect(conflictDialog.open).toBe(false);
-    expect(replacement.pushes().map(push => push.updates.map(u => u.changes))).toEqual([[[6, [0, "B"]]]]);
+    expect(replacement.pushes().map(push => push.updates.map(u => u.changes))).toEqual([[[[6, "helloAB"]]]]);
     await f.authority.settle();
     converged(f, "helloAB");
   });

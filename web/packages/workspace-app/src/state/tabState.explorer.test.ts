@@ -29,19 +29,26 @@
 // happen in the state it meets is skipped, so every list is a schedule and a
 // failing one is minimised by dropping events.
 //
-// The events: the person types, saves, reloads, answers each question each
+// The events: the person types at the document's end, above its last line
+// and inside it, switches between the source and the rendered editor, which
+// mounts the editor again, saves, reloads, answers each question each
 // way, enters Hybrid Nav and leaves it by Escape and by Enter, renames the
 // file, closes the tab and moves it to another window; a layout from another
 // window arrives; the server takes a dial, reads a push (before or after it
 // forwards what it queued for that socket), flushes, drops a clean session,
 // closes its sessions; the socket is lost; an HTTP answer, a
 // socket frame and a watcher frame are each delivered; time passes; and
-// other writers act: a peer's edit, another program's edit, its revert to an
-// earlier text, its removal of the file and its recreation.
+// other writers act: a peer's line, a peer's edit inside a line, another
+// program's edit, its revert to an earlier text, its removal of the file and
+// its recreation.
 //
-// The model: one document of lines, where the person appends a line, a peer
-// and another program prepend one, and chan-server turns a text it learned
-// whole into whole changed lines. One session object per path with its log,
+// The model: one document of lines, where the person appends a line, puts
+// one above the last or adds to the last, a peer and another program prepend
+// one, a peer puts text inside the last line, and chan-server turns a text it
+// learned whole
+// into whole changed lines. Text a peer puts inside a line the person typed
+// takes that line's own text apart, so a write of the page's that puts the
+// line back as it was undoes the peer's edit, and the overwrite rule says so. One session object per path with its log,
 // its file time, its disk conflict and its removed state; the files route's
 // preconditions in chan-server's order (create only, the base text, the
 // object and version, the file time), its 409 and 428 bodies, the resolve
@@ -74,7 +81,7 @@ import {
   cancelMissingFileCheck, cancelPaneMode, chooseFirstAttachForTab, clearRecentlyClosedTabsForTest, closeFileTabAfterMove,
   closeTab, commitPaneMode, conflictDialog, dismissConflict, enterPaneMode, flagExternalChange, forceReloadFromDisk, isDirty,
   overwriteConflictedTab, overwriteDiskConflict, paneMode, reconcileLayout, rekeyTabsForRename, reloadConflictedTab,
-  reloadTabFromDisk, saveMissingTabHere, saveTab, scheduleMissingFileCheck, tabsForPath, type FileTab,
+  reloadTabFromDisk, saveMissingTabHere, saveTab, scheduleMissingFileCheck, setMode, tabsForPath, type FileTab,
 } from "./tabs.svelte";
 
 class TestResizeObserver { observe() {} unobserve() {} disconnect() {} }
@@ -682,6 +689,34 @@ const EVENTS: Record<string, Event> = {
     const end = v.state.doc.length;
     v.dispatch({ changes: { from: end, insert: `\n${token}` }, selection: { anchor: end + token.length + 1 }, userEvent: "input.type" });
   } },
+  // A line of its own above the document's last line. Text typed between
+  // two lines is what a change built from two texts has to place: a line the
+  // person typed begins with the same characters as the line under it.
+  typeAbove: { on: () => { const v = view(); return v !== null && !v.state.readOnly && live() !== undefined; }, act: () => {
+    const v = view()!;
+    const token = `[T${(w.counts.T += 1)}]`;
+    w.typed.push(token);
+    if (paneMode.active) w.hiddenUi = true;
+    const at = v.state.doc.line(v.state.doc.lines).from;
+    v.dispatch({ changes: { from: at, insert: `${token}\n` }, selection: { anchor: at + token.length }, userEvent: "input.type" });
+  } },
+  // Text at the end of the document's last line: a line the person changes
+  // in place, which a change built from two texts sends whole.
+  typeInLine: { on: () => { const v = view(); return v !== null && !v.state.readOnly && live() !== undefined; }, act: () => {
+    const v = view()!;
+    const token = `[T${(w.counts.T += 1)}]`;
+    w.typed.push(token);
+    if (paneMode.active) w.hiddenUi = true;
+    const end = v.state.doc.length;
+    v.dispatch({ changes: { from: end, insert: token }, selection: { anchor: end + token.length }, userEvent: "input.type" });
+  } },
+  // The switch between the source and the rendered editor, which mounts the
+  // tab's editor again over its text. Hybrid Nav takes the chord and hides
+  // the button, so the switch is made outside it.
+  remount: { on: () => !paneMode.active && live() !== undefined && view() !== null, act: () => {
+    const t = live()!;
+    setMode(t, t.mode === "source" ? "wysiwyg" : "source");
+  } },
   save: { on: () => live() !== undefined, act: () => quiet(saveTab(live()!)) },
   reload: { on: () => live() !== undefined, act: () => quiet(forceReloadFromDisk(w.tabId)) },
   bannerReload: { on: () => live()?.externalChange === true, act: () => {
@@ -789,6 +824,32 @@ const EVENTS: Record<string, Event> = {
     const to = line + s.text;
     noteExternal(path, s.text, to);
     const changes = ChangeSet.of({ from: 0, insert: line }, s.text.length).toJSON();
+    s.log.push({ clientID: "peer", changes });
+    fan(s, { type: "updates", version: s.version, epoch: s.epoch, updates: [{ clientID: "peer", changes }] });
+    s.version += 1;
+    s.text = to;
+    s.dirty = true;
+    // The peer leaves again, and the last attachment's leaving writes.
+    if (s.socks.size === 0) flush(s);
+  } },
+  // A peer's edit inside a line: its text goes after the first character of
+  // the document's last line, the line the person types above. A change of
+  // the page's that reads that line's first characters as the start of a
+  // line typed above it puts the peer's text in the typed line.
+  peerInLine: { on: () => { const path = docPath(); return w.files.has(path) && w.sessions.get(path)?.removed !== true; }, act: () => {
+    sweep();
+    const path = docPath();
+    let s = w.sessions.get(path);
+    if (!s) {
+      const file = w.files.get(path)!;
+      s = new Sess(path, lf(file.text), ns(file.mtime));
+      w.sessions.set(path, s);
+    }
+    const token = `[P${(w.counts.P += 1)}]`;
+    const at = Math.min(s.text.lastIndexOf("\n") + 2, s.text.length);
+    const to = s.text.slice(0, at) + token + s.text.slice(at);
+    noteExternal(path, s.text, to);
+    const changes = ChangeSet.of({ from: at, insert: token }, s.text.length).toJSON();
     s.log.push({ clientID: "peer", changes });
     fan(s, { type: "updates", version: s.version, epoch: s.epoch, updates: [{ clientID: "peer", changes }] });
     s.version += 1;
@@ -1315,6 +1376,31 @@ const SCHEDULES: Record<string, readonly string[]> = {
     "dial wsAll drop type remove t1 dial ws ws srvReadFirst wsAll saveHere http http",
     "dial wsAll type remove srvRead wsAll recreate watch",
     "dial wsAll type rename http srvRead dial revert revert",
+  ],
+  "a line typed above another while a push waited, sent as the difference of two texts, is not mapped under another writer's change to the line beside it": [
+    "dial wsAll type remount typeAbove srvRead wsAll flush revert srvRead wsAll",
+    "dial wsAll type remount typeAbove srvRead wsAll flush wsAll revert srvRead wsAll srvRead wsAll",
+    "dial wsAll type srvRead drop reap typeAbove t1 dial wsAll revert srvRead wsAll",
+    "dial wsAll type srvRead drop reap typeAbove t1 dial wsAll revert srvRead wsAll srvRead wsAll",
+    "dial wsAll type srvRead drop reap remount typeAbove t1 dial wsAll revert srvRead wsAll",
+    "dial wsAll type remount typeAbove srvRead wsAll",
+    "dial wsAll remount type typeAbove srvRead wsAll remount typeAbove",
+    // A peer's edit inside the line the person typed above, taken by the
+    // server before it reads the page's edit.
+    "dial wsAll type srvRead drop reap typeAbove t1 dial wsAll peerInLine srvRead wsAll srvRead wsAll",
+    "dial wsAll type remount typeAbove srvRead wsAll peerInLine srvRead wsAll srvRead wsAll",
+    "dial wsAll type drop typeAbove t1 dial ws ws peerInLine wsAll",
+    "dial wsAll type drop typeAbove t1 dial ws ws peerInLine wsAll srvRead wsAll srvRead wsAll",
+    // The same typing carried by collab, met by the same edits.
+    "dial wsAll type srvRead wsAll typeAbove peerInLine srvRead wsAll srvRead wsAll",
+    "dial wsAll type srvRead wsAll typeAbove flush revert srvRead wsAll srvRead wsAll",
+  ],
+  "a line changed in place while a push waited, sent as the difference of two texts, is not written over a peer's edit inside that line": [
+    "dial wsAll type srvRead drop reap typeInLine t1 dial wsAll peerInLine srvRead wsAll srvRead wsAll",
+    "dial wsAll type remount typeInLine srvRead wsAll peerInLine srvRead wsAll srvRead wsAll",
+    "type typeInLine dial ws ws peerInLine srvRead wsAll srvRead wsAll",
+    // The same typing carried by collab.
+    "dial wsAll type srvRead wsAll typeInLine peerInLine srvRead wsAll srvRead wsAll",
   ],
   "Overwrite server text met by another writer's change keeps the person's text whole": [
     "extEdit type peer type dial wsAll overwriteServer revert",

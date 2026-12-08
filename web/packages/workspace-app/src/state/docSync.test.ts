@@ -565,7 +565,7 @@ describe("attach", () => {
     cleanup();
   });
 
-  test("a peer edit after Overwrite's click rebases beside the local edit", async () => {
+  test("a peer edit taken before Overwrite's push is not written over: the tab keeps its text and asks again, and a later peer edit is carried", async () => {
     const tab = fileTab({ content: "hello!", saved: "hello" });
     resetLayout([tab]);
     const live = readTab(tab.id)!;
@@ -579,20 +579,30 @@ describe("attach", () => {
       updates: [{ clientID: "peer-1", changes: changesJSON(11, 0, 0, "P") }],
     });
     await flushMicro();
+    // The overwrite is the difference of two texts, so it is not mapped under
+    // the peer's edit and sent again: the person is asked over the text the
+    // server holds now.
+    expect({ pushes: sock.frames("push").length, editor: view.state.doc.toString(), choice: live.doc?.firstAttachChoice,
+      reason: live.doc?.choiceReason, saved: live.saved }).toEqual({
+      pushes: 1, editor: "hello!", choice: true, reason: "combine", saved: "hello there",
+    });
+    await overwriteConflictedTab();
+    await flushMicro();
     const second = sock.frames("push")[1]!;
     expect(second.version).toBe(1);
     const applied = ChangeSet.fromJSON((second.updates as { changes: unknown }[])[0]!.changes)
       .apply(Text.of(["Phello there"])).toString();
-    expect(applied).toBe("Phello!");
+    expect(applied).toBe("hello!");
     await ackLastPush(sock, 1);
-    expect(view.state.doc.toString()).toBe("Phello!");
-    expect(live.saved).toBe("Phello!");
+    expect(view.state.doc.toString()).toBe("hello!");
+    expect(live.saved).toBe("hello!");
+    // The server has taken the overwrite: a peer's edit from here is carried.
     sock.frame({
       type: "updates",
       version: 2,
-      updates: [{ clientID: "peer-2", changes: changesJSON(7, 7, 7, "?") }],
+      updates: [{ clientID: "peer-2", changes: changesJSON(6, 6, 6, "?") }],
     });
-    expect(view.state.doc.toString()).toBe("Phello!?");
+    expect({ editor: view.state.doc.toString(), choice: live.doc?.firstAttachChoice }).toEqual({ editor: "hello!?", choice: false });
     cleanup();
   });
 

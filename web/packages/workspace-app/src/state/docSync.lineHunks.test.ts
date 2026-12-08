@@ -25,9 +25,19 @@
 // text and the tab's, pin that it replaces whole changed lines and keeps
 // whole lines, so another writer's change that lands before the server takes
 // it removes nothing from a line the tab's text changed.
+//
+// So is the text of an editor no collab carried while a push waited for its
+// answer, which the session sends as an edit on the text that push made: a
+// line typed between two lines is sent as that line.
+//
+// An edit built from two texts is not what the person typed, so the session
+// maps it under no other writer's update: where one is taken before the
+// edit's own echo, the tab keeps its text and the session asks which text
+// to keep. The last sections pin that for each way such an edit is built,
+// with the same typing carried by collab as the control.
 
 import { readFileSync } from "node:fs";
-import { afterEach, beforeEach, describe, expect, test } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { ChangeSet, EditorState } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
 import { setSocketFactory } from "../api/transport";
@@ -353,7 +363,7 @@ type Push = { version: number; updates: { clientID: string; changes: unknown }[]
 /// the person chooses Overwrite server text. With `bound: "after"` no editor
 /// is bound when the person chooses, and one binds afterwards.
 async function overwrite(server: string, mine: string, base: string, bound: "before" | "after" = "before"):
-    Promise<{ sock: FakeSocket; view: EditorView; end: () => void }> {
+    Promise<{ sock: FakeSocket; view: EditorView; session: NonNullable<ReturnType<typeof acquireDocSession>>; end: () => void }> {
   tabs += 1;
   const tab = fileTab({ id: `line-hunks-${tabs}`, content: mine, saved: base, savedMtimeNs: "1000000000", mode: "source" });
   const session = acquireDocSession(tab);
@@ -387,7 +397,7 @@ async function overwrite(server: string, mine: string, base: string, bound: "bef
     await micro();
   }
   const shown = view;
-  return { sock, view: shown, end: () => { shown.destroy(); parent.remove(); resetDocSyncForTests(); } };
+  return { sock, view: shown, session: session!, end: () => { shown.destroy(); parent.remove(); resetDocSyncForTests(); } };
 }
 
 /// The updates of a push as one change of `over`.
@@ -421,27 +431,33 @@ function keptPartLines(old: string, changes: ChangeSet): string[] {
 }
 
 describe("a change the page builds from two texts to send", () => {
-  test("Overwrite server text keeps the tab's text whole where another writer's change lands before the server takes it", async () => {
+  // The overwrite is the difference of two texts too, so it is not mapped
+  // under another writer's update either: met by one before the server takes
+  // it, the tab keeps the person's text and the session asks again.
+  test("Overwrite server text met by another writer's change before the server takes it keeps the tab's text and asks again", async () => {
     const server = "[P1]\n[X1]\nhello";
     const mine = "hello\n[T1]\n[T2]";
-    const { sock, view, end } = await overwrite(server, mine, "hello");
+    const { sock, view, end, session } = await overwrite(server, mine, "hello");
     const first = sock.pushes() as unknown as Push[];
     expect(first.map((p) => p.version), "the overwrite is pushed over the server's text").toEqual([3]);
     expect(applied(server, pushed(first[0]!, server))).toBe(mine);
 
     // Another program takes its first line out again, and the server takes
     // that before it reads the push, which it then answers stale.
-    const theirs = "[X1]\nhello";
     sock.frame({ type: "updates", version: 3, updates: [{ clientID: "$disk",
       changes: ChangeSet.of({ from: 0, to: 5 }, server.length).toJSON() }] });
     sock.frame({ type: "push-stale", version: 4 });
     await micro();
+    const met = { shown: view.state.doc.toString(), pushes: sock.pushes().length, asks: session.firstAttachChoicePending() };
+    // The person chooses again, over the text the server holds now.
+    expect(session.chooseFirstAttach("overwrite")).toBe(true);
+    await micro();
+    const theirs = "[X1]\nhello";
     const again = (sock.pushes() as unknown as Push[])[1];
-    const sent = again === undefined ? null : { version: again.version, text: applied(theirs, pushed(again, theirs)) };
-    const shown = view.state.doc.toString();
+    const chosen = again === undefined ? null : { version: again.version, text: applied(theirs, pushed(again, theirs)) };
     end();
 
-    expect({ shown, sent }).toEqual({ shown: mine, sent: { version: 4, text: mine } });
+    expect({ met, chosen }).toEqual({ met: { shown: mine, pushes: 1, asks: true }, chosen: { version: 4, text: mine } });
   });
 
   test.each(["before", "after"] as const)("Overwrite server text replaces whole changed lines and keeps whole lines, an editor bound %s the choice", async (bound) => {
@@ -473,19 +489,28 @@ describe("a change the page builds from two texts to send", () => {
     expect(checked).toBeGreaterThan(100);
   });
 
-  // A guard: a line both texts hold alike is kept, not sent again, so
-  // another writer's edit inside it lands where it was made.
-  test("Overwrite server text keeps a line both texts hold, and another writer's edit inside it lands where it was made", async () => {
+  // A guard: a line both texts hold alike is kept, not sent again. Another
+  // writer's edit inside it, taken before the overwrite, is not written over:
+  // the session asks again, and the server's text keeps that edit.
+  test("Overwrite server text does not send a line both texts hold, and another writer's edit inside it is asked about, not written over", async () => {
     const server = "a\nkeep\nb";
-    const { sock, view, end } = await overwrite(server, "x\nkeep\ny", "neither");
+    const mine = "x\nkeep\ny";
+    const { sock, view, session, end } = await overwrite(server, mine, "neither");
+    const [push] = sock.pushes() as unknown as Push[];
+    const replaced: string[] = [];
+    pushed(push!, server).iterChangedRanges((fromA, toA) => replaced.push(server.slice(fromA, toA)));
     sock.frame({ type: "updates", version: 3, updates: [{ clientID: "peer",
       changes: ChangeSet.of({ from: 4, insert: "!" }, server.length).toJSON() }] });
     sock.frame({ type: "push-stale", version: 4 });
     await micro();
-    const shown = view.state.doc.toString();
+    const met = { shown: view.state.doc.toString(), pushes: sock.pushes().length, asks: session.firstAttachChoicePending() };
+    // Use server text: the other writer's edit is where it was made.
+    expect(session.chooseFirstAttach("reload")).toBe(true);
+    await micro();
+    const taken = view.state.doc.toString();
     end();
 
-    expect(shown).toBe("x\nke!ep\ny");
+    expect({ replaced, met, taken }).toEqual({ replaced: ["a\n", "\nb"], met: { shown: mine, pushes: 1, asks: true }, taken: "a\nke!ep\nb" });
   });
 
   test("Overwrite server text over more distinct lines than a line diff tells apart replaces the one run of changed lines", async () => {
@@ -508,3 +533,411 @@ describe("a change the page builds from two texts to send", () => {
   });
 });
 
+/// How a push that waits is answered while the editor shows text no collab
+/// carried over it:
+///   - "answer": the editor is remounted before the push's own echo and
+///     answer arrive, and the session attaches the new editor's text over the
+///     text the push made;
+///   - "redial": the socket is lost first, and the next socket's snapshot
+///     holds the text the push made, under the editor that sent the push.
+type Answered = "answer" | "redial";
+
+type Remounted = { sock: FakeSocket; view: EditorView; tab: ReturnType<typeof fileTab>; session: NonNullable<ReturnType<typeof acquireDocSession>>; end: () => void };
+
+/// A tab attached to a server whose text becomes `base` by the tab's one
+/// push, and whose editor shows `mine` before that push is answered: `base`
+/// with what the person typed since. Returns the socket the push's answer
+/// came on, where the session sends that typing as an edit on `base`, at
+/// version 1.
+async function remounted(base: string, mine: string, how: Answered): Promise<Remounted> {
+  tabs += 1;
+  // The push takes a mark off the end, so its text is `base`.
+  const start = `${base}!`;
+  const tab = fileTab({ id: `line-hunks-${tabs}`, content: start, saved: start, savedMtimeNs: "1000000000", mode: "source" });
+  const session = acquireDocSession(tab);
+  expect(session).not.toBeNull();
+  const first = sockets[sockets.length - 1]!;
+  const parent = document.createElement("div");
+  document.body.append(parent);
+  const bind = (doc: string) => new EditorView({
+    parent,
+    state: EditorState.create({
+      doc,
+      extensions: [
+        session!.extension(),
+        EditorView.updateListener.of((u) => {
+          if (u.docChanged) tab.content = u.state.doc.toString();
+        }),
+      ],
+    }),
+  });
+  let view = bind(start);
+  await micro();
+  first.open();
+  first.frame({ type: "snapshot", path: tab.path, version: 0, doc: start, dirty: false, mtime_ns: "1000000000", cursors: [] });
+  await micro();
+  view.dispatch({ changes: { from: base.length, to: start.length } });
+  await micro();
+  const [push] = first.pushes() as unknown as Push[];
+  expect(push, "fixture: the first edit is pushed").toBeDefined();
+  expect(applied(start, pushed(push!, start)), "fixture: the push makes the base").toBe(base);
+  if (how === "answer") {
+    view.destroy();
+    view = bind(base);
+    await micro();
+  }
+  view.dispatch({ changes: { from: 0, to: base.length, insert: mine } });
+  await micro();
+  expect(first.pushes(), "fixture: nothing more is sent while the push waits").toHaveLength(1);
+  let sock = first;
+  if (how === "answer") {
+    first.frame({ type: "updates", version: 0, updates: push!.updates });
+    first.frame({ type: "push-ok", version: 1 });
+  } else {
+    first.readyState = 3;
+    first.onclose?.();
+    await vi.advanceTimersByTimeAsync(5_000);
+    sock = sockets[sockets.length - 1]!;
+    expect(sock, "fixture: the session dials again").not.toBe(first);
+    sock.open();
+    sock.frame({ type: "snapshot", path: tab.path, version: 1, doc: base, dirty: true, mtime_ns: "1000000000", cursors: [] });
+  }
+  await micro();
+  const shown = view;
+  return { sock, view: shown, tab, session: session!, end: () => { shown.destroy(); parent.remove(); resetDocSyncForTests(); } };
+}
+
+/// What a tab that holds its text and asks reads as.
+function held(r: Remounted, sentBefore: number) {
+  return { shown: r.view.state.doc.toString(), asks: r.session.firstAttachChoicePending(), reason: r.tab.doc?.choiceReason ?? null,
+    sent: r.sock.pushes().length - sentBefore, saved: r.tab.saved, version: r.tab.authorityVersion ?? null };
+}
+
+describe("the text of an editor no collab carried while a push waited, sent as an edit", () => {
+  beforeEach(() => { vi.useFakeTimers(); });
+  afterEach(() => { vi.useRealTimers(); });
+
+  const HOW: Answered[] = ["answer", "redial"];
+
+  // A line typed between two lines, and the change another writer makes to
+  // the line beside it before the server reads the edit, which the server
+  // then answers stale. `theirs` is that change as chan-server builds one of a
+  // text it learned whole.
+  const TYPED: { base: string; mine: string; typed: string; theirs: { from: number; to: number; insert: string }; what: string }[] = [
+    { base: "[T1]\n[T3]", mine: "[T1]\n[T2]\n[T3]", typed: "[T2]", theirs: { from: 4, to: 9, insert: "" }, what: "takes the last line out" },
+    { base: "alpha\nbeta\ngamma", mine: "alpha\nbeta two\nbeta\ngamma", typed: "beta two",
+      theirs: { from: 6, to: 11, insert: "BETA\n" }, what: "rewrites the line after it" },
+    { base: "one\ntwo\nthree", mine: "one\ntwo\ntwo and a half\nthree", typed: "two and a half",
+      theirs: { from: 7, to: 13, insert: "\nTHREE" }, what: "rewrites the last line" },
+    // A line the tab changed in place, and another writer's change inside it.
+    { base: "the quick brown fox", mine: "the quick brown dog", typed: "the quick brown dog",
+      theirs: { from: 4, to: 4, insert: "very " }, what: "puts a word in that line" },
+    { base: "the quick brown fox", mine: "the quick brown dog", typed: "the quick brown dog",
+      theirs: { from: 4, to: 10, insert: "" }, what: "takes a word out of that line" },
+  ];
+
+  describe.each(HOW)("the push answered by: %s", (how) => {
+    test.each(TYPED.slice(0, 3))("$typed typed between two lines of $base is sent as that line", async ({ base, mine, typed }) => {
+      const { sock, end } = await remounted(base, mine, how);
+      const push = (sock.pushes() as unknown as Push[]).at(-1);
+      end();
+      expect(push?.version, "the typing is sent on the text the push made").toBe(1);
+      const changes = pushed(push!, base);
+      const inserted: string[] = [];
+      changes.iterChanges((_fromA, _toA, _fromB, _toB, text) => inserted.push(text.toString()));
+      expect({ makes: applied(base, changes), parts: keptPartLines(base, changes), inserted }).toEqual({
+        makes: mine, parts: [], inserted: [`${typed}\n`],
+      });
+    });
+
+    // The edit is the difference of two texts, not what the person typed, so
+    // it is not mapped under another writer's update: the editor keeps the
+    // person's text, the tab names the text the edit was built from, the
+    // session asks which text to keep, and nothing is sent again.
+    test.each(TYPED)("$typed in $base is held, and not sent again, where another writer $what first", async ({ base, mine, theirs }) => {
+      const r = await remounted(base, mine, how);
+      const before = r.sock.pushes().length;
+      r.sock.frame({ type: "updates", version: 1, updates: [{ clientID: "$disk", changes: ChangeSet.of(theirs, base.length).toJSON() }] });
+      await micro();
+      const atUpdate = held(r, before);
+      r.sock.frame({ type: "push-stale", version: 2 });
+      await micro();
+      const atAnswer = held(r, before);
+      r.end();
+
+      const asked = { shown: mine, asks: true, reason: "combine", sent: 0, saved: base, version: 1 };
+      expect({ atUpdate, atAnswer }).toEqual({ atUpdate: asked, atAnswer: asked });
+    });
+
+    test("a stale answer heard before the update it names holds the editor's text at once", async () => {
+      const [{ base, mine, theirs }] = TYPED as [typeof TYPED[number]];
+      const r = await remounted(base, mine, how);
+      const before = r.sock.pushes().length;
+      r.sock.frame({ type: "push-stale", version: 2 });
+      await micro();
+      const atAnswer = held(r, before);
+      r.sock.frame({ type: "updates", version: 1, updates: [{ clientID: "$disk", changes: ChangeSet.of(theirs, base.length).toJSON() }] });
+      await micro();
+      const atUpdate = held(r, before);
+      r.end();
+
+      const asked = { shown: mine, asks: true, reason: "combine", sent: 0, saved: base, version: 1 };
+      expect({ atAnswer, atUpdate }).toEqual({ atAnswer: asked, atUpdate: asked });
+    });
+
+    // The mark is the unconfirmed edit's, and ends with it: once the server
+    // has taken the edit, what the person types next is carried as the change
+    // it is, over another writer's update too.
+    test("once the server has taken the edit, what is typed next is carried over another writer's update", async () => {
+      const [{ base, mine }] = TYPED as [typeof TYPED[number]];
+      const r = await remounted(base, mine, how);
+      const [edit] = (r.sock.pushes() as unknown as Push[]).slice(-1);
+      r.sock.frame({ type: "updates", version: 1, updates: edit!.updates });
+      r.sock.frame({ type: "push-ok", version: 2 });
+      await micro();
+      r.view.dispatch({ changes: { from: r.view.state.doc.length, insert: "\nlast" } });
+      await micro();
+      // Another writer puts a line first, before the server reads that push.
+      r.sock.frame({ type: "updates", version: 2, updates: [{ clientID: "peer", changes: ChangeSet.of({ from: 0, insert: "first\n" }, mine.length).toJSON() }] });
+      r.sock.frame({ type: "push-stale", version: 3 });
+      await micro();
+      const reading = { shown: r.view.state.doc.toString(), asks: r.session.firstAttachChoicePending(),
+        resent: (r.sock.pushes() as unknown as Push[]).at(-1)?.version };
+      r.end();
+
+      expect(reading).toEqual({ shown: `first\n${mine}\nlast`, asks: false, resent: 3 });
+    });
+
+    // The edit keeps its mark where a snapshot of the same text has the
+    // session attach the editor's unconfirmed edits again: they still begin
+    // with the difference of two texts.
+    test("attached again over a snapshot of the same text, the edit is still held where another writer's update is taken first", async () => {
+      const [{ base, mine, theirs }] = TYPED as [typeof TYPED[number]];
+      const r = await remounted(base, mine, how);
+      r.sock.frame({ type: "snapshot", path: r.tab.path, version: 7, doc: base, dirty: true, mtime_ns: "1000000000", cursors: [] });
+      r.sock.frame({ type: "push-stale", version: 7 });
+      await micro();
+      const again = (r.sock.pushes() as unknown as Push[]).at(-1)!;
+      expect({ version: again.version, makes: applied(base, pushed(again, base)), asks: r.session.firstAttachChoicePending() },
+        "fixture: the edit is attached again and sent on the snapshot").toEqual({ version: 7, makes: mine, asks: false });
+      const before = r.sock.pushes().length;
+      r.sock.frame({ type: "updates", version: 7, updates: [{ clientID: "$disk", changes: ChangeSet.of(theirs, base.length).toJSON() }] });
+      r.sock.frame({ type: "push-stale", version: 8 });
+      await micro();
+      const reading = held(r, before);
+      r.end();
+
+      expect(reading).toEqual({ shown: mine, asks: true, reason: "combine", sent: 0, saved: base, version: 7 });
+    });
+
+    test("every pair of the fixture is sent as whole changed lines", async () => {
+      let checked = 0;
+      for (const c of [...fixture.hand, ...fixture.cases]) {
+        if (c.old === c.new) continue;
+        const { sock, end } = await remounted(c.old, c.new, how);
+        const push = (sock.pushes() as unknown as Push[]).at(-1);
+        end();
+        expect(push?.version, JSON.stringify(c)).toBe(1);
+        const changes = pushed(push!, c.old);
+        expect(applied(c.old, changes), JSON.stringify(c)).toBe(c.new);
+        expect(keptPartLines(c.old, changes), JSON.stringify(c)).toEqual([]);
+        checked += 1;
+      }
+      expect(checked).toBeGreaterThan(100);
+    });
+  });
+});
+
+/// A line typed above a line that begins with the same characters, and a
+/// peer's edit inside the old line that the server takes before it reads the
+/// page's edit. The page's first push put "!" at the end. With `carried` the
+/// typed line is an edit collab carries (the push was answered first); without
+/// it the socket was lost before that answer, and the redial's snapshot shows
+/// the push landed, so the session sends the typed line as the difference of
+/// two texts.
+async function aboveALineAlike(carried: boolean) {
+  tabs += 1;
+  const start = "alpha\nbeta\ngamma";
+  const tab = fileTab({ id: `line-hunks-${tabs}`, content: start, saved: start, savedMtimeNs: "1000000000", mode: "source" });
+  const session = acquireDocSession(tab)!;
+  let sock = sockets[sockets.length - 1]!;
+  const parent = document.createElement("div");
+  document.body.append(parent);
+  const view = new EditorView({ parent, state: EditorState.create({ doc: start, extensions: [session.extension(),
+    EditorView.updateListener.of((u) => { if (u.docChanged) tab.content = u.state.doc.toString(); })] }) });
+  await micro();
+  sock.open();
+  sock.frame({ type: "snapshot", path: tab.path, version: 0, doc: start, dirty: false, mtime_ns: "1000000000", cursors: [] });
+  await micro();
+  view.dispatch({ changes: { from: start.length, insert: "!" } });
+  await micro();
+  const [first] = sock.pushes() as unknown as Push[];
+  if (carried) {
+    sock.frame({ type: "updates", version: 0, updates: first!.updates });
+    sock.frame({ type: "push-ok", version: 1 });
+    await micro();
+  } else {
+    sock.readyState = 3;
+    sock.onclose?.();
+  }
+  view.dispatch({ changes: { from: 6, insert: "beta two\n" } });
+  await micro();
+  if (!carried) {
+    await vi.advanceTimersByTimeAsync(5_000);
+    sock = sockets[sockets.length - 1]!;
+    sock.open();
+    sock.frame({ type: "snapshot", path: tab.path, version: 1, doc: `${start}!`, dirty: true, mtime_ns: "1000000000", cursors: [] });
+    await micro();
+  }
+  const edit = (sock.pushes() as unknown as Push[]).at(-1)!;
+  const sentBefore = sock.pushes().length;
+  // The peer turns the old line's "b" into "B", and the server takes that
+  // before it reads the page's edit, which it answers stale.
+  sock.frame({ type: "updates", version: 1, updates: [{ clientID: "peer",
+    changes: ChangeSet.of({ from: 6, to: 7, insert: "B" }, `${start}!`.length).toJSON() }] });
+  sock.frame({ type: "push-stale", version: 2 });
+  await micro();
+  return { tab, session, sock, view, edit, sentBefore, end: () => { view.destroy(); parent.remove(); resetDocSyncForTests(); } };
+}
+
+describe("a line typed above a line that begins with the same characters, met by a peer's edit inside the old line", () => {
+  beforeEach(() => { vi.useFakeTimers(); });
+  afterEach(() => { vi.useRealTimers(); });
+
+  test("carried by collab, the typed line and the peer's edit each stay on their own line", async () => {
+    const r = await aboveALineAlike(true);
+    const again = (r.sock.pushes() as unknown as Push[]).at(-1)!;
+    const reading = { shown: r.view.state.doc.toString(), asks: r.session.firstAttachChoicePending(), resent: again.version,
+      makes: applied("alpha\nBeta\ngamma!", pushed(again, "alpha\nBeta\ngamma!")) };
+    r.end();
+
+    expect(reading).toEqual({ shown: "alpha\nbeta two\nBeta\ngamma!", asks: false, resent: 2, makes: "alpha\nbeta two\nBeta\ngamma!" });
+  });
+
+  test("sent as the difference of two texts, it goes as the typed line, and the peer's edit changes neither writer's line: the session holds the tab's text and asks", async () => {
+    const r = await aboveALineAlike(false);
+    const reading = { edit: r.edit.updates.map((u) => u.changes), version: r.edit.version, shown: r.view.state.doc.toString(),
+      asks: r.session.firstAttachChoicePending(), reason: r.tab.doc?.choiceReason ?? null, sent: r.sock.pushes().length - r.sentBefore,
+      saved: r.tab.saved };
+    // Use server text: the peer's edit is on the line it was made on.
+    const chose = r.session.chooseFirstAttach("reload");
+    await micro();
+    const taken = r.view.state.doc.toString();
+    r.end();
+
+    expect(reading).toEqual({
+      edit: [[6, [0, "beta two", ""], 11]], version: 1, shown: "alpha\nbeta two\nbeta\ngamma!", asks: true, reason: "combine", sent: 0,
+      saved: "alpha\nbeta\ngamma!",
+    });
+    expect({ chose, taken }).toEqual({ chose: true, taken: "alpha\nBeta\ngamma!" });
+  });
+
+  test("Overwrite server text then sends the tab's lines over the server's, as the person chose", async () => {
+    const r = await aboveALineAlike(false);
+    expect(r.session.chooseFirstAttach("overwrite")).toBe(true);
+    await micro();
+    const push = (r.sock.pushes() as unknown as Push[]).at(-1)!;
+    const reading = { version: push.version, makes: applied("alpha\nBeta\ngamma!", pushed(push, "alpha\nBeta\ngamma!")),
+      parts: keptPartLines("alpha\nBeta\ngamma!", pushed(push, "alpha\nBeta\ngamma!")), asks: r.session.firstAttachChoicePending() };
+    r.end();
+
+    expect(reading).toEqual({ version: 2, makes: "alpha\nbeta two\nbeta\ngamma!", parts: [], asks: false });
+  });
+});
+
+describe("text typed before the session's first snapshot, attached as the difference from the server's text", () => {
+  /// A tab that holds `mine` over the saved text `base` meets a server that
+  /// still holds `base`: the session attaches the tab's text as an edit on it.
+  async function typedBeforeAttach(base: string, mine: string) {
+    tabs += 1;
+    const tab = fileTab({ id: `line-hunks-${tabs}`, content: mine, saved: base, savedMtimeNs: "1000000000", mode: "source" });
+    const session = acquireDocSession(tab)!;
+    const sock = sockets[sockets.length - 1]!;
+    const parent = document.createElement("div");
+    document.body.append(parent);
+    const view = new EditorView({ parent, state: EditorState.create({ doc: mine, extensions: [session.extension(),
+      EditorView.updateListener.of((u) => { if (u.docChanged) tab.content = u.state.doc.toString(); })] }) });
+    await micro();
+    sock.open();
+    sock.frame({ type: "snapshot", path: tab.path, version: 0, doc: base, dirty: false, mtime_ns: "1000000000", cursors: [] });
+    await micro();
+    const [push] = sock.pushes() as unknown as Push[];
+    expect(push === undefined ? null : applied(base, pushed(push, base)), "fixture: the tab's text is sent as an edit on the server's").toBe(mine);
+    return { tab, session, sock, view, push: push!, end: () => { view.destroy(); parent.remove(); resetDocSyncForTests(); } };
+  }
+
+  const base = "alpha\nbeta\ngamma";
+  const mine = "alpha\nbeta two\nbeta\ngamma";
+
+  test("another writer's update taken first is not mapped under it: the tab keeps its text and the session asks", async () => {
+    const r = await typedBeforeAttach(base, mine);
+    r.sock.frame({ type: "updates", version: 0, updates: [{ clientID: "peer",
+      changes: ChangeSet.of({ from: 6, to: 7, insert: "B" }, base.length).toJSON() }] });
+    r.sock.frame({ type: "push-stale", version: 1 });
+    await micro();
+    const reading = { shown: r.view.state.doc.toString(), asks: r.session.firstAttachChoicePending(), reason: r.tab.doc?.choiceReason ?? null,
+      pushes: r.sock.pushes().length, saved: r.tab.saved, version: r.tab.authorityVersion ?? null };
+    r.end();
+
+    expect(reading).toEqual({ shown: mine, asks: true, reason: "combine", pushes: 1, saved: base, version: 0 });
+  });
+
+  test("once the server has taken it, what is typed next is carried over another writer's update", async () => {
+    const r = await typedBeforeAttach(base, mine);
+    r.sock.frame({ type: "updates", version: 0, updates: r.push.updates });
+    r.sock.frame({ type: "push-ok", version: r.push.updates.length });
+    await micro();
+    r.view.dispatch({ changes: { from: mine.length, insert: "\nlast" } });
+    await micro();
+    const version = r.push.updates.length;
+    r.sock.frame({ type: "updates", version, updates: [{ clientID: "peer",
+      changes: ChangeSet.of({ from: 15, to: 16, insert: "B" }, mine.length).toJSON() }] });
+    r.sock.frame({ type: "push-stale", version: version + 1 });
+    await micro();
+    const reading = { shown: r.view.state.doc.toString(), asks: r.session.firstAttachChoicePending(),
+      resent: (r.sock.pushes() as unknown as Push[]).at(-1)?.version };
+    r.end();
+
+    expect(reading).toEqual({ shown: "alpha\nbeta two\nBeta\ngamma\nlast", asks: false, resent: version + 1 });
+  });
+});
+
+describe("an editor's own unconfirmed edits, attached again over a snapshot of the same text", () => {
+  // The edits are the change sets the person made, not a difference of two
+  // texts, so they are carried over another writer's update as any edit is.
+  test("are carried over another writer's update, with nothing asked", async () => {
+    tabs += 1;
+    const tab = fileTab({ id: `line-hunks-${tabs}`, content: "hello", saved: "hello", savedMtimeNs: "1000000000", mode: "source" });
+    const session = acquireDocSession(tab)!;
+    const sock = sockets[sockets.length - 1]!;
+    const parent = document.createElement("div");
+    document.body.append(parent);
+    const view = new EditorView({ parent, state: EditorState.create({ doc: "hello", extensions: [session.extension(),
+      EditorView.updateListener.of((u) => { if (u.docChanged) tab.content = u.state.doc.toString(); })] }) });
+    await micro();
+    sock.open();
+    sock.frame({ type: "snapshot", path: tab.path, version: 0, doc: "hello", dirty: false, mtime_ns: "1000000000", cursors: [] });
+    await micro();
+    view.dispatch({ changes: { from: 5, insert: "A" } });
+    await micro();
+    expect(sock.pushes(), "fixture: the edit is pushed").toHaveLength(1);
+    // The server's object counts the same text at another version, and says
+    // so on the push's own socket, then answers the push stale.
+    sock.frame({ type: "snapshot", path: tab.path, version: 3, doc: "hello", dirty: false, mtime_ns: "1000000000", cursors: [] });
+    sock.frame({ type: "push-stale", version: 3 });
+    await micro();
+    const again = (sock.pushes() as unknown as Push[]).at(-1)!;
+    expect({ pushes: sock.pushes().length, version: again.version, makes: applied("hello", pushed(again, "hello")) },
+      "fixture: the edit is attached again and sent on the snapshot").toEqual({ pushes: 2, version: 3, makes: "helloA" });
+    sock.frame({ type: "updates", version: 3, updates: [{ clientID: "peer", changes: ChangeSet.of({ from: 0, insert: "P" }, 5).toJSON() }] });
+    sock.frame({ type: "push-stale", version: 4 });
+    await micro();
+    const reading = { shown: view.state.doc.toString(), asks: session.firstAttachChoicePending(),
+      resent: (sock.pushes() as unknown as Push[]).at(-1)?.version };
+    view.destroy();
+    parent.remove();
+    resetDocSyncForTests();
+
+    expect(reading).toEqual({ shown: "PhelloA", asks: false, resent: 4 });
+  });
+});
