@@ -13656,15 +13656,85 @@ mod text_safety_tests {
     /// its own (its read was served by another window's session), can land
     /// after the same page's first attach to the file. The snapshot the page
     /// judges was built before the write; the write is applied as a `$http`
-    /// update at the version the page holds; the page's first push, the
-    /// same edit found by comparing texts, is stale. `@codemirror/collab`
-    /// then rebases the page's unconfirmed edit over the `$http` update that
-    /// carried it and sends it again, which the last push here is.
+    /// update at the version the page holds, which the page hears; the
+    /// page's first push, the same edit found by comparing texts, is
+    /// answered `push-stale` and applies nothing. A page of this release
+    /// sends nothing more: the edit its first attach built from two texts is
+    /// held when another writer's update arrives before its echo, and the
+    /// person is asked. The session holds the edit once.
     #[tokio::test]
-    #[ignore = "known defect: a classic write sent before the tab's first attach that reaches \
-                the server after it is applied as a new save, and the page's push of the \
-                same edit lands a second time; the attach fence refuses only a write that \
-                arrived before the attach"]
+    async fn a_late_classic_write_naming_the_version_lands_once_and_the_first_attach_edit_is_stale()
+    {
+        let (_cfg, _root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("n.md", "hello").unwrap();
+        let (_other, _other_frames, _) = attach_page(&state, "n.md", "w-other").await;
+        let (_, read) = http(&state, "GET", "/api/fs/n.md", "").await;
+        let version = read["authority_version"].as_u64().expect("a version");
+        let epoch = read["authority_epoch"].as_str().expect("an id").to_string();
+        let token = read["mtime_ns"].as_str().expect("a token").to_string();
+
+        // The tab saves helloY. Its answer is lost; the request is still on
+        // its way when the page attaches the tab.
+        let (page, mut frames, snapshot) = attach_page(&state, "n.md", "w-page").await;
+        assert_eq!(snapshot["doc"], "hello");
+        let (written, _) = http(
+            &state,
+            "PUT",
+            &format!(
+                "/api/fs/n.md?expected_mtime_ns={token}&authority_version={version}&authority_epoch={epoch}"
+            ),
+            "helloY",
+        )
+        .await;
+        // The page judged its snapshot by text: Y is its unsent edit.
+        page.push(0, Some(&epoch), vec![update("page", json!([5, [0, "Y"]]))])
+            .unwrap();
+        let heard: Vec<(String, Option<u64>, Vec<String>)> = drain(&mut frames)
+            .iter()
+            .filter(|frame| {
+                ["updates", "push-ok", "push-stale"].contains(&frame["type"].as_str().unwrap_or(""))
+            })
+            .map(|frame| {
+                (
+                    frame["type"].as_str().unwrap_or_default().to_string(),
+                    frame["version"].as_u64(),
+                    frame["updates"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|update| update["clientID"].as_str().unwrap_or_default().to_string())
+                        .collect(),
+                )
+            })
+            .collect();
+
+        assert_eq!(
+            (written, heard, session_text(&state, "n.md")),
+            (
+                StatusCode::OK,
+                vec![
+                    ("updates".to_string(), Some(0), vec!["$http".to_string()]),
+                    ("push-stale".to_string(), Some(1), Vec::new()),
+                ],
+                "helloY".to_string(),
+            ),
+            "(the write, the updates and push answers the page heard, the session's text)"
+        );
+    }
+
+    /// The same late write, met by a page of v0.137, which sends its first
+    /// attach's edit again: `@codemirror/collab` rebases the page's
+    /// unconfirmed edit over the `$http` update that carried it and pushes it
+    /// at the new version, which the last push here is, and the edit lands a
+    /// second time. A page of this release holds that edit and asks instead
+    /// (`a_late_classic_write_naming_the_version_lands_once_and_the_first_attach_edit_is_stale`),
+    /// so only the previous release's page sends this second push.
+    #[tokio::test]
+    #[ignore = "known defect with a v0.137 page only: it sends its first attach edit again, \
+                rebased over the late classic write that carried it, and the edit lands a \
+                second time; this release's page holds that edit and asks, sending no second \
+                push; the attach fence refuses only a write that arrived before the attach"]
     async fn known_defect_a_late_classic_write_naming_the_version_doubles_the_first_attach_edit() {
         let (_cfg, _root, state) = divert_app();
         let workspace = state.try_workspace().unwrap();
