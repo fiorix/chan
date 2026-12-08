@@ -2164,10 +2164,10 @@ describe("a live drawing", () => {
   });
 
   // With no board bound as the answer comes, as across a remount inside the
-  // session's linger, the buffer the next board is seeded from takes the
-  // answer's scene in place of what was given up, and that board's bind
-  // lays the session's scene, the peer's edit in it, over it. The tab keeps
-  // the session's version, and nothing given up is sent.
+  // session's linger, the tab takes the answer whole, its version included,
+  // in place of what was given up, and the next board's bind lays the
+  // session's scene, the peer's edit in it, over it. Nothing given up is
+  // sent.
   test("a stroke drawn while Reload from disk asked, then the Reload's update and a peer's edit heard, and the board remounted across its answer: the next board keeps the peer's edit, sends nothing it gave up, and nothing says the Reload was not applied", async () => {
     const THEIRS = { id: "theirs", type: "rectangle", version: 1, versionNonce: 9, isDeleted: false };
     const PEER_AFTER = { id: "peer-after", type: "rectangle", version: 1, versionNonce: 5, isDeleted: false };
@@ -2207,7 +2207,7 @@ describe("a live drawing", () => {
       buffer: liveIds((JSON.parse(live.content) as { elements: unknown[] }).elements), version: live.authorityVersion ?? null,
       conflicted: live.diskConflicted ?? false, dirty: isDirty(live), unflushed: isDocUnflushed(live.id),
       sockets: sceneSockets.length }).toEqual({
-      pushed: [], board: ["peer-after", "theirs"], notApplied: false, buffer: ["peer-after", "theirs"], version: 3,
+      pushed: [], board: ["peer-after", "theirs"], notApplied: false, buffer: ["peer-after", "theirs"], version: 2,
       conflicted: false, dirty: false, unflushed: false, sockets: 1,
     });
   });

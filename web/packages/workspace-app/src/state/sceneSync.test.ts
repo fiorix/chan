@@ -2944,18 +2944,18 @@ describe("a drawing's pushes while a resolution of its path is out", () => {
       });
     });
 
-    // With no board bound, the buffer is what the next board is seeded from:
-    // it takes the answer's scene in place of what was given up, the tab
-    // keeps the version the session heard, and that board's bind replays the
-    // session's scene, without the queued push's parts, over it. Nothing is
-    // said, and nothing given up is sent then or after.
-    test("with no board bound: the buffer takes the answer's scene, the tab the session's version, and the next board the session's scene without the queued push; nothing is said or sent", async () => {
+    // With no board bound, the session keeps nothing: the tab takes the
+    // answer whole, its version included, as at any Reload, so its buffer and
+    // the version it names are one scene. The session still replays its own
+    // scene to the next board, the peer's element in it and the queued push's
+    // parts out of it, over that buffer. Nothing is said, and nothing given up
+    // is sent then or after.
+    test("with no board bound: the tab takes the answer whole, its version included, and the next board the session's scene without the queued push; nothing is said or sent", async () => {
       const { f, said, chosen, from } = await queuedThenPassed();
       f.session.unbindCanvas(f.binding);
       chosen.answer(answered(DISK, 3));
       await chosen.done;
-      const at = { content: f.tab.content === DISK, saved: f.tab.saved === DISK, version: f.tab.authorityVersion ?? null,
-        unflushed: isDocUnflushed(f.tab.id) };
+      const at = { content: f.tab.content === DISK, saved: f.tab.saved === DISK, version: f.tab.authorityVersion ?? null };
       const next = new FakeBinding();
       next.session = f.session;
       f.session.bindCanvas(next);
@@ -2964,9 +2964,30 @@ describe("a drawing's pushes while a resolution of its path is out", () => {
 
       expect({ said, at, replaced: f.binding.replaced.length, replayed: next.snapshots.map((s) => s.elements.map(held).sort()),
         sent: f.sock.frames("push").slice(from).length }).toEqual({
-        said: [], at: { content: true, saved: true, version: 4, unflushed: true }, replaced: 0,
+        said: [], at: { content: true, saved: true, version: 3 }, replaced: 0,
         replayed: [["a@3 deleted", "e1@2", "on-disk@2", "peer@1"]], sent: 0,
       });
+    });
+
+    // The session ends with no board bound, as when its linger runs out, and
+    // the tab is saved from its buffer, as from Source. The buffer holds the
+    // answer's scene, so the save names the answer's version: the server
+    // meets it as the write conflict, the peer's change being past it. Named
+    // at the session's version, the server's replace would take out the
+    // peer's change, which the buffer never showed.
+    test("with no board bound, then the session's end and a save of the buffer: the save names the answer's version", async () => {
+      const { f, chosen } = await queuedThenPassed();
+      f.session.unbindCanvas(f.binding);
+      chosen.answer(answered(DISK, 3));
+      await chosen.done;
+      releaseSceneSession(f.tab.id, { immediate: true });
+      const write = vi.spyOn(api, "write").mockResolvedValue({ mtime: 2, mtime_ns: "2" });
+      f.tab.content = `${DISK}\n`;
+      await saveTab(f.tab);
+
+      expect(write.mock.calls.map((call) => ({ buffer: call[1] === `${DISK}\n`, version: call[4] }))).toEqual([
+        { buffer: true, version: 3 },
+      ]);
     });
   });
 
