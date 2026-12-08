@@ -4721,15 +4721,32 @@ function draftFileStays(tab: Tab): boolean {
   return isDraftTab(tab) && !tab.fileMissing;
 }
 
-/// Whether the close of a tab whose draft is gone goes on. A tab that holds
-/// no unsaved text closes. Unsaved text has no other copy once the draft is
-/// gone, so the close asks before it drops that text, with the question the
-/// close of a workspace file's missing tab asks. Both are read from the tab
+/// Whether a draft's tab holds text that is not a new draft's: some text
+/// other than the seed chan-server writes into a new draft, which a close
+/// discards with nothing asked.
+function holdsDraftText(t: FileTab): boolean {
+  return t.content.trim().length > 0 && t.content !== NEW_DRAFT_SEED && t.content !== NEW_DIAGRAM_SEED;
+}
+
+/// Whether the close of a tab whose draft is gone goes on. The draft was the
+/// file of the tab's text, so once it is gone the tab holds the only copy of
+/// that text, whether it reads saved or not. The close asks before it drops
+/// text the tab has not saved, with the question the close of a workspace
+/// file's missing tab asks, and before it drops saved text that is not a new
+/// draft's seed, which it says is the only copy. A tab that holds nothing
+/// unsaved and no text but that seed closes. All of it is read from the tab
 /// the layout holds, which a move during the close's awaits can replace.
 async function closeGoneDraftTab(tab: FileTab): Promise<boolean> {
   const live = liveFileTabById(tab.id) ?? tab;
-  if (!holdsUnsavedText(live)) return true;
-  return confirmCloseWithoutSaving([live]);
+  if (holdsUnsavedText(live)) return confirmCloseWithoutSaving([live]);
+  if (!holdsDraftText(live)) return true;
+  return uiConfirm({
+    title: "Close without saving?",
+    message: `${tabLabel(live)} holds the only copy of its text: its draft was moved or deleted. Its text will be lost.`,
+    confirmLabel: "Close without saving",
+    cancelLabel: "Keep editing",
+    destructive: true,
+  });
 }
 
 async function handleDraftTabClose(tab: FileTab): Promise<boolean> {
@@ -4737,9 +4754,9 @@ async function handleDraftTabClose(tab: FileTab): Promise<boolean> {
   // on disk) has nothing to inspect, save, or discard. Close it like
   // any missing-file tab instead of 404-ing on inspectDraft and
   // trapping the tab open (no Cmd+W / Ctrl+D / X would dismiss it):
-  // at once where the tab holds nothing unsaved, and after a question
-  // where it does, since no draft flow can save that text and the tab
-  // holds its only copy.
+  // at once where the tab holds nothing but a new draft's seed, and
+  // after a question where it holds text, saved or not, since no draft
+  // flow can save that text and the tab holds its only copy.
   if (tab.fileMissing) return closeGoneDraftTab(tab);
   try {
     const contentIsEmpty = tab.content.trim().length === 0;
@@ -4786,9 +4803,9 @@ async function handleDraftTabClose(tab: FileTab): Promise<boolean> {
     return true;
   } catch (e) {
     // The draft is gone, so there is nothing left to inspect, save or
-    // discard: the tab closes as one whose file vanished does. Text the
-    // close did not save before it learned that (a drawing's that does not
-    // parse, as one case) is then the only copy, so the close asks first.
+    // discard: the tab closes as one whose file vanished does. Its text,
+    // saved into the draft or not, is then the only copy, so the close asks
+    // first.
     if (e instanceof DraftGoneError) {
       markFileMissing(liveFileTabById(tab.id) ?? tab);
       return closeGoneDraftTab(tab);

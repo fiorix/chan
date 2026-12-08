@@ -19,6 +19,7 @@ import {
   type LeafNode,
 } from "./tabs.svelte";
 import { fileTab, readTab, resetLayout } from "../__tests__/tabs";
+import { confirmState, resolveConfirm } from "./confirm.svelte";
 import { draftPath } from "../__tests__/drafts";
 
 /// Wait long enough for `scheduleMissingFileCheck`'s 150 ms
@@ -234,8 +235,9 @@ describe("closeTab - a draft whose file vanished is not trapped open", () => {
   // removed on disk), which puts the tab into the missing-file overlay. The
   // draft close flow must NOT call inspectDraft (it would be refused and
   // return false, trapping the tab so no Cmd+W / Ctrl+D / X could dismiss
-  // it).
-  test("closes the tab without inspecting the gone draft", async () => {
+  // it). The tab holds the only copy of the draft's text, so the close asks
+  // before it drops it, and its answer closes the tab.
+  test("asks about the only copy of its text, and closes the tab without inspecting the gone draft", async () => {
     const seed = fileTab({
       id: "tab-draft-gone",
       path: draftPath("untitled-3"),
@@ -247,7 +249,11 @@ describe("closeTab - a draft whose file vanished is not trapped open", () => {
     const inspectSpy = vi.spyOn(api, "inspectDraft");
     const discardSpy = vi.spyOn(api, "discardDraft");
 
-    await closeTab(pane.id, seed.id);
+    const closing = closeTab(pane.id, seed.id);
+    await vi.waitFor(() => expect(confirmState.open).toBe(true));
+    expect(confirmState.title).toBe("Close without saving?");
+    resolveConfirm(true);
+    await closing;
 
     // Read the live $state proxy, not the pre-insert `pane` reference.
     const livePane = layout.nodes[pane.id] as LeafNode;

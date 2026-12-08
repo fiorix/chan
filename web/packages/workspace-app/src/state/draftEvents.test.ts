@@ -14,6 +14,7 @@ import { fileTab, readTab, resetLayout } from "../__tests__/tabs";
 import { api, sessionWindowId } from "../api/client";
 import { ApiError } from "../api/errors";
 import type { DraftList } from "../api/types";
+import { confirmState, resolveConfirm } from "./confirm.svelte";
 import { refreshDrafts, resetDraftsForTests } from "./drafts.svelte";
 import { noteDraftCreated, onWatchEvent, pathPromptState, resolvePathPrompt, resyncDrafts } from "./store.svelte";
 import {
@@ -164,14 +165,21 @@ describe("a stale answer to what Save to the workspace asks of the draft first",
 });
 
 describe("closing a tab whose draft is gone", () => {
-  test("closes it with no dialog and nothing to discard", async () => {
+  // The draft held the file of the tab's text, so the tab holds the only
+  // copy: the close asks before it drops it, with no draft dialog.
+  test("asks about the only copy of its text, then closes it with no draft dialog and nothing to discard", async () => {
     const pane = resetLayout([clean("tab", DRAFT)]);
     vi.spyOn(api, "listDrafts").mockResolvedValue(listed());
     vi.spyOn(api, "inspectDraft").mockRejectedValue(stale());
     const discard = vi.spyOn(api, "discardDraft").mockResolvedValue(undefined);
 
-    await closeTab(pane.id, "tab");
+    const closing = closeTab(pane.id, "tab");
+    await vi.waitFor(() => expect(confirmState.open).toBe(true));
+    const asked = { title: confirmState.title, dialog: draftCloseState.open, open: readTab("tab") !== undefined };
+    resolveConfirm(true);
+    await closing;
 
+    expect.soft(asked).toEqual({ title: "Close without saving?", dialog: false, open: true });
     expect.soft(readTab("tab"), "the tab is closed").toBeUndefined();
     expect.soft(draftCloseState.open).toBe(false);
     expect.soft(discard).not.toHaveBeenCalled();

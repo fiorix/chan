@@ -28,8 +28,9 @@
 // closed buffer when that buffer was the file.
 //
 // A draft that is gone has nothing left to inspect, save or discard, so its
-// tab closes with no draft flow. Text that tab holds past its base has no
-// other copy, and the close asks before it drops it.
+// tab closes with no draft flow. Text that tab holds has no other copy,
+// whether the tab reads saved or not, and the close asks before it drops it,
+// unless it is a new draft's seed or nothing.
 
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
@@ -41,11 +42,13 @@ import * as notifications from "./notify.svelte";
 import { fileOps, onWatchEvent } from "./store.svelte";
 import {
   activePane,
+  cancelPaneMode,
   canReopenClosedTab,
   clearRecentlyClosedTabsForTest,
   closeFileTabAfterMove,
   closeTab,
   draftCloseState,
+  enterPaneMode,
   layout,
   openInPane,
   reloadTabFromDisk,
@@ -434,21 +437,25 @@ describe("the close of a draft that is gone", () => {
   /// runs no save of it before it inspects the draft.
   const UNPARSED = '{ "type": "excalidraw", "elements": [], }';
 
+  /// Mirror of the server's drawing draft seed.
+  const BOARD_SEED = '{"type":"excalidraw","version":2,"source":"chan","elements":[],"appState":{},"files":{}}';
+  type Holds = "text it has not saved" | "saved text" | "its seed";
+
   /// The two ways a close meets a gone draft. Each puts the tab in the
-  /// layout, holding text past its base or none, and answers the draft
-  /// routes as the server does; it returns the tab's text and the name the
-  /// question gives it.
+  /// layout, holding text past its base, saved text that is not a new
+  /// draft's seed, or that seed, and answers the draft routes as the server
+  /// does; it returns the tab's text and the name the question gives it.
   const GONE = [
-    ["a draft whose tab is marked missing", (unsaved: boolean, _routes: ReturnType<typeof draftRoutes>) => {
-      const content = unsaved ? "the only copy" : WHOLE;
-      resetLayout([fileTab({ id: GONE_TAB, path: DRAFT_PATH, content, saved: unsaved ? "" : WHOLE,
+    ["a draft whose tab is marked missing", (holds: Holds, _routes: ReturnType<typeof draftRoutes>) => {
+      const content = holds === "text it has not saved" ? "the only copy" : holds === "saved text" ? WHOLE : DRAFT_SEED;
+      resetLayout([fileTab({ id: GONE_TAB, path: DRAFT_PATH, content, saved: holds === "text it has not saved" ? "" : content,
         fileMissing: { path: DRAFT_PATH, fragment: "words on disk" } })], { id: PANE_ID });
       return { content, name: "draft.md" };
     }],
-    ["a drawing's draft that the close's inspect finds gone", (unsaved: boolean, routes: ReturnType<typeof draftRoutes>) => {
-      const content = unsaved ? UNPARSED : BOARD;
-      resetLayout([fileTab({ id: GONE_TAB, path: DRAWING_PATH, fileKind: "text", mode: "source", content, saved: BOARD,
-        savedMtime: 10 })], { id: PANE_ID });
+    ["a drawing's draft that the close's inspect finds gone", (holds: Holds, routes: ReturnType<typeof draftRoutes>) => {
+      const content = holds === "text it has not saved" ? UNPARSED : holds === "saved text" ? BOARD : BOARD_SEED;
+      resetLayout([fileTab({ id: GONE_TAB, path: DRAWING_PATH, fileKind: "text", mode: "source", content,
+        saved: holds === "its seed" ? BOARD_SEED : BOARD, savedMtime: 10 })], { id: PANE_ID });
       // The inspect is refused as stale, and the list the window then reads
       // has no such draft.
       routes.inspect.mockRejectedValue(new ApiError(409, "draft `untitled-9` session closed", { code: "draft_stale",
@@ -458,12 +465,25 @@ describe("the close of a draft that is gone", () => {
     }],
   ] as const;
 
+  /// What the close asks of a gone draft's tab that holds `holds`.
+  const question = (holds: Holds, name: string) => ({
+    title: "Close without saving?",
+    message: holds === "text it has not saved"
+      ? `${name} was not saved because its file was moved or deleted. Its changes will be lost.`
+      : `${name} holds the only copy of its text: its draft was moved or deleted. Its text will be lost.`,
+  });
+  /// A gone draft's text has no other copy, whether the tab reads saved or
+  /// not, in Hybrid Nav and out of it.
+  const ASKED = GONE.flatMap(([how, open]) => (["text it has not saved", "saved text"] as const).flatMap((holds) =>
+    ([false, true] as const).map((mode) => [how, holds, mode ? ", in Hybrid Nav" : "", open, mode] as const)));
+
   beforeEach(() => {
     resetDraftsForTests();
   });
 
   afterEach(() => {
     if (confirmState.open) resolveConfirm(false);
+    cancelPaneMode();
     resetDraftsForTests();
   });
 
@@ -474,30 +494,32 @@ describe("the close of a draft that is gone", () => {
     return { close, asked: confirmState.open ? { title: confirmState.title, message: confirmState.message } : null };
   }
 
-  test.each(GONE)("%s, under text the tab has not saved: the close asks, and Keep editing keeps the tab, its text and its missing state", async (_how, open) => {
+  test.each(ASKED)("%s, holding %s%s: the close asks, and Keep editing keeps the tab, its text and its missing state", async (_how, holds, _where, open, mode) => {
     const routes = draftRoutes();
-    const { content, name } = open(true, routes);
+    const { content, name } = open(holds, routes);
+    if (mode) enterPaneMode();
     const { close, asked } = await closing();
     if (confirmState.open) resolveConfirm(false);
     await close;
+    // Escape leaves the tab where the layout holds it.
+    if (mode) cancelPaneMode();
 
     const t = liveTab(GONE_TAB);
     expect({ asked, kept: t?.content ?? null, missing: t ? t.fileMissing !== null : null, dialog: draftCloseState.open,
       written: routes.write.mock.calls.length, discarded: routes.discard.mock.calls.length }).toEqual({
-      asked: {
-        title: "Close without saving?",
-        message: `${name} was not saved because its file was moved or deleted. Its changes will be lost.`,
-      },
-      kept: content, missing: true, dialog: false, written: 0, discarded: 0,
+      asked: question(holds, name), kept: content, missing: true, dialog: false, written: 0, discarded: 0,
     });
   });
 
-  test.each(GONE)("%s, under text the tab has not saved: Close without saving closes it", async (_how, open) => {
+  test.each(ASKED)("%s, holding %s%s: Close without saving closes it", async (_how, holds, _where, open, mode) => {
     const routes = draftRoutes();
-    open(true, routes);
+    open(holds, routes);
+    if (mode) enterPaneMode();
     const { close, asked } = await closing();
     if (confirmState.open) resolveConfirm(true);
     await close;
+    // A tab closed during the mode stays closed at Escape.
+    if (mode) cancelPaneMode();
 
     expect({ asked: asked?.title ?? null, open: liveTab(GONE_TAB) !== undefined, written: routes.write.mock.calls.length,
       discarded: routes.discard.mock.calls.length }).toEqual({
@@ -505,16 +527,46 @@ describe("the close of a draft that is gone", () => {
     });
   });
 
-  // A guard: a tab that holds nothing past its base has nothing to ask about.
-  test.each(GONE)("%s, under a tab that holds nothing unsaved: it closes with nothing asked", async (_how, open) => {
+  // A guard: a new draft's seed, or no text at all, is nothing to ask about.
+  test.each(GONE)("%s, holding only its seed: it closes with nothing asked", async (_how, open) => {
     const routes = draftRoutes();
-    open(false, routes);
+    open("its seed", routes);
     const { close, asked } = await closing();
     if (confirmState.open) resolveConfirm(false);
     await close;
 
     expect({ asked, open: liveTab(GONE_TAB) !== undefined, dialog: draftCloseState.open,
       discarded: routes.discard.mock.calls.length }).toEqual({ asked: null, open: false, dialog: false, discarded: 0 });
+  });
+
+  test.each([["no text", ""], ["only blank lines", "\n\n"]])("a draft whose tab is marked missing, holding %s: it closes with nothing asked", async (_what, content) => {
+    draftRoutes();
+    resetLayout([fileTab({ id: GONE_TAB, path: DRAFT_PATH, content, saved: content,
+      fileMissing: { path: DRAFT_PATH, fragment: null } })], { id: PANE_ID });
+    const { close, asked } = await closing();
+    if (confirmState.open) resolveConfirm(false);
+    await close;
+
+    expect({ asked, open: liveTab(GONE_TAB) !== undefined }).toEqual({ asked: null, open: false });
+  });
+
+  // The close saves a document's unsaved text before it inspects the draft.
+  // Where the inspect then finds the draft gone, that save went nowhere the
+  // person can open: the text is still the tab's alone.
+  test("a document's draft that the close's inspect finds gone, holding saved text: the close asks", async () => {
+    const routes = draftRoutes();
+    resetLayout([fileTab({ id: GONE_TAB, path: DRAFT_PATH, content: WHOLE, saved: WHOLE, savedMtime: 10 })], { id: PANE_ID });
+    routes.inspect.mockRejectedValue(new ApiError(409, "draft `untitled-9` session closed", { code: "draft_stale",
+      name: "untitled-9" }));
+    vi.spyOn(api, "listDrafts").mockResolvedValue({ drafts: [], warnings: [] });
+    const { close, asked } = await closing();
+    if (confirmState.open) resolveConfirm(false);
+    await close;
+
+    const t = liveTab(GONE_TAB);
+    expect({ asked, kept: t?.content ?? null, missing: t ? t.fileMissing !== null : null }).toEqual({
+      asked: question("saved text", "draft.md"), kept: WHOLE, missing: true,
+    });
   });
 });
 
