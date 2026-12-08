@@ -69,6 +69,7 @@ import {
   type PushSettlement,
   type ResolutionTook,
   type ResolvedText,
+  noteLocalEdit,
 } from "./tabs.svelte";
 
 /// Feature flag. Default ON; localStorage `chan.scenesync = "0"` opts a
@@ -477,6 +478,10 @@ export class SceneSession {
   /// scene, so `flush()` can resolve immediately when there is nothing
   /// unflushed.
   private serverDirty = false;
+  /// The highest version of each element the board has offered, and the
+  /// last appState it offered (`noteOffer`).
+  private offeredVersions = new Map<string, number>();
+  private offeredAppState: string | null = null;
   /// Whether the authority held a disk conflict at the last snapshot this
   /// session took. Only a snapshot says so, and it is this session's word of
   /// the conflict where a resolution's answer says another
@@ -807,6 +812,7 @@ export class SceneSession {
   /// authority to confirm a claim. A push the session takes carries the
   /// claim when none on the wire or queued does.
   pushScene(elements: WireElement[], appState?: WireAppState, files?: WireFiles): boolean {
+    this.noteOffer(elements, appState);
     if (appState !== undefined && this.keepsAppStateClaim()) {
       this.appStateClaim = { ...this.appStateClaim, ...appState };
     }
@@ -1284,9 +1290,34 @@ export class SceneSession {
     return resolutionsOut.has(this.path) || this.removedHeld;
   }
 
+  /// The person's edits of the board, as its offers bring them: an element
+  /// at a version the board has not offered before, or an appState it has
+  /// not offered. A board offers again what stayed local after a remote
+  /// change, which is no new edit (`noteLocalEdit`).
+  private noteOffer(elements: WireElement[], appState: WireAppState | undefined): void {
+    let edited = false;
+    for (const el of elements) {
+      const id = el.id as string;
+      const version = typeof el.version === "number" ? el.version : 0;
+      if ((this.offeredVersions.get(id) ?? -1) < version) {
+        this.offeredVersions.set(id, version);
+        edited = true;
+      }
+    }
+    if (appState !== undefined) {
+      const key = JSON.stringify(appState);
+      if (key !== this.offeredAppState) {
+        this.offeredAppState = key;
+        edited = true;
+      }
+    }
+    if (edited) noteLocalEdit(this.tabId);
+  }
+
   /// The tab takes the disk's scene through a conflict's resolution, which
   /// runs no load: its buffer is the answer's, and its board is seeded again
-  /// from it. What this session held of the scene that goes is void with it.
+  /// from it. What this session held of the scene that goes is void with it,
+  /// and the server holds nothing unwritten of the scene it took.
   /// The appState claim ends (`endAppStateClaim`). The queued push is
   /// dropped: its elements are of the scene the person gave up, and sent
   /// after the Reload they would come back on the server alone, on no board.
@@ -1296,6 +1327,9 @@ export class SceneSession {
   tookDisk(): void {
     this.endAppStateClaim();
     this.heldForResolution = false;
+    // The disk's scene is the file's: the server holds nothing unwritten of
+    // it, whatever an update of the Reload said before its answer.
+    this.serverDirty = false;
     if (this.queued === null) return;
     this.queued = null;
     if (!this.pushInFlight) this.clearPushInFlight("settled");

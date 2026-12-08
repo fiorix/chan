@@ -603,10 +603,13 @@ function put(path: string, content: string, mtimeNs: string | null, mtime: numbe
   }
   const file = w.files.get(path);
   if (!file || content !== file.text) {
-    // A write that names nothing of the file it would replace (no time, no
-    // base text) creates only, asked to or not.
-    const namesNoFile = mtimeNs === null && mtime === null && loaded === null;
-    if ((ifAbsent || namesNoFile) && file) throw refusal(409, undefined, file);
+    // Create only, as chan-server judges it with no session
+    // (`creates_only_without_a_session`): a write asked to create only, and
+    // one that names a session's version or object but no file time and no
+    // base text, which says nothing of the file it would replace. A write
+    // that names nothing at all overwrites.
+    const createsOnly = ifAbsent || ((version !== null || epoch !== null) && mtimeNs === null && mtime === null && loaded === null);
+    if (createsOnly && file) throw refusal(409, undefined, file);
     if (loaded !== null) {
       if (!file || lf(file.text) !== lf(loaded)) throw refusal(409, undefined, file);
     } else if (timeDiffers(file ? ns(file.mtime) : null)) {
@@ -1749,17 +1752,26 @@ describe("the explorer runs what it is given", () => {
     }
   });
 
-  test("the model's files route creates only for a write that names nothing of the file", async () => {
+  // As chan-server judges a write no session takes
+  // (`creates_only_without_a_session`): create only where asked, and where
+  // the write names a session's version or object but no file time and no
+  // base text; a write that names nothing at all overwrites.
+  test("the model's files route creates only where chan-server does, and a bare write overwrites", async () => {
     await begin();
-    const write = (content: string) => put(PATH_A, content, null, null, null, null, null, false, (w.ticks += 1));
-    let refused: unknown;
-    try { write("other"); } catch (e) { refused = e; }
+    const refusedBy = (write: () => unknown): unknown => { try { write(); return null; } catch (e) { return e; } };
+    const tick = () => (w.ticks += 1);
+    const asked = refusedBy(() => put(PATH_A, "asked", null, null, null, null, null, true, tick()));
+    const versioned = refusedBy(() => put(PATH_A, "versioned", null, null, 3, null, null, false, tick()));
+    const bare = refusedBy(() => put(PATH_A, "bare", null, null, null, null, null, false, tick()));
+    const file = w.files.get(PATH_A)?.text;
     w.files.delete(PATH_A);
-    const created = write("other");
+    const created = put(PATH_A, "created", null, null, 3, null, null, false, tick());
     await end();
 
-    expect(refused).toMatchObject({ status: 409, data: { code: "write_conflict" } });
-    expect({ created: created.authority_version, file: w.files.get(PATH_A)?.text }).toEqual({ created: null, file: "other" });
+    expect({ asked, versioned, bare, file, created: created.authority_version, after: w.files.get(PATH_A)?.text }).toEqual({
+      asked: expect.objectContaining({ status: 409 }), versioned: expect.objectContaining({ status: 409 }), bare: null,
+      file: "bare", created: null, after: "created",
+    });
   });
 
   test("the model's move refuses over unwritten edits before it looks for a file, naming the whole path, and marks nothing", async () => {

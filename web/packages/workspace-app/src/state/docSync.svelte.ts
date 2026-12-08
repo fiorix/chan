@@ -50,6 +50,7 @@ import { installResumeWakeListeners } from "../wakeGap";
 /// works even if this module never loads.
 
 import {
+  Annotation,
   ChangeSet,
   Compartment,
   Text,
@@ -81,6 +82,7 @@ import {
   WS_RECONNECT_BACKOFF_MAX_MS,
 } from "../api/transport";
 import { sessionWindowId } from "../api/client";
+import { externalValue } from "../editor/base";
 import { isDraftPath } from "./workspace.svelte";
 import { isEditableText, isExcalidraw } from "./fileTypes";
 import { readStorageFlag } from "./storage";
@@ -113,6 +115,7 @@ import {
   type PushSettlement,
   type ResolutionTook,
   type ResolvedText,
+  noteLocalEdit,
 } from "./tabs.svelte";
 // Imported after `./tabs.svelte` so `tabs.svelte` always finishes initialising
 // before `store.svelte` registers its top-level sinks. Because `store.svelte`
@@ -128,6 +131,10 @@ setWindowDiscardedReader(
 /// Feature flag. Default ON (the server half is live); localStorage
 /// `chan.docsync = "0"` opts a browser out, and the capability probe
 /// below silently turns everything off against a pre-doc-sync server.
+/// Marks a change of the editor's document the session makes itself (its
+/// replace and replay at an attach): no edit of the person's.
+const sessionChange = Annotation.define<boolean>();
+
 const DOCSYNC_FLAG_KEY = "chan.docsync";
 const DOCSYNC_DEFAULT_ON = true;
 
@@ -949,6 +956,14 @@ export class DocSession {
         queueMicrotask(() => session.bindView(view, slot));
         return {
           update(u) {
+            // The person's own edit, not a change the session brought (a
+            // remote update, its own replace or replay at an attach) or the
+            // tab's text applied from outside: it is what a resolution's
+            // answer asks about (`noteLocalEdit`).
+            if (u.transactions.some((tr) => tr.docChanged && tr.annotation(Transaction.remote) !== true &&
+                tr.annotation(sessionChange) !== true && tr.annotation(externalValue) !== true)) {
+              noteLocalEdit(session.tabId);
+            }
             if (u.docChanged) session.onViewDocChanged();
             if (u.selectionSet) session.onViewSelectionSet();
           },
@@ -1749,7 +1764,7 @@ export class DocSession {
           anchor: Math.min(prev.anchor, lim),
           head: Math.min(prev.head, lim),
         },
-        annotations: Transaction.addToHistory.of(false),
+        annotations: [Transaction.addToHistory.of(false), sessionChange.of(true)],
       });
     }
     // (3) install collab at the confirmed version with a FRESH clientID
@@ -1770,7 +1785,7 @@ export class DocSession {
     // local updates and push through the pump. With none, the editor holds
     // the server's text: no edit of the tab's is left unsent.
     if (pending !== null) {
-      view.dispatch({ changes: pending });
+      view.dispatch({ changes: pending, annotations: sessionChange.of(true) });
     } else {
       this.endForgotUnsent = false;
     }

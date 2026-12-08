@@ -22,7 +22,7 @@ import { getSyncedVersion, sendableUpdates } from "@codemirror/collab";
 import { api } from "../api/client";
 import { ApiError } from "../api/errors";
 import { setSocketFactory } from "../api/transport";
-import { createValueSync } from "../editor/base";
+import { createValueSync, externalValue } from "../editor/base";
 import { fileTab, readTab, resetLayout, terminalTab } from "../__tests__/tabs";
 import {
   acquireDocSession, docSessionFor, DOC_FLUSH_CAP_MS, DOC_FLUSH_TIMEOUT_MS, DOC_SNAPSHOT_TIMEOUT_MS,
@@ -10807,6 +10807,64 @@ describe("a move this page asked for, whose server says removed at the path the 
     expect({ during, path: writer().path, missing: reads().missing, asked: read.mock.calls.map(call => call[0]) }).toEqual({
       during: { missing: false, asked: 0 }, path: answered ? TO : FROM, missing: !answered, asked: answered ? [] : [FROM],
     });
+  });
+});
+
+// chan-server sends a Reload's update on the socket before it answers the
+// request. The update is the Reload's own change, and text the person typed
+// before choosing, which the editor lays over it, is the text the person
+// gave up: neither is an edit since the choice, and the answer is adopted.
+describe("a Reload from disk whose own update reaches the editor before its answer", () => {
+  test("Z typed while the socket was down, given up by Reload from disk, and laid over the update by the redial: the tab takes the file's text and Z is never sent", async () => {
+    const f = await setup();
+    f.authority.lose(f.socket);
+    f.socket.drop();
+    append(f.view, "Z"); await micro();
+    f.authority.disk = "DISK";
+    const notice = vi.spyOn(notifications, "notify");
+    vi.spyOn(api, "resolveSessionConflict").mockImplementation(async () => {
+      // The socket comes back while the request is out, and the server
+      // sends the Reload's update before it answers.
+      await vi.advanceTimersByTimeAsync(500);
+      await redial(f);
+      return f.authority.resolveReload();
+    });
+    const reloading = forceReloadFromDisk("writer");
+    await micro();
+    if (confirmState.open) resolveConfirm(true);
+    await reloading;
+    await micro();
+    // The host's value sync brings the tab's text to the editor.
+    if (text(f.view) !== writer().content) {
+      f.view.dispatch({ changes: { from: 0, to: f.view.state.doc.length, insert: writer().content }, annotations: externalValue.of(true) });
+    }
+    await micro();
+    await f.authority.settle();
+
+    expect({ editor: text(f.view), tab: writer().content, server: f.authority.text.toString(),
+      notApplied: notice.mock.calls.some(([m]) => String(m).includes("was not applied")) }).toEqual({
+      editor: "DISK", tab: "DISK", server: "DISK", notApplied: false,
+    });
+  });
+
+  // A guard: Z typed while the request is out is the person's edit since the
+  // choice, and is kept, whatever the update brought first.
+  test("Z typed while the request is out, after the update: the tab keeps it and it is sent once the answer is in", async () => {
+    const f = await setup();
+    f.authority.disk = "DISK";
+    vi.spyOn(api, "resolveSessionConflict").mockImplementation(async () => {
+      const answered = await f.authority.resolveReload();
+      append(f.view, "Z"); await micro();
+      return answered;
+    });
+    const reloading = forceReloadFromDisk("writer");
+    await micro();
+    if (confirmState.open) resolveConfirm(true);
+    await reloading;
+    await micro();
+    await f.authority.settle();
+
+    expect({ editor: text(f.view), server: f.authority.text.toString() }).toEqual({ editor: "DISKZ", server: "DISKZ" });
   });
 });
 

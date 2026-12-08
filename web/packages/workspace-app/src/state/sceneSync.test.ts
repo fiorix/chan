@@ -2429,6 +2429,44 @@ describe("a drawing's pushes while a resolution of its path is out", () => {
       });
     });
 
+    // chan-server sends a Reload's update before it answers, and the board
+    // lays what it holds over that update and mirrors it into the tab. That
+    // is the Reload's own change, and what the board held before the choice
+    // is the scene the person gave up.
+    test("a Reload whose own update is heard and mirrored before its answer takes the disk's scene, and the queued push goes with the scene given up", async () => {
+      const said: string[] = [];
+      setNotifyHandler((msg) => said.push(msg));
+      const f = queued();
+      const chosen = await resolutionChosen(f.tab, "reload");
+      // The server took a before the Reload reached it; b waits, held.
+      ack(f, 2);
+      f.sock.frame({ type: "update", version: 3, elements: [elem("e1", 3, { isDeleted: true }), elem("a", 3, { isDeleted: true }), elem("on-disk", 2)] });
+      mirror(f, bufferOf("on-disk", "b"));
+      chosen.answer(answered(DISK, 3));
+      await chosen.done;
+
+      expect({ pushed: pushed(f.sock), said, content: f.tab.content, unflushed: isDocUnflushed(f.tab.id) }).toEqual({
+        pushed: [["a"]], said: [], content: DISK, unflushed: false,
+      });
+    });
+
+    test("a background picked before the choice and a Reload whose own update comes first: the pick goes with the scene given up", async () => {
+      const PICKED = { viewBackgroundColor: "#111111" };
+      const f = conflictedBoard();
+      f.binding.pendingAppState = PICKED;
+      f.binding.flushPendingLocal();
+      const before = f.sock.frames("push").length;
+      const chosen = await resolutionChosen(f.tab, "reload");
+      f.sock.frame({ type: "update", version: 2, elements: [elem("e1", 3, { isDeleted: true }), elem("on-disk", 2)] });
+      mirror(f, bufferOf("on-disk"));
+      chosen.answer(answered(DISK, 2));
+      await chosen.done;
+
+      expect({ sentSince: f.sock.frames("push").slice(before).map((p) => p.appState ?? null), content: f.tab.content }).toEqual({
+        sentSince: [], content: DISK,
+      });
+    });
+
     test("waits for the push on the wire where the answer comes before its ack", async () => {
       const f = queued();
       const chosen = await resolutionChosen(f.tab, "overwrite");

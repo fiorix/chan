@@ -7352,10 +7352,10 @@ function adoptConflictResolution(tab: FileTab, response: FileResponse, took: Res
 /// edit of the tab's, and its next snapshot must find nothing of the
 /// buffer that went.
 ///
-/// `over` is the tab's text when the Reload was asked for. The editor stays
-/// writable while the request is out, and text that reached the tab since
-/// (typed, or another writer's through the tab's session) is not the text
-/// the person chose to give up, so an answer that would replace it replaces
+/// `over` is the tab's text when the Reload was asked for, and `editsAt` the
+/// person's edits of it then (`editedSince`). The editor stays writable
+/// while the request is out, and what the person entered since is not the
+/// text the person chose to give up, so an answer that would replace it replaces
 /// nothing: the tab keeps its text and its base, and the status line says
 /// the reload was not applied. The server's document is the file's all the
 /// same. A live session brings that to the editor as another writer's
@@ -7369,9 +7369,9 @@ function adoptConflictResolution(tab: FileTab, response: FileResponse, took: Res
 /// outside one the drawing's tab takes the conflict's end from the answer
 /// too, as it must: a Reload that changes the scene reaches the session as
 /// an update, which says nothing of the conflict.
-function adoptDiskResolution(tab: FileTab, response: FileResponse, over: string): void {
+function adoptDiskResolution(tab: FileTab, response: FileResponse, over: string, editsAt: number): void {
   const asked = liveFileTabById(tab.id) ?? tab;
-  if (!resolutionMetNoFile(response) && editedSince(asked, over, response.content)) {
+  if (!resolutionMetNoFile(response) && editedSince(asked, over, response, editsAt)) {
     if (!docSavePausedQueries.some((q) => q(asked.id))) {
       asked.diskConflicted = response.disk_conflicted ?? false;
       if (response.content !== asked.saved) asked.externalChange = true;
@@ -7403,11 +7403,40 @@ function adoptDiskResolution(tab: FileTab, response: FileResponse, over: string)
   adoptConflictResolution(tab, response, "disk");
 }
 
-/// Whether `t`'s text changed since a request was made over `over`, to text
-/// other than the `answer` that request brought.
-function editedSince(t: FileTab, over: string, answer: string): boolean {
+/// The person's own edits of each tab, counted: a document editor's input
+/// and a board's new strokes and picks, never a session's remote change, a
+/// rebase over one, or a flush that brings either into the tab
+/// (`noteLocalEdit`).
+const localEdits = new Map<string, number>();
+
+/// Count an edit the person made in `tabId`'s editor or board.
+export function noteLocalEdit(tabId: string): void {
+  localEdits.set(tabId, (localEdits.get(tabId) ?? 0) + 1);
+}
+
+function localEditsOf(tabId: string): number {
+  return localEdits.get(tabId) ?? 0;
+}
+
+/// Whether `t` holds text since a request was made over `over`, when it had
+/// `editsAt` edits, that the `answer` must not replace. A tab a live session
+/// holds is judged by the person's edits (`noteLocalEdit`) and by what its
+/// session heard: that session brings the request's own change, as a
+/// Reload's update reaches the socket before its answer, and lays what the
+/// person entered before choosing under or over it, and neither is an edit
+/// since; but a version of the answer's object past the answer's is another
+/// writer's change after it, which the answer is older than. A tab no
+/// session holds changes only by the person's hand, so its text decides:
+/// changed from `over` to other text than the answer's.
+function editedSince(t: FileTab, over: string, answer: FileResponse, editsAt: number): boolean {
   flushTabEdits([t]);
-  return t.content !== over && t.content !== answer;
+  if (isDocAttached(t) || docSavePausedQueries.some((q) => q(t.id))) {
+    if (localEditsOf(t.id) !== editsAt) return true;
+    const version = answer.authority_version ?? null;
+    if (t.authorityVersion == null || version === null) return false;
+    return (t.authorityEpoch ?? null) === (answer.authority_epoch ?? null) && t.authorityVersion > version;
+  }
+  return t.content !== over && t.content !== answer.content;
 }
 
 /// Whether a resolution's answer met no file: it says the file is gone, or
@@ -7453,14 +7482,18 @@ export async function reloadConflictedTab(): Promise<void> {
   if (!found) return;
   if (diskConflicted) {
     const path = found.tab.path;
-    flushTabEdits([found.tab]);
-    const over = found.tab.content;
+    let over = found.tab.content;
+    let editsAt = localEditsOf(tabId);
     try {
       await sendResolution(path, "reload", chosenInDialog(asked), (response) => {
         // Resolved again after the round trip, in which a move can replace
         // the tab and a rename can take it off the path the answer is for.
         const live = liveFileTabById(tabId);
-        if (live && live.path === path) adoptDiskResolution(live, response, over);
+        if (live && live.path === path) adoptDiskResolution(live, response, over, editsAt);
+      }, () => {
+        flushTabEdits([found.tab]);
+        over = (liveFileTabById(tabId) ?? found.tab).content;
+        editsAt = localEditsOf(tabId);
       });
     } catch (e) {
       // No session holds the path (404): the file decides, as for a tab
@@ -11237,15 +11270,19 @@ function resolutionIsOut(path: string, out: boolean): void {
 /// the tab once a rename has brought it back to the path. It ends once `take`
 /// has dealt with the answer, at a refusal, or where the transport gives up
 /// on the request, and what was held goes then; a refusal is the caller's to
-/// handle, after the hold.
+/// handle, after the hold. `before` runs once the hold is on: a Reload
+/// flushes the editor's pending input there, so what the person entered
+/// before choosing is held, never sent, and is the text given up.
 async function sendResolution<T>(
   path: string,
   action: "reload" | "overwrite",
   chosen: ChosenOver,
   take: (response: FileResponse) => T,
+  before?: () => void,
 ): Promise<T> {
   resolutionIsOut(path, true);
   try {
+    before?.();
     return take(await api.resolveSessionConflict(path, action, chosen));
   } finally {
     resolutionIsOut(path, false);
@@ -11258,7 +11295,8 @@ async function sendResolution<T>(
 async function takeDiskText(t: FileTab): Promise<void> {
   if (sessionReloads(t)) {
     const path = t.path;
-    const over = t.content;
+    let over = t.content;
+    let editsAt = localEditsOf(t.id);
     const chosen = chosenOnTab(t);
     if (chosen === null) {
       notify(notShownSentence("Reload from disk", path));
@@ -11267,7 +11305,11 @@ async function takeDiskText(t: FileTab): Promise<void> {
     try {
       await sendResolution(path, "reload", chosen, (response) => {
         const live = liveFileTabById(t.id);
-        if (live && live.path === path) adoptDiskResolution(live, response, over);
+        if (live && live.path === path) adoptDiskResolution(live, response, over, editsAt);
+      }, () => {
+        flushTabEdits([t]);
+        over = (liveFileTabById(t.id) ?? t).content;
+        editsAt = localEditsOf(t.id);
       });
     } catch (e) {
       // 404 = no live session after all; the classic re-fetch below is

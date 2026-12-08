@@ -6,6 +6,7 @@
 // enforce (in particular #1: the doc IS the markdown source).
 
 import {
+  Annotation,
   Compartment,
   RangeSetBuilder,
   StateEffect,
@@ -232,6 +233,10 @@ export function makeFindAdapter(getView: () => EditorView | undefined): FindAdap
 /// The guard prevents the prop-write triggered by the user's own typing
 /// from re-applying as an "external" change (which would clobber the cursor
 /// and re-render).
+/// Marks a change of an editor's document that the tab's text made, applied
+/// from outside the editor (`applyExternal`): no edit of the person's.
+export const externalValue = Annotation.define<boolean>();
+
 export function createValueSync(): {
   onDocChanged(
     update: { docChanged: boolean; state: { doc: { toString(): string } } },
@@ -297,8 +302,8 @@ export function createValueSync(): {
             head: Math.min(prev.head, lim),
           },
           annotations: initialFill
-            ? Transaction.addToHistory.of(false)
-            : undefined,
+            ? [Transaction.addToHistory.of(false), externalValue.of(true)]
+            : externalValue.of(true),
         });
       } finally {
         applying = false;

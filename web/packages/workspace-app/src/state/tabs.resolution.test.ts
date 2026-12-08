@@ -376,16 +376,20 @@ describe("a Reload's answer over text typed while its request was out", () => {
     resetLayout([{ ...conflicted("document", k.base), diskConflicted: false }]);
     sessionHeld.add(TAB);
     vi.spyOn(api, "resolveSessionConflict").mockImplementation(async () => {
+      // The frames name the version past the answer's (4) that another
+      // writer's edit made after the Reload.
       const t = readTab(TAB)!;
       t.content = "another writer's";
       t.saved = "another writer's";
+      t.authorityVersion = 5;
+      t.authorityEpoch = "object-2";
       t.diskConflicted = true;
       return answer("document", "the disk's");
     });
     await forceReloadFromDisk(TAB);
 
     expect(seen()).toEqual({
-      content: "another writer's", saved: "another writer's", token: "100", version: 3, epoch: "object-1", conflicted: true,
+      content: "another writer's", saved: "another writer's", token: "100", version: 5, epoch: "object-2", conflicted: true,
       dirty: false, banner: false, notes: [NOT_APPLIED],
     });
   });

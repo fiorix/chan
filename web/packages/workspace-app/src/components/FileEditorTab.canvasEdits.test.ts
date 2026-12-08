@@ -3,6 +3,7 @@
 import { readFileSync } from "node:fs";
 import { mount, tick, unmount } from "svelte";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { setNotifyHandler } from "../state/notify.svelte";
 import { EditorView } from "@codemirror/view";
 import FileEditorTab from "./FileEditorTab.svelte";
 import { api, sessionWindowId } from "../api/client";
@@ -2000,6 +2001,48 @@ describe("a live drawing", () => {
       buffer: true,
       dirty: false,
       conflicted: false,
+    });
+  });
+
+  // chan-server sends a Reload's update on the socket before it answers.
+  // The board takes it, and serializes it in its own form; that is the
+  // Reload's own change, not an edit since the choice, and a stroke drawn
+  // before the choice is the scene the person gave up.
+  test.each([
+    ["a clean board", false],
+    ["a stroke drawn while Reload from disk asked", true],
+  ] as const)("%s, the Reload's update heard before its answer: the tab takes the disk's scene, sends nothing it gave up and reads flushed", async (_what, drawn) => {
+    const THEIRS = { id: "theirs", type: "rectangle", version: 1, versionNonce: 9, isDeleted: false };
+    const pushedIds = (socket: SceneSocket) =>
+      socket.pushes().map((p) => (p.elements as { id: string }[]).map((el) => el.id));
+    const shown = (board: ReturnType<typeof excalidrawBoard>) =>
+      board.elements.filter((e) => (e as { isDeleted?: boolean }).isDeleted !== true).map((e) => (e as { id: string }).id).sort();
+    const { tab, board, socket } = await attachedDrawing();
+    socket.frame({ ...snapshotOf(tab, { elements: [ON_DISK], appState: {} }), dirty: true, conflicted: true });
+    let answer!: (response: Awaited<ReturnType<typeof api.resolveSessionConflict>>) => void;
+    vi.spyOn(api, "resolveSessionConflict").mockImplementation(() => new Promise((resolve) => { answer = resolve; }));
+    const said: string[] = [];
+    setNotifyHandler((msg) => said.push(msg));
+    vi.useFakeTimers();
+    const reload = forceReloadFromDisk(tab.id);
+    await vi.advanceTimersByTimeAsync(0);
+    if (drawn) board.stroke({ id: "given-up", type: "rectangle", version: 1, versionNonce: 4, isDeleted: false });
+    resolveConfirm(true);
+    await vi.advanceTimersByTimeAsync(250);
+    socket.frame({ type: "update", version: 2, elements: [{ ...ON_DISK, version: 2, isDeleted: true }, THEIRS] });
+    await vi.advanceTimersByTimeAsync(250);
+    answer({
+      path: tab.path, content: JSON.stringify({ type: "excalidraw", version: 2, source: "chan", elements: [THEIRS], appState: {}, files: {} }),
+      mtime: 2, mtime_ns: "2000000000", authority_version: 2, disk_conflicted: false, writable: true,
+    } as Awaited<ReturnType<typeof api.resolveSessionConflict>>);
+    await reload;
+    await vi.advanceTimersByTimeAsync(250);
+    vi.useRealTimers();
+    setNotifyHandler(() => {});
+
+    expect({ pushed: pushedIds(socket), board: shown(board), notApplied: said.some((m) => m.includes("was not applied")),
+      banner: tab.externalChange ?? false, token: tab.savedMtimeNs ?? null, unflushed: isDocUnflushed(tab.id) }).toEqual({
+      pushed: [], board: ["theirs"], notApplied: false, banner: false, token: "2000000000", unflushed: false,
     });
   });
 
