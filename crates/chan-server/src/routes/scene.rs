@@ -189,6 +189,21 @@ pub(crate) enum ServerFrame {
         #[serde(skip_serializing_if = "Option::is_none")]
         error: Option<String>,
     },
+    /// The disk side of the conflict the session holds changed: another
+    /// program wrote the file again, rewrote its bytes at another time,
+    /// removed it or created it, and the conflict now holds the file as it
+    /// is. `active` is always true, the shape of the document socket's
+    /// frame. `disk_mtime_ns` is the file's time as the conflict holds it,
+    /// same encoding as `mtime_ns` elsewhere, absent for a gone file: the
+    /// time an overwrite names. A conflict's start and end are not told by
+    /// this frame: a snapshot's `conflicted` and a resolution's frames and
+    /// answer tell them.
+    #[serde(rename = "conflict")]
+    Conflict {
+        active: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        disk_mtime_ns: Option<String>,
+    },
     /// The file vanished on disk. The client routes into its
     /// missing-file machinery; the server keeps the session but stops
     /// flushing and takes no push until a file is back at the path.
@@ -729,6 +744,24 @@ mod tests {
             enc(&failed),
             r#"{"type":"flush","dirty":true,"error":"write failed"}"#
         );
+    }
+
+    #[test]
+    fn server_conflict_pins_the_wire_shape() {
+        let present = ServerFrame::Conflict {
+            active: true,
+            disk_mtime_ns: Some("1751234567890123456".into()),
+        };
+        assert_eq!(
+            enc(&present),
+            r#"{"type":"conflict","active":true,"disk_mtime_ns":"1751234567890123456"}"#
+        );
+        // A conflict over a gone file names no time.
+        let gone = ServerFrame::Conflict {
+            active: true,
+            disk_mtime_ns: None,
+        };
+        assert_eq!(enc(&gone), r#"{"type":"conflict","active":true}"#);
     }
 
     #[test]

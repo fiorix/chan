@@ -12903,6 +12903,17 @@ mod scene_divert_tests {
     /// change holds past the corroboration window: each session at one of
     /// them reconciles it as the watcher's loop and the flusher's tick do.
     async fn watcher_reports(state: &std::sync::Arc<crate::state::AppState>, paths: &[&str]) {
+        watcher_saw(state, paths).await;
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        let workspace = state.try_workspace().unwrap();
+        state.doc_sessions.reconcile_pending(&workspace).await;
+        state.scene_sessions.reconcile_pending(&workspace).await;
+    }
+
+    /// The watcher reports a change of each of `paths` on disk, once: each
+    /// session at one of them reconciles it as the watcher's loop does,
+    /// before the change can have held for the corroboration window.
+    async fn watcher_saw(state: &std::sync::Arc<crate::state::AppState>, paths: &[&str]) {
         let workspace = state.try_workspace().unwrap();
         for path in paths {
             let event = || {
@@ -12921,9 +12932,6 @@ mod scene_divert_tests {
                 .reconcile_event(&workspace, event())
                 .await;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-        state.doc_sessions.reconcile_pending(&workspace).await;
-        state.scene_sessions.reconcile_pending(&workspace).await;
     }
 
     /// What `frames` has heard since it was last read, each frame parsed.
@@ -12956,6 +12964,26 @@ mod scene_divert_tests {
             Some(ns),
             "fixture: the workspace reads the time set on {path}"
         );
+    }
+
+    /// The ids and version nonces of the elements of the drawing `text`
+    /// holds that are not deleted, by id.
+    fn board_elements(text: &str) -> Vec<(String, u64)> {
+        let board: Value = serde_json::from_str(text).unwrap();
+        let mut elements: Vec<(String, u64)> = board["elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|element| element["isDeleted"] != json!(true))
+            .map(|element| {
+                (
+                    element["id"].as_str().unwrap().to_string(),
+                    element["versionNonce"].as_u64().unwrap(),
+                )
+            })
+            .collect();
+        elements.sort();
+        elements
     }
 
     /// A document session and a drawing session, each holding text its file
@@ -13025,10 +13053,9 @@ mod scene_divert_tests {
     /// a gone file, is refused with 409 `stale_resolution` and writes nothing
     /// once another program wrote the file, removed it or created it since:
     /// the file keeps that program's change, and the session its text, still
-    /// in conflict. A document's conflict takes the change in, so a read
-    /// names its disk side as it is now, and an Overwrite naming that lands.
-    /// A drawing's conflict keeps the disk side it first held, which a read
-    /// names. Documents and drawings alike, but for that.
+    /// in conflict. The conflict takes the change in, so a read names its
+    /// disk side as it is now, and an Overwrite naming that lands. Documents
+    /// and drawings alike.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_overwrite_over_a_file_another_program_changed_since_takes_nothing() {
         let theirs_board = scene_body(json!([elem("z", 1, 1, "a1")]));
@@ -13074,14 +13101,21 @@ mod scene_divert_tests {
                 advance_mtime(root.path(), "n.md");
                 advance_mtime(root.path(), "b.excalidraw");
             }
+            // Each file's disk side as it is now: its time, or none for a
+            // gone file.
+            let disk_side = |path: &str| match workspace.stat(path) {
+                Ok(stat) => Some(stat.mtime_ns),
+                Err(_) => Some(None),
+            };
+            let disk_now = (disk_side("n.md"), disk_side("b.excalidraw"));
             watcher_reports(&state, &["n.md", "b.excalidraw"]).await;
             let (Some(doc_now), Some(board_now)) = conflict_tokens() else {
                 panic!("fixture: both sessions are still in conflict after the change");
             };
             assert!(
-                doc_now != doc_shown && board_now == board_shown,
-                "fixture: the document's conflict took the change in and the drawing's kept \
-                 its side: {doc_shown:?} -> {doc_now:?}, {board_shown:?} -> {board_now:?}"
+                disk_now.0 != Some(doc_shown) && disk_now.1 != Some(board_shown),
+                "fixture: the change moved both files' disk sides: \
+                 {doc_shown:?}, {board_shown:?} -> {disk_now:?}"
             );
 
             let doc_version = doc.session().http_read_view().authority_version;
@@ -13134,15 +13168,31 @@ mod scene_divert_tests {
             )
             .await
             .status();
+            let board_again = resolve_with(
+                &state,
+                overwrite_over(
+                    "b.excalidraw",
+                    board_version,
+                    read_now.1.clone().unwrap_or(Value::Null),
+                ),
+            )
+            .await
+            .status();
             outcomes.push((
                 change,
                 read_shown,
+                (Some(doc_now), Some(board_now)),
                 first_doc,
                 first_board,
                 after_first,
                 read_now,
-                doc_again,
-                std::fs::read_to_string(root.path().join("n.md")).ok(),
+                (doc_again, board_again),
+                (
+                    std::fs::read_to_string(root.path().join("n.md")).ok(),
+                    std::fs::read_to_string(root.path().join("b.excalidraw"))
+                        .ok()
+                        .map(|board| board_elements(&board)),
+                ),
             ));
 
             let refused = |kind: &str| {
@@ -13164,6 +13214,7 @@ mod scene_divert_tests {
             expected.push((
                 change,
                 (Some(as_wire(doc_shown)), Some(as_wire(board_shown))),
+                disk_now,
                 refused("document"),
                 refused("drawing"),
                 (
@@ -13173,17 +13224,19 @@ mod scene_divert_tests {
                     true,
                     true,
                 ),
-                (Some(as_wire(doc_now)), Some(as_wire(board_shown))),
-                StatusCode::OK,
-                Some("mine\n".to_string()),
+                (disk_now.0.map(as_wire), disk_now.1.map(as_wire)),
+                (StatusCode::OK, StatusCode::OK),
+                (Some("mine\n".to_string()), Some(vec![("x".to_string(), 2)])),
             ));
         }
         assert_eq!(
             outcomes, expected,
-            "(the change, what a read named of each conflict's disk side when shown, the \
-             document's overwrite over it, the drawing's, then (the files, the document's \
-             text, the drawing's elements, both conflicts), what a read names now, the \
-             document's overwrite over that, n.md after it)"
+            "(the change, what a read named of each conflict's disk side when shown, each \
+             conflict's disk side after the change, the document's overwrite over what was \
+             shown, the drawing's, then (the files, the document's text, the drawing's \
+             elements, both conflicts), what a read names now, the document's and the \
+             drawing's overwrite over that, then n.md and b.excalidraw's elements with their \
+             version nonces)"
         );
     }
 
@@ -13353,6 +13406,144 @@ mod scene_divert_tests {
             ),
             "(what the page heard after the rewrite, the conflict's disk side, what a read \
              names, an Overwrite naming the time the page was last told, n.md after it)"
+        );
+    }
+
+    /// A drawing's conflict takes in a later change of its file, as a
+    /// document's does. Another program writes the file again, rewrites it
+    /// with the same bytes at a later time, removes it, or creates it where
+    /// the conflict held its removal. A change of content or presence swaps
+    /// nothing until it holds past the corroboration window, and a later
+    /// time over the same bytes is taken at once; then the conflict holds
+    /// the file as it is now, every page attached hears one `conflict` frame
+    /// naming its time (none for a gone file), and a read names it. A Reload
+    /// then installs the file's scene as it is now, or leaves the session
+    /// removed where the file is gone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_conflicted_drawings_file_changed_again_is_taken_in_and_told_to_its_pages() {
+        const LATER: i64 = 1_700_000_000_000_000_555;
+        let theirs_board = scene_body(json!([elem("z", 1, 1, "a1")]));
+        let mut outcomes = Vec::new();
+        let mut expected = Vec::new();
+        for change in ["wrote", "touched", "removed", "created"] {
+            let (_cfg, root, state) = divert_app();
+            let workspace = state.try_workspace().unwrap();
+            let (_doc, canvas) = if change == "created" {
+                conflicted_over_removal(&state, root.path()).await
+            } else {
+                conflicted_note_and_board(&state).await
+            };
+            let mut page = state
+                .scene_sessions
+                .attach(&workspace, "b.excalidraw", "win-2")
+                .await
+                .unwrap();
+            let mut frames = page.take_frames();
+            let opening = heard(&mut frames);
+            let shown = canvas.session().http_write_view().conflict_mtime_ns;
+            assert!(
+                opening.len() == 1
+                    && opening[0]["type"] == "snapshot"
+                    && opening[0]["conflicted"] == json!(true)
+                    && shown.is_some()
+                    && shown != Some(Some(LATER)),
+                "fixture: a page attached to the conflicted drawing ({change}): {opening:?}, \
+                 its disk side {shown:?}"
+            );
+
+            let path = root.path().join("b.excalidraw");
+            match change {
+                "wrote" | "created" => workspace.write_text("b.excalidraw", &theirs_board).unwrap(),
+                "touched" => {
+                    let same = std::fs::read_to_string(&path).unwrap();
+                    workspace.write_text("b.excalidraw", &same).unwrap();
+                }
+                _ => std::fs::remove_file(&path).unwrap(),
+            }
+            if change != "removed" {
+                set_file_time(&state, root.path(), "b.excalidraw", LATER);
+            }
+            watcher_saw(&state, &["b.excalidraw"]).await;
+            let first = (
+                heard(&mut frames),
+                canvas.session().http_write_view().conflict_mtime_ns,
+            );
+            watcher_reports(&state, &["b.excalidraw"]).await;
+            let told = heard(&mut frames);
+            let held = canvas.session().http_write_view().conflict_mtime_ns;
+            let read = read_names_conflict_disk(&state, "b.excalidraw").await;
+            let version = canvas.session().http_read_view().authority_version;
+            let reload = resolve_over(&state, "b.excalidraw", "reload", version, None)
+                .await
+                .status();
+            let removed = canvas.session().is_removed();
+            outcomes.push((
+                change,
+                first,
+                told,
+                held,
+                read,
+                reload,
+                removed,
+                (!removed).then(|| scene_ids(&canvas)),
+                std::fs::read_to_string(&path)
+                    .ok()
+                    .map(|board| board_elements(&board)),
+            ));
+
+            let gone = change == "removed";
+            let now = if gone { None } else { Some(LATER) };
+            let frame = match now {
+                Some(ns) => {
+                    json!({"type": "conflict", "active": true, "disk_mtime_ns": ns.to_string()})
+                }
+                None => json!({"type": "conflict", "active": true}),
+            };
+            // A change of content or presence is taken in once it holds; a
+            // later time over the same bytes, at once.
+            let first = if change == "touched" {
+                (vec![frame.clone()], Some(now))
+            } else {
+                (Vec::new(), shown)
+            };
+            let told = if change == "touched" {
+                Vec::new()
+            } else {
+                vec![frame]
+            };
+            let (session_now, file_now) = match change {
+                "touched" => (
+                    Some(vec!["x".to_string()]),
+                    Some(vec![("x".to_string(), 3)]),
+                ),
+                "removed" => (None, None),
+                _ => (
+                    Some(vec!["z".to_string()]),
+                    Some(vec![("z".to_string(), 1)]),
+                ),
+            };
+            expected.push((
+                change,
+                first,
+                told,
+                Some(now),
+                Some(as_wire(now)),
+                if gone {
+                    StatusCode::NOT_FOUND
+                } else {
+                    StatusCode::OK
+                },
+                gone,
+                session_now,
+                file_now,
+            ));
+        }
+        assert_eq!(
+            outcomes, expected,
+            "(the change, (what the page heard and the conflict's disk side after the watcher's \
+             first report), what the page heard once the change held, the conflict's disk side \
+             then, what a read names, a Reload's answer, the session removed, its elements \
+             after the Reload, the file's with their version nonces)"
         );
     }
 

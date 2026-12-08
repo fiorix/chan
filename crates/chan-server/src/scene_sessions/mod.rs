@@ -454,6 +454,15 @@ fn flush_frame(st: &SceneState) -> String {
     })
 }
 
+/// The frame that tells a drawing's pages the disk side its conflict holds
+/// now, by the file's time (none for a gone file).
+fn conflict_frame(disk_mtime_ns: Option<i64>) -> String {
+    serialize(&ServerFrame::Conflict {
+        active: true,
+        disk_mtime_ns: disk_mtime_ns.map(|n| n.to_string()),
+    })
+}
+
 impl SceneState {
     fn fan(&self, json: &str) {
         for sink in self.attaches.values() {
@@ -1383,6 +1392,11 @@ impl SceneSession {
         }
     }
 
+    /// Hold a conflict over the disk side `disk_content` (its hash
+    /// `disk_version`, its file time `disk_mtime_ns`). A session that
+    /// already held a conflict over another disk side tells every page the
+    /// side it holds now: an overwrite names the time its page was told. A
+    /// conflict's start is told by the snapshot's `conflicted`, not here.
     fn enter_conflict_locked(
         st: &mut SceneState,
         disk_version: u64,
@@ -1390,14 +1404,17 @@ impl SceneSession {
         disk_content: String,
     ) {
         let baseline_version = st.baseline.content_hash;
-        let id = match &st.session_state {
+        let (id, took_another_side) = match &st.session_state {
             SessionState::Conflicted(conflict)
                 if conflict.baseline_version == baseline_version
                     && conflict.disk_version == disk_version =>
             {
-                conflict.id.clone()
+                (conflict.id.clone(), false)
             }
-            _ => format!("scene-{}", NEXT_CONFLICT_ID.fetch_add(1, Ordering::Relaxed)),
+            held => (
+                format!("scene-{}", NEXT_CONFLICT_ID.fetch_add(1, Ordering::Relaxed)),
+                matches!(held, SessionState::Conflicted(_)),
+            ),
         };
         let authority_version = st.version;
         st.set_session_state(SessionState::Conflicted(SessionConflict {
@@ -1410,6 +1427,10 @@ impl SceneSession {
             pending: None,
         }));
         st.flush_now = false;
+        if took_another_side {
+            let frame = conflict_frame(disk_mtime_ns);
+            st.fan(&frame);
+        }
     }
 
     /// Fold external disk content into the session. Divergence runs
@@ -3112,11 +3133,12 @@ async fn flush_session_locked(
 /// own flush echo (ignore); clean parseable content adopts through the
 /// replace semantics, while dirty divergence enters the three-way
 /// merge gate after corroboration; a vanished file routes into the
-/// removed path.
+/// removed path; a conflicted session's disk side follows the file
+/// (`reconcile_conflicted_locked`).
 /// Unreadable or unparseable content enters a retained conflict
 /// instead of risking authority loss, except in a removed session, which
 /// let its scene go with its file and stays removed over a file it cannot
-/// read or parse.
+/// read or parse, and in a conflicted one, which keeps its disk side.
 pub(crate) async fn reconcile_session(session: &Arc<SceneSession>, workspace: &Arc<Workspace>) {
     let _io = session.io_lock.lock().await;
     reconcile_session_locked(session, workspace).await;
@@ -3149,9 +3171,31 @@ async fn reconcile_session_locked(session: &Arc<SceneSession>, workspace: &Arc<W
                 if st.session_state.removal_observation().is_some() {
                     st.session_state.clear_observation();
                 }
+                st.session_state.clear_conflict_observation();
                 return;
             }
             // Absence must corroborate; parity with doc_sessions.
+            if matches!(st.session_state, SessionState::Conflicted(_)) {
+                // A conflicted session corroborates absence through its own
+                // pending slot (`observe_removal` is a no-op there); once it
+                // holds, `mark_removed` refreshes the disk side to the
+                // removal marker, as a document session's does.
+                let marker = content_hash(REMOVED_DISK_MARKER);
+                let observed = st.session_state.conflict_observation();
+                let held = matches!(
+                    observed,
+                    Some((h, m, seen))
+                        if h == marker && m.is_none() && seen.elapsed() >= CORROBORATE_AFTER
+                );
+                let same = matches!(observed, Some((h, m, _)) if h == marker && m.is_none());
+                if held {
+                    drop(st);
+                    session.mark_removed();
+                } else if !same {
+                    st.session_state.observe_conflict_content(marker, None);
+                }
+                return;
+            }
             match st.session_state.removal_observation() {
                 Some(first) if first.elapsed() >= CORROBORATE_AFTER => {
                     drop(st);
@@ -3169,9 +3213,6 @@ async fn reconcile_session_locked(session: &Arc<SceneSession>, workspace: &Arc<W
         if st.session_state.removal_observation().is_some() {
             st.session_state.clear_observation();
         }
-        if matches!(st.session_state, SessionState::Conflicted(_)) {
-            return;
-        }
     }
     let ws = Arc::clone(workspace);
     let read_path = session.path.clone();
@@ -3180,6 +3221,12 @@ async fn reconcile_session_locked(session: &Arc<SceneSession>, workspace: &Arc<W
             Ok(Ok(read)) => read,
             Ok(Err(e)) => {
                 let mut st = session.lock_state();
+                // Already conflicted: keep the disk side it holds, as a
+                // document session does. An unreadable read must not clobber
+                // a good disk side.
+                if matches!(st.session_state, SessionState::Conflicted(_)) {
+                    return;
+                }
                 // A removed session let its scene go with its file; parity
                 // with doc_sessions.
                 if matches!(st.session_state, SessionState::Removed) {
@@ -3207,6 +3254,13 @@ async fn reconcile_session_locked(session: &Arc<SceneSession>, workspace: &Arc<W
     let hash = content_hash(&disk_text);
     {
         let mut st = session.lock_state();
+        // A conflicted session always reads, ahead of the echo guard below:
+        // its token predates the conflict, and the disk side it holds must
+        // track the file.
+        if matches!(st.session_state, SessionState::Conflicted(_)) {
+            reconcile_conflicted_locked(&mut st, disk_text, &disk_stat, hash);
+            return;
+        }
         // A matching token settles the event as our own flush echo,
         // except while an observation is pending; parity with
         // doc_sessions. The bytes decide it rather than the token
@@ -3317,6 +3371,61 @@ async fn reconcile_session_locked(session: &Arc<SceneSession>, workspace: &Arc<W
     // Clean session, non-empty divergent content: an ordinary external
     // edit; fold it in immediately.
     session.merge_disk(disk_text, &disk_stat);
+}
+
+/// A conflicted session's reconcile, as a document session's: the scene,
+/// the baseline and flushing stay as they are until the person resolves,
+/// but the disk side the conflict holds tracks the file, so a reload
+/// installs the file's scene as it is and an overwrite names its time. The
+/// held bytes at another time take that time at once. Another text is taken
+/// once it holds unchanged for `CORROBORATE_AFTER`, as a dirty session's
+/// fold is, so a read that lies never swaps the side the person is about to
+/// resolve to. Every change of the side tells the pages. Unlike a document's,
+/// a drawing's conflict does not end when the file comes to hold one of its
+/// sides: only a resolution or a close ends it.
+fn reconcile_conflicted_locked(
+    st: &mut SceneState,
+    disk_text: String,
+    disk_stat: &FileStat,
+    hash: u64,
+) {
+    let held = match &st.session_state {
+        SessionState::Conflicted(conflict) => conflict.disk_version,
+        _ => return,
+    };
+    if hash == held {
+        let SessionState::Conflicted(conflict) = &mut st.session_state else {
+            return;
+        };
+        conflict.pending = None;
+        if conflict.disk_mtime_ns != disk_stat.mtime_ns {
+            conflict.disk_mtime_ns = disk_stat.mtime_ns;
+            let frame = conflict_frame(disk_stat.mtime_ns);
+            st.fan(&frame);
+        }
+        return;
+    }
+    let observation = st.session_state.conflict_observation();
+    let same_observation = matches!(
+        observation,
+        Some((pending_hash, pending_mtime, _))
+            if pending_hash == hash && pending_mtime == disk_stat.mtime_ns
+    );
+    let corroborated = matches!(
+        observation,
+        Some((pending_hash, pending_mtime, seen))
+            if pending_hash == hash
+                && pending_mtime == disk_stat.mtime_ns
+                && seen.elapsed() >= CORROBORATE_AFTER
+    );
+    if !corroborated {
+        if !same_observation {
+            st.session_state
+                .observe_conflict_content(hash, disk_stat.mtime_ns);
+        }
+        return;
+    }
+    SceneSession::enter_conflict_locked(st, hash, disk_stat.mtime_ns, disk_text);
 }
 
 /// The background flusher: debounced dirty-session writes, detach
