@@ -1862,9 +1862,12 @@ pub struct ConflictResolutionBody {
     authority_epoch: Option<String>,
     /// The disk side of the conflict the person was shown, for an overwrite:
     /// the file's time as the conflict named it, a decimal string, or null
-    /// for a file that was gone. An overwrite whose file another program
-    /// wrote, removed or created since takes nothing; a body that leaves the
-    /// field out is not compared. A reload does not read it.
+    /// for a file that was gone. An overwrite whose file is not at that time
+    /// takes nothing; a body that leaves the field out names no time. Either
+    /// way an overwrite takes nothing where the file is not its conflict's
+    /// disk side, by time and content, which another program's write,
+    /// removal or creation of it since makes it, one that put the file's time
+    /// back included. A reload does not read it.
     #[serde(default, deserialize_with = "absent_null_or_value")]
     disk_mtime_ns: Option<Option<String>>,
 }
@@ -1887,9 +1890,11 @@ where
 /// version, or a document's object, the session no longer holds is refused
 /// with 409 `stale_resolution` and takes nothing, so a reload never discards,
 /// and an overwrite never writes, text that reached the session after the
-/// choice. An overwrite that names the disk side its conflict showed is
-/// refused alike, writing nothing, where another program wrote, removed or
-/// created the file since. A field the body leaves out is not compared.
+/// choice. An overwrite is refused alike, writing nothing, where the file is
+/// not the disk side its conflict holds, by time and content (another
+/// program wrote, removed or created it since, one that put the file's time
+/// back included), or not at the time the body names. A field the body
+/// leaves out is not compared.
 pub async fn api_resolve_session_conflict(
     State(state): State<Arc<AppState>>,
     Json(body): Json<ConflictResolutionBody>,
@@ -13547,6 +13552,232 @@ mod scene_divert_tests {
         );
     }
 
+    /// An Overwrite never replaces a write that kept the file's time.
+    /// Another program writes the file of a conflicted document and of a
+    /// conflicted drawing and puts the file's time back as it was (a restore
+    /// from a backup, `rsync --times`, a coarse clock). An Overwrite naming
+    /// the disk side the conflict showed is refused with 409
+    /// `stale_resolution` and writes nothing: the file's time is the
+    /// conflict's, but its bytes are not. The file keeps the other program's
+    /// bytes, and each session its text, still in conflict. So is one that
+    /// names no disk side, as a page of the previous release sends it. Once
+    /// the change holds, each conflict takes it in at that same time, its
+    /// pages hear so, and an Overwrite asked over that lands.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_overwrite_over_a_write_that_kept_the_files_time_takes_nothing() {
+        let theirs_board = scene_body(json!([elem("z", 1, 1, "a1")]));
+        let (_cfg, root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        let (doc, canvas) = conflicted_note_and_board(&state).await;
+        let mut doc_page = state
+            .doc_sessions
+            .attach(&workspace, "n.md", "win-2", None)
+            .await
+            .unwrap();
+        let mut doc_frames = doc_page.take_frames();
+        let mut board_page = state
+            .scene_sessions
+            .attach(&workspace, "b.excalidraw", "win-2")
+            .await
+            .unwrap();
+        let mut board_frames = board_page.take_frames();
+        let _ = (heard(&mut doc_frames), heard(&mut board_frames));
+        let (Some(Some(doc_shown)), Some(Some(board_shown))) = (
+            doc.session().http_write_view().conflict_mtime_ns,
+            canvas.session().http_write_view().conflict_mtime_ns,
+        ) else {
+            panic!("fixture: both sessions are in conflict over a present file");
+        };
+
+        workspace.write_text("n.md", "later\n").unwrap();
+        workspace.write_text("b.excalidraw", &theirs_board).unwrap();
+        set_file_time(&state, root.path(), "n.md", doc_shown);
+        set_file_time(&state, root.path(), "b.excalidraw", board_shown);
+        watcher_saw(&state, &["n.md", "b.excalidraw"]).await;
+
+        let doc_version = doc.session().http_read_view().authority_version;
+        let board_version = canvas.session().http_read_view().authority_version;
+        let overwrite = |path: &'static str, version: u64, shown: i64| {
+            let state = state.clone();
+            async move {
+                let response =
+                    resolve_with(&state, overwrite_over(path, version, as_wire(Some(shown)))).await;
+                (response.status(), body_json(response).await)
+            }
+        };
+        // A page of the previous release names no disk side.
+        let unnamed = |path: &'static str, version: u64| {
+            let state = state.clone();
+            async move {
+                let response = resolve_over(&state, path, "overwrite", version, None).await;
+                (response.status(), body_json(response).await)
+            }
+        };
+        let first_unnamed = (
+            unnamed("n.md", doc_version).await,
+            unnamed("b.excalidraw", board_version).await,
+        );
+        let first = (
+            overwrite("n.md", doc_version, doc_shown).await,
+            overwrite("b.excalidraw", board_version, board_shown).await,
+        );
+        let files = || {
+            (
+                std::fs::read_to_string(root.path().join("n.md")).unwrap(),
+                board_elements(&std::fs::read_to_string(root.path().join("b.excalidraw")).unwrap()),
+            )
+        };
+        let after_first = (
+            files(),
+            doc.session().authority_view().0,
+            scene_ids(&canvas),
+            doc.session().http_read_view().disk_conflicted,
+            canvas.session().http_read_view().disk_conflicted,
+        );
+
+        watcher_reports(&state, &["n.md", "b.excalidraw"]).await;
+        let told = (heard(&mut doc_frames), heard(&mut board_frames));
+        let again = (
+            overwrite("n.md", doc_version, doc_shown).await.0,
+            overwrite("b.excalidraw", board_version, board_shown)
+                .await
+                .0,
+        );
+        let refused = |kind: &str| {
+            (
+                StatusCode::CONFLICT,
+                json!({
+                    "error": format!(
+                        "the {kind} changed since this choice was asked; nothing was resolved"
+                    ),
+                    "code": "stale_resolution",
+                }),
+            )
+        };
+        let taken_in = |ns: i64| {
+            vec![json!({"type": "conflict", "active": true, "disk_mtime_ns": ns.to_string()})]
+        };
+        assert_eq!(
+            (first_unnamed, first, after_first, told, again, files()),
+            (
+                (refused("document"), refused("drawing")),
+                (refused("document"), refused("drawing")),
+                (
+                    ("later\n".to_string(), vec![("z".to_string(), 1)]),
+                    "mine\n".to_string(),
+                    vec!["x".to_string()],
+                    true,
+                    true,
+                ),
+                (taken_in(doc_shown), taken_in(board_shown)),
+                (StatusCode::OK, StatusCode::OK),
+                ("mine\n".to_string(), vec![("x".to_string(), 2)]),
+            ),
+            "(the document's and the drawing's Overwrite naming no time, then over the time they \
+             were shown, then \
+             (the files, the document's text, the drawing's elements, both conflicts), what \
+             each page heard once the change held, each Overwrite asked again over that time, \
+             the files after)"
+        );
+    }
+
+    /// An Overwrite's write compares the file's bytes as well as its time.
+    /// Another program writes the file between the overwrite's look at it
+    /// and its write, and puts the file's time back as it was: the write
+    /// takes nothing, so the overwrite fails with 409 and the file keeps the
+    /// other program's bytes, the session its text, in conflict. Documents
+    /// and drawings alike.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_overwrites_write_takes_nothing_over_a_change_after_its_look_that_kept_the_time() {
+        let theirs_board = scene_body(json!([elem("z", 1, 1, "a1")]));
+        let (_cfg, root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        let (doc, canvas) = conflicted_note_and_board(&state).await;
+        let mut outcomes = Vec::new();
+        for (path, theirs) in [
+            ("n.md", "later\n".to_string()),
+            ("b.excalidraw", theirs_board.clone()),
+        ] {
+            let view = if path == "n.md" {
+                doc.session().http_write_view()
+            } else {
+                canvas.session().http_write_view()
+            };
+            let Some(Some(shown)) = view.conflict_mtime_ns else {
+                panic!("fixture: {path} is in conflict over a present file");
+            };
+            let (entered_tx, entered) = tokio::sync::oneshot::channel();
+            let (release, release_rx) = tokio::sync::oneshot::channel();
+            let gate = crate::doc_sessions::RecordGate {
+                entered: entered_tx,
+                release: release_rx,
+            };
+            if path == "n.md" {
+                doc.session().test_hold_next_write(gate);
+            } else {
+                canvas.session().test_hold_next_write(gate);
+            }
+            let resolving = tokio::spawn({
+                let state = state.clone();
+                let body = overwrite_over(path, view.authority_version, as_wire(Some(shown)));
+                async move { resolve_with(&state, body).await }
+            });
+            tokio::time::timeout(std::time::Duration::from_secs(10), entered)
+                .await
+                .expect("the overwrite's write reaches its gate")
+                .expect("the gate says so");
+            workspace.write_text(path, &theirs).unwrap();
+            set_file_time(&state, root.path(), path, shown);
+            release.send(()).unwrap();
+            let answer = tokio::time::timeout(std::time::Duration::from_secs(10), resolving)
+                .await
+                .expect("the overwrite answers")
+                .unwrap();
+            let status = answer.status();
+            outcomes.push((
+                path,
+                status,
+                body_json(answer).await,
+                std::fs::read_to_string(root.path().join(path)).unwrap() == theirs,
+                if path == "n.md" {
+                    doc.session().http_read_view().disk_conflicted
+                } else {
+                    canvas.session().http_read_view().disk_conflicted
+                },
+            ));
+        }
+        assert_eq!(
+            (
+                outcomes,
+                doc.session().authority_view().0,
+                scene_ids(&canvas)
+            ),
+            (
+                vec![
+                    (
+                        "n.md",
+                        StatusCode::CONFLICT,
+                        json!({"error": "document session conflict could not be resolved"}),
+                        true,
+                        true,
+                    ),
+                    (
+                        "b.excalidraw",
+                        StatusCode::CONFLICT,
+                        json!({"error": "scene session conflict could not be resolved"}),
+                        true,
+                        true,
+                    ),
+                ],
+                "mine\n".to_string(),
+                vec!["x".to_string()],
+            ),
+            "(each path, the overwrite's answer and its body, the file holding the other \
+             program's bytes, the session in conflict), the document's text, the drawing's \
+             elements"
+        );
+    }
+
     /// Reload from disk works in every state of a document session, and
     /// discards what the session holds unwritten. Asked over a version the
     /// session has passed since (a page that gave up on its request and
@@ -19093,11 +19324,11 @@ mod text_safety_tests {
     /// undoing the revert.
     ///
     /// A "keep mine" resolve, dropped before its flush writes, while the file
-    /// changed again after the conflict was taken: the overwrite still meets
-    /// that change and the session stays in conflict over it. Cut short, the
-    /// session is left dirty against the conflict's old token, and the
-    /// flusher merges the newer file in and writes over it, a choice the
-    /// person never made.
+    /// changes again after the overwrite's look found the file its conflict
+    /// holds: the overwrite still meets that change and the session stays in
+    /// conflict over it. Cut short, the session is left dirty against the
+    /// conflict's old token, and the flusher merges the newer file in and
+    /// writes over it, a choice the person never made.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_dropped_write_or_resolve_runs_its_session_change_to_its_end() {
         use crate::doc_sessions::{io_free, settle, HeldWrite, RecordGate};
@@ -19184,8 +19415,6 @@ mod text_safety_tests {
             session.http_read_view().disk_conflicted,
             "fixture: the session is in conflict"
         );
-        workspace.write_text("b.md", "alpha\nbeta disk2\n").unwrap();
-        advance("b.md");
         let (entered_tx, entered) = tokio::sync::oneshot::channel();
         let (release, release_rx) = tokio::sync::oneshot::channel();
         session.test_hold_next_write(RecordGate {
@@ -19208,6 +19437,8 @@ mod text_safety_tests {
             .await
             .expect("fixture: the resolve's flush reached its write")
             .unwrap();
+        workspace.write_text("b.md", "alpha\nbeta disk2\n").unwrap();
+        advance("b.md");
         resolve.abort();
         let _ = resolve.await;
         let _ = release.send(());

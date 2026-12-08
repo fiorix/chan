@@ -89,8 +89,9 @@ use tokio::sync::{broadcast, mpsc, watch, Notify};
 #[cfg(test)]
 use crate::collab_sessions::MergeOutcome;
 use crate::collab_sessions::{
-    keep_notices, ClosedSessions, DurableBaseline, FreezeHold, Freezes, HttpReadView,
-    HttpWriteView, KeptNotice, RecoveryNotice, SessionConflict, SessionState,
+    keep_notices, look_at_disk, unreadable_disk_hash, ClosedSessions, DurableBaseline, FreezeHold,
+    Freezes, HttpReadView, HttpWriteView, KeptNotice, RecoveryNotice, SessionConflict,
+    SessionState, REMOVED_DISK_MARKER, UNREADABLE_DISK_MARKER,
 };
 pub(crate) use crate::collab_sessions::{ChosenOver, HttpReplaceOutcome, Resolution};
 use crate::collab_sessions::{FlushWrite, IoGuard};
@@ -177,8 +178,6 @@ const FLUSH_TICK: Duration = Duration::from_millis(200);
 /// reconcilers.
 const RESERVED_CLIENT_PREFIX: char = '$';
 const DISK_CLIENT: &str = "$disk";
-const REMOVED_DISK_MARKER: &str = "\0chan:removed";
-const UNREADABLE_DISK_MARKER: &str = "\0chan:unreadable";
 static NEXT_CONFLICT_ID: AtomicU64 = AtomicU64::new(1);
 
 /// All live doc sessions, keyed by workspace-relative POSIX path.
@@ -589,6 +588,12 @@ struct DocState {
     /// meanwhile is refused `moving`, not `removed`, so its page dials again
     /// and meets the settled session rather than take its file for gone.
     move_mark: Option<SessionState>,
+    /// The bytes an overwrite's look found in the file, which its forced
+    /// flush expects there in place of the baseline's: the write replaces
+    /// the file only while it still holds them, at the time the conflict
+    /// names, so a write that kept the file's time is not written over.
+    /// Taken by the next flush, the overwrite's own.
+    overwrite_over: Option<String>,
 }
 
 impl DocState {
@@ -695,6 +700,12 @@ fn normalize_lf(text: String) -> String {
         return text;
     }
     text.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+/// The hash a document conflict holds of a file's text: of the text with
+/// its line ends folded, as the reconcile takes the file in.
+fn document_disk_hash(text: &str) -> u64 {
+    content_hash(&normalize_lf(text.to_string()))
 }
 
 /// Merge an external snapshot with the live authority from their last
@@ -984,6 +995,7 @@ impl DocSession {
                 disk_echo,
                 snapshot_fence: None,
                 move_mark: None,
+                overwrite_over: None,
             }),
             attach_count: AtomicUsize::new(0),
             detached_at: AtomicI64::new(0),
@@ -1292,6 +1304,7 @@ impl DocSession {
                 disk_echo,
                 snapshot_fence: None,
                 move_mark: None,
+                overwrite_over: None,
             }),
             attach_count: AtomicUsize::new(0),
             detached_at: AtomicI64::new(0),
@@ -2563,7 +2576,7 @@ impl DocSession {
         let io = self.lock_io().await;
         // Under the io lock, which every reconcile takes, so the conflict
         // takes no other disk side between the look and the write.
-        let disk_shown = chosen.shows_the_disk_at(workspace, &self.path).await;
+        let found = look_at_disk(workspace, &self.path, document_disk_hash).await;
         let (conflict, flushed_mtime_ns, flushed_size, verbatim) = {
             let mut st = self.lock_state();
             if editors.held() {
@@ -2573,7 +2586,13 @@ impl DocSession {
             if self.closed.load(Ordering::SeqCst) {
                 return Resolution::Closed;
             }
-            if chosen.passed_by(st.version, Some(self.epoch())) || !disk_shown {
+            let held = match &st.session_state {
+                SessionState::Conflicted(conflict) => Some(conflict),
+                _ => None,
+            };
+            if chosen.passed_by(st.version, Some(self.epoch()))
+                || !chosen.finds(found.as_ref(), held)
+            {
                 return Resolution::Stale;
             }
             if !matches!(st.session_state, SessionState::Conflicted(_)) {
@@ -2587,10 +2606,11 @@ impl DocSession {
             let kept = (st.flushed_mtime_ns, st.flushed_size, st.baseline.verbatim);
             st.flushed_mtime_ns = conflict.disk_mtime_ns;
             st.flushed_size = None;
-            // Keep-mine is a deliberate overwrite of whatever the disk
-            // holds, so the session stops claiming to know those bytes
-            // and the forced flush runs on the token alone.
+            // Keep-mine overwrites the disk side the conflict holds, not the
+            // baseline: the forced flush writes over the file only while it
+            // holds the bytes the look found there, at that side's time.
             st.baseline.verbatim = false;
+            st.overwrite_over = found.and_then(|found| found.text);
             st.flush_now = true;
             let frame = conflict_frame(false, conflict.disk_mtime_ns);
             st.fan(&frame);
@@ -2642,6 +2662,8 @@ impl DocSession {
     fn begin_flush(&self) -> Option<FlushJob> {
         let mut st = self.lock_state();
         st.flush_now = false;
+        // An overwrite's bytes are its own flush's alone, written or not.
+        let overwrite_over = st.overwrite_over.take();
         st.session_state.dirty_since()?;
         st.flush_epoch_version = st.version;
         // The baseline names the bytes last committed to or adopted
@@ -2651,8 +2673,10 @@ impl DocSession {
         // path adopts a fresh token without moving the baseline, and
         // claiming stale bytes are on disk would manufacture a
         // conflict out of nothing.
-        let expected_disk = (st.baseline.verbatim && st.baseline.mtime_ns == st.flushed_mtime_ns)
-            .then(|| st.baseline.content.clone());
+        let expected_disk = overwrite_over.or_else(|| {
+            (st.baseline.verbatim && st.baseline.mtime_ns == st.flushed_mtime_ns)
+                .then(|| st.baseline.content.clone())
+        });
         Some(FlushJob {
             text: st.text.clone(),
             expected_mtime_ns: st.flushed_mtime_ns,
@@ -3036,13 +3060,10 @@ fn seed_read(
         WorkspacePath::Regular(stat) | WorkspacePath::Directory(stat) => {
             match ws.read_text_with_stat(path) {
                 Ok(read) => (Some(read), None),
-                Err(error) if recovery.is_some() => {
-                    let marker = format!(
-                        "{UNREADABLE_DISK_MARKER}:{}:{:?}:{error}",
-                        stat.size, stat.mtime_ns
-                    );
-                    (None, Some((content_hash(&marker), stat.mtime_ns)))
-                }
+                Err(error) if recovery.is_some() => (
+                    None,
+                    Some((unreadable_disk_hash(&stat, &error), stat.mtime_ns)),
+                ),
                 Err(error) => return Err(error),
             }
         }
@@ -4586,13 +4607,9 @@ async fn reconcile_session_locked(
                     path = %session.path,
                     "doc session reconcile read failed; entering conflict"
                 );
-                let marker = format!(
-                    "{UNREADABLE_DISK_MARKER}:{}:{:?}:{e}",
-                    stat.size, stat.mtime_ns
-                );
                 DocSession::enter_conflict_locked(
                     &mut st,
-                    content_hash(&marker),
+                    unreadable_disk_hash(&stat, &e),
                     stat.mtime_ns,
                     String::new(),
                 );
@@ -8931,21 +8948,43 @@ mod tests {
     /// An overwrite whose write meets a file changed again since the
     /// conflict was captured resolves nothing and keeps the session in the
     /// conflict it held, its pages and its record saying so, rather than
-    /// leaving it dirty over the newer file.
+    /// leaving it dirty over the newer file. The newer write lands after the
+    /// overwrite's look found the file its conflict holds, and before its
+    /// write: one that lands before the look is refused by the look.
     #[tokio::test]
     async fn an_overwrite_that_meets_a_newer_disk_write_keeps_the_session_conflicted() {
         let fx = fixture(&[("a.md", "alpha\nbeta\n")]);
         let (handle, mut frames) = conflicted_then_changed_again(&fx).await;
+        let (entered_tx, entered) = tokio::sync::oneshot::channel();
+        let (release, release_rx) = tokio::sync::oneshot::channel();
+        handle.session().test_hold_next_write(RecordGate {
+            entered: entered_tx,
+            release: release_rx,
+        });
+        let overwrite = {
+            let session = Arc::clone(handle.session());
+            let workspace = Arc::clone(&fx.workspace);
+            tokio::spawn(async move {
+                session
+                    .overwrite_conflict(
+                        &workspace,
+                        &SelfWrites::new(),
+                        &Freezes::default(),
+                        &ChosenOver::UNNAMED,
+                    )
+                    .await
+            })
+        };
+        tokio::time::timeout(Duration::from_secs(10), entered)
+            .await
+            .expect("the overwrite's write was held")
+            .expect("gate");
         fx.external_write("a.md", "alpha disk again\nbeta\n");
-        let resolution = handle
-            .session()
-            .overwrite_conflict(
-                &fx.workspace,
-                &fx.self_writes,
-                &Freezes::default(),
-                &ChosenOver::UNNAMED,
-            )
-            .await;
+        let _ = release.send(());
+        let resolution = tokio::time::timeout(Duration::from_secs(10), overwrite)
+            .await
+            .expect("the overwrite ended")
+            .unwrap();
         let last_conflict = drain(&mut frames)
             .into_iter()
             .rev()

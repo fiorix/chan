@@ -1,5 +1,86 @@
 use std::time::Instant;
 
+use crate::disk_echo::content_hash;
+
+/// What a conflict holds, hashed, as the disk side of a file gone from its
+/// path.
+pub(crate) const REMOVED_DISK_MARKER: &str = "\0chan:removed";
+/// The start of what a conflict holds as the disk side of a file it could
+/// not read ([`unreadable_disk_hash`]).
+pub(crate) const UNREADABLE_DISK_MARKER: &str = "\0chan:unreadable";
+
+/// What a conflict holds as the disk side of a file that `stat` describes
+/// and whose read failed with `error`: the hash of a marker of the three, so
+/// a file read again with another size, time or failure is another side.
+pub(crate) fn unreadable_disk_hash(
+    stat: &chan_workspace::FileStat,
+    error: &dyn std::fmt::Display,
+) -> u64 {
+    content_hash(&format!(
+        "{UNREADABLE_DISK_MARKER}:{}:{:?}:{error}",
+        stat.size, stat.mtime_ns
+    ))
+}
+
+/// A session's file as an overwrite's look found it ([`look_at_disk`]).
+#[derive(Debug)]
+pub(crate) struct DiskFound {
+    /// The file's time, `None` for a gone file.
+    pub(crate) mtime_ns: Option<i64>,
+    /// What a conflict over the file as found holds as its disk side
+    /// ([`SessionConflict::disk_version`]): the hash of its text as the
+    /// session's kind takes it in, or of the marker of a file it could not
+    /// read or of a gone file.
+    pub(crate) hash: u64,
+    /// The file's bytes, where the look could read them as text.
+    pub(crate) text: Option<String>,
+}
+
+/// Look at the file at `path` as a session's reconcile takes it in, for an
+/// overwrite to judge ([`ChosenOver::finds`]): its time, and the hash its
+/// conflict would hold of it, its text hashed by `text_hash` (a document
+/// session folds the line ends first). `None` where the disk cannot be
+/// looked at. The stat and the read run on the blocking pool.
+pub(crate) async fn look_at_disk(
+    workspace: &std::sync::Arc<chan_workspace::Workspace>,
+    path: &str,
+    text_hash: fn(&str) -> u64,
+) -> Option<DiskFound> {
+    let (workspace, path) = (std::sync::Arc::clone(workspace), path.to_string());
+    tokio::task::spawn_blocking(move || {
+        let stat = match workspace.stat(&path) {
+            Ok(stat) => stat,
+            // `try_exists`, as the reconciler reads absence: an error is not
+            // a gone file.
+            Err(_) => {
+                return match workspace.try_exists(&path) {
+                    Ok(false) => Some(DiskFound {
+                        mtime_ns: None,
+                        hash: content_hash(REMOVED_DISK_MARKER),
+                        text: None,
+                    }),
+                    _ => None,
+                };
+            }
+        };
+        Some(match workspace.read_text_with_stat(&path) {
+            Ok((text, read)) => DiskFound {
+                mtime_ns: read.mtime_ns,
+                hash: text_hash(&text),
+                text: Some(text),
+            },
+            Err(error) => DiskFound {
+                mtime_ns: stat.mtime_ns,
+                hash: unreadable_disk_hash(&stat, &error),
+                text: None,
+            },
+        })
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
 /// The guard of a session's `io_lock`, owned so that the blocking job of a
 /// flush's file write can keep it until the session has taken in the write.
 pub(crate) type IoGuard = tokio::sync::OwnedMutexGuard<()>;
@@ -361,9 +442,9 @@ pub(crate) enum Resolution {
 /// A resolution takes its side only while the session holds that version of
 /// that object, so it never discards or writes over text that reached the
 /// session after the choice. An overwrite also takes it only while the file
-/// is the one its conflict showed, so it never writes over another program's
-/// change to the file made since. A field the request leaves out is not
-/// compared, so a request that names none is judged as before.
+/// is the disk side its conflict holds, by time and content, and is at the
+/// time the request names, so it never writes over another program's change
+/// to the file made since. A field the request leaves out is not compared.
 #[derive(Clone, Debug)]
 pub(crate) struct ChosenOver {
     pub(crate) version: Option<u64>,
@@ -394,39 +475,31 @@ impl ChosenOver {
         other_object || self.version.is_some_and(|named| named != version)
     }
 
-    /// Whether the file at `path` is the one this choice was made over: a
-    /// file at the time the choice names, or no file where it names a gone
-    /// one. Another program's write, removal or creation of the file since
-    /// makes it another, and so does a disk that cannot be looked at. A
-    /// choice that names no disk side looks at nothing and is not compared.
+    /// Whether the file an overwrite's look found (`found`, `None` where it
+    /// could not look) is the one this choice was made over. Where the
+    /// session holds a conflict (`held`), the file must be the disk side it
+    /// holds, by its time and its content: another program's write, removal
+    /// or creation of the file since makes it another, a write that put the
+    /// file's time back included. Where the choice names a disk side, the
+    /// file must also be at the time it names, or gone where it names a gone
+    /// file. A disk that cannot be looked at is never the one, unless the
+    /// session holds no conflict and the choice names no disk side.
     ///
     /// The caller looks under the session's io lock, which every reconcile
-    /// takes. The write that follows compares the file's time with the
-    /// conflict's token, so a change after the look that moves the file's
-    /// time fails it; like that compare, the look cannot see a change that
-    /// leaves the file's time as it was.
-    pub(crate) async fn shows_the_disk_at(
-        &self,
-        workspace: &std::sync::Arc<chan_workspace::Workspace>,
-        path: &str,
-    ) -> bool {
-        let Some(named) = self.disk_mtime_ns else {
-            return true;
-        };
-        let (workspace, path) = (std::sync::Arc::clone(workspace), path.to_string());
-        let now = tokio::task::spawn_blocking(move || match workspace.stat(&path) {
-            Ok(stat) => Some(stat.mtime_ns),
-            // `try_exists`, as the reconciler reads absence: an error is not
-            // a gone file.
-            Err(_) => match workspace.try_exists(&path) {
-                Ok(false) => Some(None),
-                _ => None,
-            },
-        })
-        .await
-        .ok()
-        .flatten();
-        now == Some(named)
+    /// takes, so the conflict takes no other side meanwhile. The write that
+    /// follows compares the file's time with the conflict's and its bytes
+    /// with those the look read, so a change after the look fails it; a file
+    /// the look could not read as text is compared by its time alone.
+    pub(crate) fn finds(&self, found: Option<&DiskFound>, held: Option<&SessionConflict>) -> bool {
+        let at_the_named_time = self
+            .disk_mtime_ns
+            .is_none_or(|named| found.is_some_and(|found| found.mtime_ns == named));
+        let the_held_side = held.is_none_or(|conflict| {
+            found.is_some_and(|found| {
+                found.mtime_ns == conflict.disk_mtime_ns && found.hash == conflict.disk_version
+            })
+        });
+        at_the_named_time && the_held_side
     }
 }
 

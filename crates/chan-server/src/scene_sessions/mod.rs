@@ -58,8 +58,9 @@ use rand::RngCore;
 use tokio::sync::{broadcast, mpsc, watch, Notify};
 
 use crate::collab_sessions::{
-    keep_notices, ClosedSessions, DurableBaseline, FreezeHold, Freezes, HttpReadView,
-    HttpWriteView, KeptNotice, MergeOutcome, RecoveryNotice, SessionConflict, SessionState,
+    keep_notices, look_at_disk, unreadable_disk_hash, ClosedSessions, DurableBaseline, FreezeHold,
+    Freezes, HttpReadView, HttpWriteView, KeptNotice, MergeOutcome, RecoveryNotice,
+    SessionConflict, SessionState, REMOVED_DISK_MARKER, UNREADABLE_DISK_MARKER,
 };
 pub(crate) use crate::collab_sessions::{ChosenOver, HttpReplaceOutcome, Resolution};
 use crate::collab_sessions::{FlushWrite, IoGuard};
@@ -97,8 +98,6 @@ const FLUSH_TICK: Duration = Duration::from_millis(200);
 /// echo must hold this long, unchanged, before the state machine
 /// settles it; parity with doc_sessions.
 const CORROBORATE_AFTER: Duration = Duration::from_millis(300);
-const REMOVED_DISK_MARKER: &str = "\0chan:removed";
-const UNREADABLE_DISK_MARKER: &str = "\0chan:unreadable";
 static NEXT_CONFLICT_ID: AtomicU64 = AtomicU64::new(1);
 
 /// A fresh versionNonce for server-side bumps, in Excalidraw's
@@ -236,6 +235,10 @@ struct SceneState {
     /// document session's `move_mark` is. A push meanwhile is refused
     /// `moving`.
     move_mark: Option<SessionState>,
+    /// The bytes an overwrite's look found in the file, which its forced
+    /// flush expects there in place of the baseline's, as the document
+    /// session's `overwrite_over` are. Taken by the next flush.
+    overwrite_over: Option<String>,
 }
 
 /// A registered attachment. Dropping it detaches: the outbox and
@@ -333,13 +336,10 @@ fn scene_seed_read(
         WorkspacePath::Regular(stat) | WorkspacePath::Directory(stat) => {
             match ws.read_text_with_stat(path) {
                 Ok(read) => (Some(read), None),
-                Err(error) if recovery.is_some() => {
-                    let marker = format!(
-                        "{UNREADABLE_DISK_MARKER}:{}:{:?}:{error}",
-                        stat.size, stat.mtime_ns
-                    );
-                    (None, Some((content_hash(&marker), stat.mtime_ns)))
-                }
+                Err(error) if recovery.is_some() => (
+                    None,
+                    Some((unreadable_disk_hash(&stat, &error), stat.mtime_ns)),
+                ),
                 Err(error) => return Err(error),
             }
         }
@@ -543,6 +543,7 @@ impl SceneSession {
                 recovery_pending: false,
                 told_closed: false,
                 move_mark: None,
+                overwrite_over: None,
                 flushed_mtime_ns: stat.mtime_ns,
                 flushed_size: stat.mtime_ns.map(|_| stat.size),
                 flush_epoch_version: 0,
@@ -841,6 +842,7 @@ impl SceneSession {
                 recovery_pending: false,
                 told_closed: false,
                 move_mark: None,
+                overwrite_over: None,
                 flushed_mtime_ns: disk_mtime_ns,
                 flushed_size: disk_mtime_ns.and(disk_size),
                 flush_epoch_version: version,
@@ -1663,7 +1665,7 @@ impl SceneSession {
         let io = self.lock_io().await;
         // Under the io lock, which every reconcile takes, so the conflict
         // takes no other disk side between the look and the write.
-        let disk_shown = chosen.shows_the_disk_at(workspace, &self.path).await;
+        let found = look_at_disk(workspace, &self.path, content_hash).await;
         let (conflict, flushed_mtime_ns, flushed_size, verbatim) = {
             let mut st = self.lock_state();
             if editors.held() {
@@ -1673,7 +1675,11 @@ impl SceneSession {
             if self.closed.load(Ordering::SeqCst) {
                 return Resolution::Closed;
             }
-            if chosen.passed_by(st.version, None) || !disk_shown {
+            let held = match &st.session_state {
+                SessionState::Conflicted(conflict) => Some(conflict),
+                _ => None,
+            };
+            if chosen.passed_by(st.version, None) || !chosen.finds(found.as_ref(), held) {
                 return Resolution::Stale;
             }
             if !matches!(st.session_state, SessionState::Conflicted(_)) {
@@ -1687,10 +1693,11 @@ impl SceneSession {
             let kept = (st.flushed_mtime_ns, st.flushed_size, st.baseline.verbatim);
             st.flushed_mtime_ns = conflict.disk_mtime_ns;
             st.flushed_size = None;
-            // Keep-mine is a deliberate overwrite of whatever the
-            // disk holds, so the session stops claiming to know those
-            // bytes and the forced flush runs on the token alone.
+            // Keep-mine overwrites the disk side the conflict holds, not the
+            // baseline: the forced flush writes over the file only while it
+            // holds the bytes the look found there, at that side's time.
             st.baseline.verbatim = false;
+            st.overwrite_over = found.and_then(|found| found.text);
             st.flush_now = true;
             (conflict, kept.0, kept.1, kept.2)
         };
@@ -1734,6 +1741,8 @@ impl SceneSession {
     fn begin_flush(&self) -> Option<FlushJob> {
         let mut st = self.lock_state();
         st.flush_now = false;
+        // An overwrite's bytes are its own flush's alone, written or not.
+        let overwrite_over = st.overwrite_over.take();
         st.session_state.dirty_since()?;
         st.flush_epoch_version = st.version;
         // The baseline names the bytes last committed to or adopted
@@ -1742,8 +1751,10 @@ impl SceneSession {
         // session's: the reconcile echo path adopts a fresh token
         // without moving the baseline, and claiming stale bytes are on
         // disk would manufacture a conflict out of nothing.
-        let expected_disk = (st.baseline.verbatim && st.baseline.mtime_ns == st.flushed_mtime_ns)
-            .then(|| st.baseline.content.clone());
+        let expected_disk = overwrite_over.or_else(|| {
+            (st.baseline.verbatim && st.baseline.mtime_ns == st.flushed_mtime_ns)
+                .then(|| st.baseline.content.clone())
+        });
         Some(FlushJob {
             text: st.scene.serialize_file(),
             expected_mtime_ns: st.flushed_mtime_ns,
@@ -3237,13 +3248,9 @@ async fn reconcile_session_locked(session: &Arc<SceneSession>, workspace: &Arc<W
                     path = %session.path,
                     "scene session reconcile read failed; entering conflict"
                 );
-                let marker = format!(
-                    "{UNREADABLE_DISK_MARKER}:{}:{:?}:{e}",
-                    stat.size, stat.mtime_ns
-                );
                 SceneSession::enter_conflict_locked(
                     &mut st,
-                    content_hash(&marker),
+                    unreadable_disk_hash(&stat, &e),
                     stat.mtime_ns,
                     String::new(),
                 );
@@ -5672,7 +5679,8 @@ mod tests {
 
     /// The drawing twin: an overwrite whose write meets a file changed again
     /// since the conflict was captured keeps the session in its conflict,
-    /// and its record says so.
+    /// and its record says so. The newer write lands between the overwrite's
+    /// look and its write.
     #[tokio::test]
     async fn an_overwrite_that_meets_a_newer_disk_write_keeps_the_drawing_conflicted() {
         let mut baseline_element = elem("x", 1, 1, "a1");
@@ -5694,17 +5702,38 @@ mod tests {
         );
         let mut again = elem("x", 3, 4, "a1");
         again["x"] = json!(40);
-        fx.external_write("b.excalidraw", &body(json!([again])));
         drain(&mut rx);
-        let resolution = ha
-            .session()
-            .overwrite_conflict(
-                &fx.workspace,
-                &fx.self_writes,
-                &Freezes::default(),
-                &ChosenOver::UNNAMED,
-            )
-            .await;
+        let (entered_tx, entered) = tokio::sync::oneshot::channel();
+        let (release, release_rx) = tokio::sync::oneshot::channel();
+        ha.session()
+            .test_hold_next_write(crate::doc_sessions::RecordGate {
+                entered: entered_tx,
+                release: release_rx,
+            });
+        let overwrite = {
+            let session = Arc::clone(ha.session());
+            let workspace = Arc::clone(&fx.workspace);
+            tokio::spawn(async move {
+                session
+                    .overwrite_conflict(
+                        &workspace,
+                        &SelfWrites::new(),
+                        &Freezes::default(),
+                        &ChosenOver::UNNAMED,
+                    )
+                    .await
+            })
+        };
+        tokio::time::timeout(Duration::from_secs(10), entered)
+            .await
+            .expect("the overwrite's write was held")
+            .expect("gate");
+        fx.external_write("b.excalidraw", &body(json!([again])));
+        let _ = release.send(());
+        let resolution = tokio::time::timeout(Duration::from_secs(10), overwrite)
+            .await
+            .expect("the overwrite ended")
+            .unwrap();
         let on_disk = Scene::parse(&fx.workspace.read_text("b.excalidraw").unwrap())
             .unwrap()
             .element("x")
