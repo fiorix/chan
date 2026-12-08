@@ -3960,8 +3960,13 @@ describe("a push on the wire when its session is released", () => {
 
   /// The ends after which a session takes the tab again here.
   const RETAKEN = ENDS.slice(0, 2);
+  /// A rename takes the tab from the path its session held, where the server
+  /// writes what it took: over text not known written the tab is marked, with
+  /// the sentence its text calls for. A release at the same path leaves that
+  /// write to the server and marks nothing.
+  const leftBehind = (how: string, line: string) => how === "a rename" ? { line, mark: true } : { line: null, mark: false };
 
-  test.each(RETAKEN)("another writer's edit heard before %s: the push can no longer land, so it is not left unanswered, and the tab taken live again asks nothing and sends its edit once", async (_how, end) => {
+  test.each(RETAKEN)("another writer's edit heard before %s: the push can no longer land, so it is not left unanswered, and the tab taken live again asks nothing and sends its edit once", async (how, end) => {
     const f = await setup();
     append(f.view, "Y"); await micro();
     expect(f.socket.pushes()).toHaveLength(1);
@@ -3982,14 +3987,14 @@ describe("a push on the wire when its session is released", () => {
     await f.authority.settle();
     expect({ ended, judged, saved: { editor: text(f.view), server: f.authority.text.toString(), disk: f.authority.disk,
       accepted: f.authority.accepted.length, ...marks() } }).toEqual({
-      ended: { socket: 3, writes: [], tab: typed, line: null, unsaved: true, mark: false, push: false },
+      ended: { socket: 3, writes: [], tab: typed, unsaved: true, push: false, ...leftBehind(how, SENTENCES.stoppedUnsent) },
       judged: { choice: false, pushes: 1 },
       saved: { editor: typed, server: typed, disk: typed, accepted: 2, writes: [], tab: typed, line: null, unsaved: false,
         mark: false, push: false },
     });
   });
 
-  test.each(RETAKEN)("the push's own echo heard and its push-ok not before %s: the push landed, so it is not left unanswered, and the tab taken live again takes the server's text with nothing sent or asked", async (_how, end) => {
+  test.each(RETAKEN)("the push's own echo heard and its push-ok not before %s: the push landed, so it is not left unanswered, and the tab taken live again takes the server's text with nothing sent or asked", async (how, end) => {
     const f = await setup();
     append(f.view, "Y"); await micro();
     f.authority.process(f.socket);
@@ -4004,7 +4009,8 @@ describe("a push on the wire when its session is released", () => {
     await f.authority.settle();
     expect({ ended, judged, saved: { server: f.authority.text.toString(), disk: f.authority.disk,
       accepted: f.authority.accepted.length, ...marks() } }).toEqual({
-      ended: { socket: 3, writes: [], tab: "helloY", line: null, unsaved: false, mark: false, push: false },
+      ended: { socket: 3, writes: [], tab: "helloY", unsaved: how === "a rename", push: false,
+        ...leftBehind(how, SENTENCES.stoppedUnwritten) },
       judged: { choice: false, pushes: 0, editor: "helloY" },
       saved: { server: "helloY", disk: "helloY", accepted: 1, writes: [], tab: "helloY", line: null, unsaved: false,
         mark: false, push: false },
@@ -4067,7 +4073,7 @@ describe("a push on the wire when its session is released", () => {
     });
   });
 
-  test.each(RETAKEN)("the editor remounted and another writer's edit heard before %s: the end names the push's base as the text the tab's descends from, changes and sends nothing, and the files route's save meets the other writer's edit as a conflict, both texts kept", async (_how, end) => {
+  test.each(RETAKEN)("the editor remounted and another writer's edit heard before %s: the end names the push's base as the text the tab's descends from, changes and sends nothing, and the files route's save meets the other writer's edit as a conflict, both texts kept", async (how, end) => {
     const f = await setup();
     await remountedThenOvertaken(f);
     const pushSocket = f.socket;
@@ -4079,8 +4085,8 @@ describe("a push on the wire when its session is released", () => {
     await save();
     f.authority.flush();
     expect({ ended, saved: met(f) }).toEqual({
-      ended: { editor: "helloY", saved: "hello", version: 0, pushes: 1, writes: [], tab: "helloY", line: null, unsaved: true,
-        mark: false, push: false },
+      ended: { editor: "helloY", saved: "hello", version: 0, pushes: 1, writes: [], tab: "helloY", unsaved: true,
+        push: false, ...leftBehind(how, SENTENCES.stoppedUnsent) },
       saved: { dialog: true, tab: "helloY", unsaved: true, server: "hello!", disk: "hello!", writes: ["helloY"] },
     });
   });
@@ -10145,5 +10151,81 @@ describe("a session the server refuses for good at a redial", () => {
     const m = marked();
 
     expect({ unsaved: m.unsaved, mark: m.mark, line: m.line, state: m.state }).toEqual({ unsaved: false, mark: false, line: null, state: "degraded" });
+  });
+});
+
+describe("a rename that takes a tab from a session holding text the server has not written", () => {
+  /// The tab at its new path, taken by a session whose server object was
+  /// built from the file the move put there, which holds `moved`.
+  async function takenAt(moved: string) {
+    const tab = readTab("writer")!;
+    const authority = new Authority(moved);
+    server = authority;
+    const session = acquireDocSession(tab)!;
+    const socket = last();
+    const view = mount(tab, session);
+    await micro();
+    authority.attach(socket); await socket.drain();
+    await authority.settle();
+    return { authority, session, socket, view };
+  }
+  const reads = () => ({ path: writer().path, tab: writer().content, unsaved: isDirty(writer()), mark: writer().unresolvedLiveSave === true,
+    line: writer().saveError ?? null });
+
+  // The server writes the text to the file at the path the tab left, and
+  // the file that moved never holds it: nothing says the tab's text is in the
+  // file the tab is on now.
+  test.each([
+    ["the file", "notes/a.md", "notes/b.md", "notes/b.md"],
+    ["its folder", "notes", "docs", "docs/a.md"],
+  ])("Y taken by the server and not written, then the rename of %s: the tab reads unsaved, and the session at the new path keeps its text and asks", async (_what, from, to, path) => {
+    const f = await setup();
+    await confirmed(f, "Y");
+    const before = reads();
+    f.view.destroy(); editors.splice(editors.indexOf(f.view), 1);
+    rekeyTabsForRename(from, to);
+    const renamed = reads();
+    const next = await takenAt("hello");
+
+    expect({ before, renamed, taken: { ...reads(), editor: text(next.view), asks: next.session.firstAttachChoicePending(),
+      pushes: next.socket.pushes().length, server: next.authority.text.toString() } }).toEqual({
+      before: { path: "notes/a.md", tab: "helloY", unsaved: false, mark: false, line: null },
+      renamed: { path, tab: "helloY", unsaved: true, mark: true, line: SENTENCES.stoppedUnwritten },
+      taken: { path, tab: "helloY", unsaved: true, mark: true, line: "Saving paused: choose which text to keep.",
+        editor: "helloY", asks: true, pushes: 0, server: "hello" },
+    });
+  });
+
+  test("the same over a file the move brought with the text in it: the session at the new path takes the tab with nothing asked, and its mark ends", async () => {
+    const f = await setup();
+    await confirmed(f, "Y");
+    f.view.destroy(); editors.splice(editors.indexOf(f.view), 1);
+    rekeyTabsForRename("notes/a.md", "notes/b.md");
+    const next = await takenAt("helloY");
+
+    expect({ ...reads(), editor: text(next.view), asks: next.session.firstAttachChoicePending(), pushes: next.socket.pushes().length }).toEqual({
+      path: "notes/b.md", tab: "helloY", unsaved: false, mark: false, line: null, editor: "helloY", asks: false, pushes: 0,
+    });
+  });
+
+  // A guard: text the server said it wrote went with the file.
+  test("Y taken and written, then the rename: the tab reads saved at its new path", async () => {
+    const f = await setup();
+    await confirmed(f, "Y");
+    f.authority.flush(); await f.socket.drain(); await f.observerSocket.drain();
+    f.view.destroy(); editors.splice(editors.indexOf(f.view), 1);
+    rekeyTabsForRename("notes/a.md", "notes/b.md");
+
+    expect(reads()).toEqual({ path: "notes/b.md", tab: "helloY", unsaved: false, mark: false, line: null });
+  });
+
+  // A guard: a release that leaves the tab at its path leaves the write to
+  // the server, as before.
+  test("Y taken and not written, then a release at the same path: the tab reads saved", async () => {
+    const f = await setup();
+    await confirmed(f, "Y");
+    releaseDocSession("writer", { immediate: true });
+
+    expect(reads()).toEqual({ path: "notes/a.md", tab: "helloY", unsaved: false, mark: false, line: null });
   });
 });

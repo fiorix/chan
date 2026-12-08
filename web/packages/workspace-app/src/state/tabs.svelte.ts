@@ -7286,7 +7286,9 @@ export type LiveSessionKind = {
   /// Release `tabId`'s session, if this kind holds it. `immediate` skips
   /// the remount linger: tab close, rename rekey and file discard detach
   /// now, which also asks the server for a prompt flush.
-  release: (tabId: string, immediate: boolean) => void;
+  /// `leavingPath` says a rename is taking the tab from the path the
+  /// session holds.
+  release: (tabId: string, immediate: boolean, leavingPath?: boolean) => void;
   /// Does `tabId`'s session hold the tab's classic save? A document
   /// session answers true in every state until it has stopped for good,
   /// whatever its socket's state: it is the tab's one writer, and a write
@@ -7327,7 +7329,7 @@ export type LiveSessionKind = {
 };
 
 const docSaveDelegates: DocSaveDelegate[] = [];
-const docReleaseHooks: ((tabId: string, immediate: boolean) => void)[] = [];
+const docReleaseHooks: ((tabId: string, immediate: boolean, leavingPath?: boolean) => void)[] = [];
 const docSavePausedQueries: ((tabId: string) => boolean)[] = [];
 const docUnflushedQueries: ((tabId: string) => boolean)[] = [];
 const docFallbackSavedHooks: ((tabId: string) => void)[] = [];
@@ -7387,8 +7389,8 @@ export function isDocUnflushed(tabId: string): boolean {
 /// session module ignores tab ids it does not own). `immediate` skips the
 /// remount linger: tab close, rename rekey, and file discard must detach
 /// now (a detach also asks the server for a prompt flush).
-export function releaseDocSessionForTab(tabId: string, immediate = false): void {
-  for (const hook of docReleaseHooks) hook(tabId, immediate);
+export function releaseDocSessionForTab(tabId: string, immediate = false, leavingPath = false): void {
+  for (const hook of docReleaseHooks) hook(tabId, immediate, leavingPath);
 }
 
 /// How many times a resolution let go of each tab's live session for the tab
@@ -10661,12 +10663,15 @@ export function rekeyTabsForRename(from: string, to: string): void {
       const before = t.path;
       if (t.path === from) {
         // The doc session is keyed to the old path server-side; detach
-        // now and let the acquire effect re-attach under the new path.
-        releaseDocSessionForTab(t.id, true);
+        // now and let the acquire effect re-attach under the new path. The
+        // session is told the tab leaves its path: text the server took and
+        // has not written stays with the object at that path, and the file
+        // that moved may never hold it.
+        releaseDocSessionForTab(t.id, true, true);
         leavePushBehind(t);
         t.path = to;
       } else if (t.path.startsWith(dirPrefix)) {
-        releaseDocSessionForTab(t.id, true);
+        releaseDocSessionForTab(t.id, true, true);
         leavePushBehind(t);
         t.path = newDirPrefix + t.path.slice(dirPrefix.length);
       } else {

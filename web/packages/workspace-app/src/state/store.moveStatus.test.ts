@@ -7,8 +7,23 @@
 
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { api } from "../api/client";
+import { ApiError } from "../api/errors";
 import type { MoveResponse } from "../api/types";
+import { fileTab, readTab, resetLayout } from "../__tests__/tabs";
 import { dismissStatus, fileOps, setTransientStatus, ui } from "./store.svelte";
+import { registerLiveSessionKind } from "./tabs.svelte";
+
+/// Every release of a tab's live session, as the session kinds are told.
+const releases: { tabId: string; leavingPath: boolean }[] = [];
+registerLiveSessionKind({
+  save: async () => "classic",
+  release: (tabId, _immediate, leavingPath) => { releases.push({ tabId, leavingPath: leavingPath === true }); },
+  savePaused: () => false,
+  unflushed: () => false,
+  fallbackSaved: () => {},
+  tookDisk: () => {},
+  tookResolution: () => false,
+});
 
 function moved(overrides: Partial<MoveResponse> = {}): MoveResponse {
   return { renamed: [["a.md", "b.md"]], rewritten: [], conflicts: [], ...overrides };
@@ -17,6 +32,7 @@ function moved(overrides: Partial<MoveResponse> = {}): MoveResponse {
 beforeEach(() => {
   vi.useFakeTimers();
   vi.spyOn(api, "list").mockResolvedValue([]);
+  releases.length = 0;
 });
 
 afterEach(() => {
@@ -59,6 +75,44 @@ describe("the status a move leaves", () => {
     expect(ui.statusKind).not.toBe("transient");
     await vi.advanceTimersByTimeAsync(10_000);
     expect(ui.status).toBe("move failed: permission denied");
+  });
+});
+
+// chan-server writes the sessions at a move's sources before it renames, and
+// refuses the move while one still holds text it cannot write: nothing moved.
+describe("a move the server refuses over edits not yet written", () => {
+  const REFUSAL = "nothing was moved: a.md holds edits not yet written to its file; move again once they are saved or its conflict is resolved";
+  const refused = () => new ApiError(409, REFUSAL, { error: REFUSAL, code: "unwritten_edits", paths: ["a.md"] });
+  const open = () => resetLayout([fileTab({ id: "doc", path: "a.md", content: "hello\ntyped", saved: "hello\ntyped" })]);
+
+  test("a rename: the tab stays at its path with its session, and the status says the server's sentence", async () => {
+    open();
+    vi.spyOn(api, "move").mockRejectedValue(refused());
+    await fileOps.moveTo("a.md", "b.md");
+
+    expect({ path: readTab("doc")?.path, releases, status: ui.status, kind: ui.statusKind }).toEqual({
+      path: "a.md", releases: [], status: `move failed: ${REFUSAL}`, kind: null,
+    });
+  });
+
+  test("a move into a folder: the tab stays at its path with its session, and the status says the server's sentence", async () => {
+    open();
+    vi.spyOn(api, "fsTransfer").mockRejectedValue(refused());
+    const landed = await fileOps.moveManyTo(["a.md"], "notes");
+
+    expect({ landed, path: readTab("doc")?.path, releases, status: ui.status }).toEqual({
+      landed: [], path: "a.md", releases: [], status: `move failed: ${REFUSAL}`,
+    });
+  });
+
+  // A guard: a move the server made takes the tab with the file, and tells
+  // the session the tab leaves its path.
+  test("a rename the server made: the tab follows the file, and its session is told it leaves the path", async () => {
+    open();
+    vi.spyOn(api, "move").mockResolvedValue(moved());
+    await fileOps.moveTo("a.md", "b.md");
+
+    expect({ path: readTab("doc")?.path, releases }).toEqual({ path: "b.md", releases: [{ tabId: "doc", leavingPath: true }] });
   });
 });
 

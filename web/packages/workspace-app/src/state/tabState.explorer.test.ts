@@ -11,7 +11,8 @@
 // after every step that:
 //
 //   kept       no text the person typed is gone without a question the
-//              person answered or a kept copy;
+//              person answered or a kept copy: it is in the tab, in a file,
+//              or in the server's document at the tab's path;
 //   overwrite  no write of the page's lands over text another writer put in
 //              the file, or brings back text another writer removed, with no
 //              question;
@@ -52,9 +53,11 @@
 // its file time, its disk conflict and its removed state; the files route's
 // preconditions in chan-server's order (create only, the base text, the
 // object and version, the file time), its 409 and 428 bodies, the resolve
-// route and the delete that asks for an empty file.
+// route, the delete that asks for an empty file, and the move, which writes
+// the source's session first and is refused while it cannot.
 //
-// Outside the model: a server of another release, a session that holds no
+// Outside the model: a server of another release but for its move, which
+// one event makes and only a named schedule asks for, a session that holds no
 // file time, a write error, a write that is still on its way when its
 // request fails, drawings, drafts and their promotion, a recovery copy
 // offered on a later page, whitespace as text, a dirty session's clean
@@ -181,8 +184,8 @@ class World {
   http: { label: string; deliver: () => void }[] = [];
   watch: { kind: "Modified" | "Created" | "Removed"; path: string }[] = [];
   counts = { T: 0, P: 0, X: 0 };
-  /// What the person typed, and of it: what reached the server's document
-  /// or the file, and what the person gave up by an answer.
+  /// What the person typed, and of it: what a file has held, and what the
+  /// person gave up by an answer.
   typed: string[] = [];
   landed = new Set<string>();
   released = new Set<string>();
@@ -198,8 +201,8 @@ class World {
   /// editors, so only input that passes both (an input method, a paste from
   /// a menu, dictation) reaches one.
   hiddenUi = false;
-  /// The event being asked about is let through the holds the walks keep
-  /// around the open defects (`replay`).
+  /// The event being asked about is one the walks leave out, which a replay
+  /// lets through (`replay`).
   unheld = false;
   violation: Violation | null = null;
   constructor(readonly tabId: string) {}
@@ -258,6 +261,7 @@ function setFile(path: string, text: string): string {
   w.clock += 1;
   w.files.set(path, { text, mtime: w.clock });
   w.lastText.set(path, text);
+  for (const x of tokensOf(text)) w.landed.add(x);
   if (w.history.at(-1) !== text) w.history.push(text);
   return ns(w.clock);
 }
@@ -569,13 +573,26 @@ function remove(path: string, ifEmpty: boolean): void {
   reconcile(path);
 }
 
-/// POST /api/fs/move. The route touches no session: the reconciler meets
-/// the vacated path as a removal.
-function move(from: string, to: string): void {
+/// POST /api/fs/move. chan-server writes the session at the source before
+/// it renames, and refuses the move while that session still holds text it
+/// cannot write (a conflict with the disk): nothing moves then. After the
+/// rename the reconciler meets the vacated path as a removal. With `written`
+/// false the move is a server's of the previous release, which touches no
+/// session: the file goes without text its session holds unwritten.
+function move(from: string, to: string, written = true): void {
   sweep();
-  const file = w.files.get(from);
-  if (!file) throw new ApiError(404, `not found: ${from}`);
+  if (!w.files.has(from)) throw new ApiError(404, `not found: ${from}`);
   if (w.files.has(to)) throw new ApiError(409, `destination exists: ${to}`);
+  const held = liveSession(from);
+  if (written && held) {
+    flush(held);
+    if (held.dirty || held.conflicted) {
+      const name = from.slice(from.lastIndexOf("/") + 1);
+      const error = `nothing was moved: ${name} holds edits not yet written to its file; move again once they are saved or its conflict is resolved`;
+      throw new ApiError(409, error, { error, code: "unwritten_edits", paths: [from] });
+    }
+  }
+  const file = w.files.get(from)!;
   w.files.delete(from);
   w.files.set(to, file);
   w.lastText.set(to, file.text);
@@ -744,17 +761,26 @@ const EVENTS: Record<string, Event> = {
   overwriteServer: { on: () => live()?.doc?.firstAttachChoice === true, act: () => { decided(); chooseFirstAttachForTab(w.tabId, "overwrite"); } },
   overwriteDisk: { on: () => live()?.diskConflicted === true && !confirmState.open, act: () => quiet(overwriteDiskConflict(w.tabId)) },
   saveHere: { on: () => Boolean(live()?.fileMissing), act: () => { decided(); quiet(saveMissingTabHere(w.tabId)); } },
-  // One rename is held back (`OPEN`): one while the session at the tab's
-  // path holds text its file lacks. The move takes the file without that
-  // text, and the tab goes with it naming the text as saved.
+  // The tab follows the file only where the server made the move: a refused
+  // move rekeys nothing.
   rename: { on: () => {
     const t = live();
-    if (t === undefined || !w.files.has(t.path)) return false;
-    return w.unheld || w.sessions.get(t.path)?.dirty !== true;
+    return t !== undefined && w.files.has(t.path);
   }, act: () => {
     const from = live()!.path;
     const to = from === PATH_A ? PATH_B : PATH_A;
     quiet(held("MOVE", () => move(from, to)).then(() => rekeyTabsForRename(from, to)));
+  } },
+  // The rename as a server of the previous release makes it: the file moves
+  // without the text its session holds unwritten, and the tab goes with it.
+  // The walks stay with this release's server, so only a replay asks for it.
+  renameUnflushed: { on: () => {
+    const t = live();
+    return w.unheld && t !== undefined && w.files.has(t.path);
+  }, act: () => {
+    const from = live()!.path;
+    const to = from === PATH_A ? PATH_B : PATH_A;
+    quiet(held("MOVE", () => move(from, to, false)).then(() => rekeyTabsForRename(from, to)));
   } },
   reconcileLayout: { on: () => live() !== undefined, act: () => { reconcileLayout({ k: "l", t: [] } as Parameters<typeof reconcileLayout>[0]); } },
   // -- the channels --
@@ -901,14 +927,27 @@ const NAMES = Object.keys(EVENTS);
 // ---- the checks -------------------------------------------------------------
 
 function checkStep(): void {
-  for (const x of tokensOf(live()?.saved)) w.told.add(x);
-  for (const s of w.sessions.values()) for (const x of tokensOf(s.text)) w.landed.add(x);
+  const t = live();
+  for (const x of tokensOf(t?.saved)) w.told.add(x);
+  // Text a file has held was written. Text only the server's document holds
+  // is taken and not written: it is kept while that document is the one at
+  // the tab's path, which the tab shows and its session answers for, or
+  // while no tab is open. A document at a path the tab has left is not one
+  // the person can reach, and the file that went with the tab may never
+  // hold its text.
+  // Text another writer took out of a document, or took apart by an edit
+  // inside it, is gone by that writer's hand.
   for (const f of w.files.values()) for (const x of tokensOf(f.text)) w.landed.add(x);
+  const taken = new Set<string>();
+  for (const s of w.sessions.values()) {
+    if (t === undefined || s.path === t.path) for (const x of tokensOf(s.text)) taken.add(x);
+  }
+  const removed = (x: string) => [...w.ext.values()].some((did) => did.get(x) === "removed");
   const held = tabTokens();
   for (const path of [PATH_A, PATH_B]) for (const x of tokensOf(readEditorBuffer(path)?.content)) held.add(x);
   for (const x of w.typed) {
-    if (held.has(x) || w.landed.has(x) || w.released.has(x)) continue;
-    violate("kept", `${x} is in no editor, tab, server document, file or recovery copy, and no answer gave it up`);
+    if (held.has(x) || w.landed.has(x) || taken.has(x) || w.released.has(x) || removed(x)) continue;
+    violate("kept", `${x} is in no editor, tab, file or recovery copy, nor in the server's document at the tab's path, and no answer gave it up`);
   }
   // Text another writer put in as well is in twice by two writers' hands,
   // which no mapping of one edit over another collapses.
@@ -1083,7 +1122,7 @@ async function run(next: (enabled: string[], step: number) => string | null | un
 
 /// Run a list of events, skipping those that cannot happen where they fall.
 /// An event written with a leading "!" is let through where the walks hold
-/// it back (the renames, in `EVENTS`).
+/// it back (`renameUnflushed`, in `EVENTS`).
 function replay(events: readonly string[]): Promise<Outcome> {
   return run((enabled, step) => {
     if (step >= events.length) return null;
@@ -1387,6 +1426,31 @@ const SCHEDULES: Record<string, readonly string[]> = {
     "dial wsAll type remove srvRead wsAll recreate watch",
     "dial wsAll type rename http srvRead dial revert revert",
   ],
+  "a rename over text the server holds unwritten carries that text with the file, or is refused and moves nothing": [
+    "dial wsAll type srvRead wsAll rename http dial wsAll",
+    "dial wsAll type srvRead wsAll rename http t35 dial wsAll type srvRead wsAll",
+    "dial wsAll type srvRead wsAll enter rename http commit dial wsAll",
+    "dial peer wsAll rename http dial wsAll",
+    "dial peer wsAll rename http remove watch",
+    "dial wsAll type srvRead type rename wsAll http dial wsAll",
+    // The session holds a conflict with the disk: the move is refused, and
+    // the tab stays at its path with its session and its conflict.
+    "dial wsAll type srvRead wsAll extEdit wsAll rename http",
+    "dial wsAll type srvRead wsAll extEdit rename wsAll http type",
+    "dial wsAll type srvRead wsAll extEdit wsAll rename http overwriteDisk yes wsAll http rename http dial wsAll",
+    "dial wsAll type srvRead wsAll flush wsAll rename http dial wsAll",
+  ],
+  "a rename by a server that moves the file without its session's unwritten text leaves the tab that text, and its session at the new path asks": [
+    "dial wsAll type srvRead wsAll !renameUnflushed http dial wsAll",
+    "dial wsAll type srvRead wsAll !renameUnflushed http dial wsAll overwriteServer srvRead wsAll flush wsAll",
+    "dial wsAll type srvRead wsAll !renameUnflushed http dial wsAll useServer",
+    "dial wsAll type srvRead wsAll !renameUnflushed http t35 dial wsAll",
+    "dial wsAll type srvRead wsAll enter !renameUnflushed http commit dial wsAll",
+    "dial peer wsAll !renameUnflushed http dial wsAll",
+    "dial peer wsAll !renameUnflushed http remove watch",
+    // The same with the text written before the rename: nothing is asked.
+    "dial wsAll type srvRead wsAll flush wsAll !renameUnflushed http dial wsAll",
+  ],
   "a file that goes while the page cannot hear the session that holds its tab leaves the tab missing it": [
     "dial wsAll srvClosed remove drop",
     "dial wsAll srvClosed remove watch drop",
@@ -1398,10 +1462,11 @@ const SCHEDULES: Record<string, readonly string[]> = {
     "dial wsAll drop reap remove watch t1 dial wsAll",
     "dial wsAll remove watch wsAll",
     "dial wsAll remove wsAll watch",
-    // The file renamed while the server held a peer's text it had not
-    // written, then removed at its new path before the tab's session there
-    // attached: the attach is refused, and the tab is missing its file.
-    "dial peer wsAll !rename http remove watch",
+    // The file renamed and then removed at its new path before the tab's
+    // session there attached: the attach is refused, and the tab is missing
+    // its file.
+    "dial wsAll rename http remove watch",
+    "dial peer wsAll !renameUnflushed http remove watch",
   ],
   "a line typed above another while a push waited, sent as the difference of two texts, is not mapped under another writer's change to the line beside it": [
     "dial wsAll type remount typeAbove srvRead wsAll flush revert srvRead wsAll",

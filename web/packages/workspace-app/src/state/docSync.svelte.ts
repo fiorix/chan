@@ -744,6 +744,12 @@ export class DocSession {
   /// refused for good is another matter: the session that refused it holds
   /// its text and writes it.
   private attachRefused = false;
+  /// A rename is taking the tab from this session's path. The server writes
+  /// what it took to the file at this path, which is not the file the tab
+  /// goes with, so text not known written is not known to be in that file
+  /// either: the end marks the tab unsaved (`settleMarkAtEnd`), and the
+  /// session at the tab's next path judges its first snapshot from that.
+  private leavingPath = false;
 
   private cursors = new Map<number, PeerCursor>();
   private cursorTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1078,7 +1084,7 @@ export class DocSession {
   /// that text is recorded for the tab's next session (`writtenBeforeLoss`).
   /// A session whose attach the server refused for good marks the tab too,
   /// save held or not, where it had heard the server before and the text is
-  /// not known written.
+  /// not known written, and so does one a rename takes the tab from.
   private settleMarkAtEnd(): void {
     writtenBeforeLoss.delete(this.tabId);
     if (this.textKnownWritten()) {
@@ -1088,11 +1094,13 @@ export class DocSession {
     if (this.lastWordSaysWritten()) writtenBeforeLoss.set(this.tabId, this.shadowText.toString());
     if (this.flushWaiters.length > 0) {
       withholdLiveSave(this.tab, this.tab.saveError ?? DOC_SAVE_SENTENCES.stoppedUnwritten);
-    } else if (this.attachRefused && this.haveSnapshot) {
+    } else if ((this.attachRefused || this.leavingPath) && this.haveSnapshot) {
       // With no save held, a session that ends over text the server has not
       // written leaves that write to the server. One whose attach the server
-      // refused for good knows of no server session left to make it: the tab
-      // reads unsaved until the files route takes its text.
+      // refused for good knows of no server session left to make it, and one
+      // a rename takes the tab from leaves that write behind at a path the
+      // tab is no longer on: the tab reads unsaved until a session or the
+      // files route says its text is in the file it is on.
       withholdLiveSave(this.tab, this.tab.saveError ?? this.endedUnconfirmedReason());
     }
   }
@@ -1357,7 +1365,8 @@ export class DocSession {
   /// re-acquire without a resync; an immediate release (tab close,
   /// rename rekey, file discard) detaches now, which also tells the
   /// server to flush promptly (detach sets flush_now server-side).
-  release(opts?: { immediate?: boolean }): void {
+  release(opts?: { immediate?: boolean; leavingPath?: boolean }): void {
+    if (opts?.leavingPath) this.leavingPath = true;
     if (opts?.immediate) {
       this.destroy();
       return;
@@ -3356,7 +3365,7 @@ export function acquireDocSession(tab: FileTab): DocSession | null {
 /// immediate for tab close, rename rekey, and file discard.
 export function releaseDocSession(
   tabId: string,
-  opts?: { immediate?: boolean },
+  opts?: { immediate?: boolean; leavingPath?: boolean },
 ): void {
   registry.get(tabId)?.release(opts);
 }
@@ -3438,8 +3447,8 @@ registerLiveSessionKind({
     session.holdSave(outcome);
     return "held";
   },
-  release(tabId: string, immediate: boolean) {
-    releaseDocSession(tabId, { immediate });
+  release(tabId: string, immediate: boolean, leavingPath?: boolean) {
+    releaseDocSession(tabId, { immediate, leavingPath });
   },
   // True in every state of a session that has not stopped for good,
   // whatever its socket's state.
