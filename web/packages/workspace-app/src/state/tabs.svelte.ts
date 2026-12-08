@@ -3847,9 +3847,11 @@ export function holdsUnsavedText(t: FileTab): boolean {
 
 /// How a load ended: it installed the file's text, found the file gone,
 /// failed another way with the tab left as it was, found the tab's text
-/// edited while it read and installed nothing, or was ended by a newer load
-/// or the tab's close.
-export type LoadEnd = "installed" | "missing" | "failed" | "edited" | "ended";
+/// edited while it read and installed nothing, found a file back at the path
+/// of a missing tab whose text may be its only copy and other text in it,
+/// and kept the tab's (`fileBackUnderText`), or was ended by a newer load or
+/// the tab's close.
+export type LoadEnd = "installed" | "missing" | "failed" | "edited" | "kept" | "ended";
 
 /// A streamed read that receives nothing (no meta, no chunk) for this long
 /// is aborted and fails as a failed read, so a load whose server or link
@@ -3887,6 +3889,22 @@ function endTabLoad(tabId: string): void {
   tabLoadVersions.set(tabId, (tabLoadVersions.get(tabId) ?? 0) + 1);
 }
 
+/// What the save line says of a tab whose file came back with other text.
+const FILE_BACK_REASON = "a file is back at this path with other text; a save meets it as a conflict";
+
+/// A load found a file back at `path`, where a tab missing it holds text that
+/// may be its only copy (`holdsOnlyCopyText`), and other text in that file,
+/// and the person had not chosen the file's text over the tab's. The tab is
+/// no longer missing its file and keeps its text, base and tokens, marked
+/// unsaved: a save meets the file as the write conflict, a session that
+/// takes the tab asks which text to keep, and a close asks.
+function fileBackUnderText(t: FileTab, path: string): void {
+  t.fileMissing = null;
+  t.error = null;
+  withholdLiveSave(t, FILE_BACK_REASON);
+  notify(`${path} is back with other text. The tab keeps its text, unsaved.`);
+}
+
 /// The read goes into a buffer of the load's own, never into the tab: the
 /// text, the saved text, the tokens and the marks are installed in one step,
 /// and only once the read is whole. A read that fails, ends before its last
@@ -3912,6 +3930,13 @@ function endTabLoad(tabId: string): void {
 /// typed then is text past the tab's base, which this load's install must
 /// not replace.
 ///
+/// A load that finds a file back at the path of a tab missing it, whose text
+/// may be its only copy (`holdsOnlyCopyText`), and other text in that file,
+/// installs nothing unless the person chose the file's text over the tab's
+/// (`replacesOnlyCopy`: a Reload or a re-open the person was asked about):
+/// the tab keeps its text (`fileBackUnderText`). One that finds the tab's own
+/// text there installs it, as any load does.
+///
 /// A load reads the path its tab is at. One asked for a path the tab has left
 /// (a Reload whose request to the resolve route was out across a rename, and
 /// which then falls back to a load) is over before it begins: the file at
@@ -3923,6 +3948,7 @@ async function loadTabContent(
   path: string,
   reopen?: LoadReopen,
   askedOver?: string,
+  replacesOnlyCopy = false,
 ): Promise<LoadEnd> {
   if (!reopen) {
     const at = locateTab(tabId)?.tab;
@@ -4044,6 +4070,10 @@ async function loadTabContent(
       t.error = null;
       notify(`${verb} of ${path} was not applied: the tab was edited while it read. The tab keeps its text.`);
       return "edited";
+    }
+    if (!reopen && !replacesOnlyCopy && t.fileMissing !== null && holdsOnlyCopyText(t) && r.content !== t.content) {
+      fileBackUnderText(t, path);
+      return "kept";
     }
     if (reopen) {
       t.path = path;
@@ -4195,7 +4225,7 @@ export async function openInPane(
     pendingMissingFileReopen = null;
   }
   const pendingTabId = pendingMissingFileReopen?.tabId ?? null;
-  const pendingReopen =
+  let pendingReopen =
     pendingTabId === null
       ? undefined
       : tabs.find(
@@ -4205,7 +4235,19 @@ export async function openInPane(
             t.fileMissing !== null,
         );
   if (pendingReopen) {
+    const consented = pendingMissingFileReopen?.consented === true;
     pendingMissingFileReopen = null;
+    // The install replaces the tab's text, which may be its only copy: the
+    // person is asked first, unless the re-open was armed after asking. The
+    // question takes a turn, so the tab is looked up again, still missing.
+    if (!consented && holdsOnlyCopyText(pendingReopen)) {
+      const id = pendingReopen.id;
+      if (!(await askReopenOverText(id))) return;
+      pendingReopen = mutablePaneTabs(p, side).find(
+        (t): t is FileTab => t.kind === "file" && t.id === id && t.fileMissing !== null,
+      );
+      if (!pendingReopen) return;
+    }
     // The tab's buffer is the only copy of the missing file's text, and its
     // path is where that text belongs, so the re-open leaves both to the
     // load: the tab stays on its own path, missing, while the picked file is
@@ -4856,6 +4898,32 @@ export function holdsGoneDraftText(t: FileTab): boolean {
 /// Save here, which writes the text to the tab's path again.
 export function holdsMissingFileText(t: FileTab): boolean {
   return t.fileMissing !== null && !isDraftPath(t.path) && t.content.length > 0;
+}
+
+/// Whether `t` holds text that may be its only copy: text the file is not
+/// known to have (`holdsUnsavedText`), a missing file's text
+/// (`holdsMissingFileText`) or a gone draft's (`holdsGoneDraftText`).
+/// Nothing replaces or drops such text unasked: a re-open of the tab asks
+/// first (`askReopenOverText`), a load that finds a file back at its path
+/// with other text keeps it (`fileBackUnderText`), and a layout from another
+/// window keeps the tab (`reconcileProtectedTab`).
+export function holdsOnlyCopyText(t: FileTab): boolean {
+  return holdsUnsavedText(t) || holdsMissingFileText(t) || holdsGoneDraftText(t);
+}
+
+/// Ask before a re-open replaces the text of a missing file's tab that may
+/// be its only copy (`holdsOnlyCopyText`): true where the tab holds none, or
+/// the person agrees.
+export async function askReopenOverText(tabId: string): Promise<boolean> {
+  const t = liveFileTabById(tabId);
+  if (!t) return false;
+  if (!holdsOnlyCopyText(t)) return true;
+  return uiConfirm({
+    title: "Re-open?",
+    message: "Re-open replaces this tab's text, which may be its only copy.",
+    confirmLabel: "Re-open (replace this tab's text)",
+    destructive: true,
+  });
 }
 
 /// Whether the close of a tab whose draft is gone goes on. The draft was the
@@ -7048,7 +7116,7 @@ function namesFileTime(answer: { mtime?: number | null; mtime_ns?: string | null
 
 /// The missing-file tab the next file opened into its pane replaces, and how
 /// that re-open ends (see `beginMissingFileReopen`).
-let pendingMissingFileReopen: { tabId: string; by: "pick" | "open" } | null = null;
+let pendingMissingFileReopen: { tabId: string; by: "pick" | "open"; consented: boolean } | null = null;
 
 /// Conflict dialog state. Populated when a save is refused as the write
 /// conflict (an external edit landed, or a live authority requires explicit
@@ -7452,18 +7520,26 @@ function chosenInDialog(asked: ConflictEntry): ChosenOver {
 /// through collab that base is the session's shadow, as the editor shows it;
 /// otherwise it is the base the tab's text descends from, which the session
 /// may have passed, and the server then refuses the choice and the page asks
-/// again. A tab that names no version (its text was read over the files
-/// route, and a choice holds it, or no editor has taken the session's text
-/// in) names what its live session last heard of the server, where one has:
-/// the person chose with the page knowing that much, and the server takes
-/// nothing of an edit that reached it since.
-function chosenOnTab(t: FileTab): ChosenOver {
+/// again.
+///
+/// A tab that names no version has shown none of a session's text: its text
+/// was read over the files route, and a choice holds it, or no editor has
+/// taken the session's text in. Where its live session has heard the server,
+/// that session holds text the person never saw, and a resolution named over
+/// a version the tab never showed would decide over it: null, and nothing is
+/// sent (`notShownSentence`). A tab whose session has heard nothing yet names
+/// nothing, and its resolution is judged as one from the previous release
+/// is.
+function chosenOnTab(t: FileTab): ChosenOver | null {
   if (t.authorityVersion != null) return { version: t.authorityVersion, epoch: t.authorityEpoch ?? null };
-  for (const heard of sessionHeardQueries) {
-    const over = heard(t.id);
-    if (over !== null) return over;
-  }
+  if (sessionHeardQueries.some((heard) => heard(t.id) !== null)) return null;
   return { version: null, epoch: null };
+}
+
+/// What the status line says where a resolution from a tab is not sent: the
+/// tab has shown none of the text its live session holds (`chosenOnTab`).
+function notShownSentence(verb: string, path: string): string {
+  return `${verb} was not sent: this tab has not shown the live text of ${path}, which it would decide over. Choose it again once the tab shows that text (live editing connected, or Use server text chosen).`;
 }
 
 /// Whether the resolve route refused a resolution as chosen over a version, or
@@ -7495,7 +7571,11 @@ export async function overwriteConflictedTab(): Promise<void> {
   if (diskConflicted) {
     const path = found.tab.path;
     try {
-      await sendResolution(path, "overwrite", chosenInDialog(asked), (response) => {
+      // A disk conflict's question named the disk's file time its refusal or
+      // read found: the Overwrite decides over that file.
+      const disk = asked.diskConflicted ? asked.currentMtimeNs : null;
+      const over = { ...chosenInDialog(asked), ...(disk !== null ? { diskMtimeNs: disk } : {}) };
+      await sendResolution(path, "overwrite", over, (response) => {
         const live = liveFileTabById(tabId);
         if (live && live.path === path) adoptConflictResolution(live, response, "server");
       });
@@ -7689,10 +7769,13 @@ export type LiveSessionKind = {
   /// where the session is still at a path under `source`.
   ownMoveEnded?: (source: string) => void;
   /// The version and object `tabId`'s session last heard the server at, or
-  /// null where it holds the tab with nothing heard, or does not hold it.
-  /// What a resolution names for a tab that names no version of its own
-  /// (`chosenOnTab`).
+  /// null where it holds the tab with nothing heard, or does not hold it. A
+  /// tab that names no version of its own has shown none of what its session
+  /// heard, so no resolution is sent for it (`chosenOnTab`).
   heard?: (tabId: string) => ChosenOver | null;
+  /// The disk's file time `tabId`'s session's conflict named, while it holds
+  /// one, or null: what Overwrite disk decides over.
+  diskConflictAt?: (tabId: string) => string | null;
   /// Does `tabId`'s session hold the tab's classic save? A document
   /// session answers true in every state until it has stopped for good,
   /// whatever its socket's state: it is the tab's one writer, and a write
@@ -7744,6 +7827,7 @@ const docTookDiskHooks: ((tabId: string) => void)[] = [];
 const docResolvingHooks: ((path: string, out: boolean) => void)[] = [];
 const ownMoveEndedHooks: ((source: string) => void)[] = [];
 const sessionHeardQueries: ((tabId: string) => ChosenOver | null)[] = [];
+const diskConflictQueries: ((tabId: string) => string | null)[] = [];
 const docResolutionHooks: ((tabId: string, answer: ResolvedText, took: ResolutionTook) => boolean)[] = [];
 const docFirstAttachChoices: ((tabId: string, action: "reload" | "overwrite") => boolean)[] = [];
 
@@ -7760,6 +7844,7 @@ export function registerLiveSessionKind(kind: LiveSessionKind): void {
   if (kind.resolving) docResolvingHooks.push(kind.resolving);
   if (kind.ownMoveEnded) ownMoveEndedHooks.push(kind.ownMoveEnded);
   if (kind.heard) sessionHeardQueries.push(kind.heard);
+  if (kind.diskConflictAt) diskConflictQueries.push(kind.diskConflictAt);
   docResolutionHooks.push(kind.tookResolution);
   if (kind.firstAttachChoice) docFirstAttachChoices.push(kind.firstAttachChoice);
 }
@@ -10074,16 +10159,18 @@ type TabMatch = {
   consumed: Set<Tab>;
 };
 
-/// Flush pending editor edits before checking whether a file tab has
-/// unsaved content or a write in flight and must survive reconciliation.
-/// The flush can update the buffer and send live scene deltas. A loading
-/// tab holds its text until its load's install, so text it holds past its
-/// base, or its unsaved mark, protects it as a dirty tab's does.
+/// Flush pending editor edits before checking whether a file tab holds text
+/// that may be its only copy, or a write in flight, and must survive
+/// reconciliation. The flush can update the buffer and send live scene
+/// deltas. A loading tab holds its text until its load's install, so text it
+/// holds past its base, or its unsaved mark, protects it as a dirty tab's
+/// does; so does a missing file's text and a gone draft's, saved or not
+/// (`holdsOnlyCopyText`).
 function reconcileProtectedTab(t: Tab): boolean {
   if (t.kind === "file") pendingEditFlushes.get(t.id)?.();
   return (
     t.kind === "file" &&
-    (savingTabs.has(t.id) || holdsUnsavedText(t))
+    (savingTabs.has(t.id) || holdsOnlyCopyText(t))
   );
 }
 
@@ -10777,7 +10864,9 @@ async function resolveMissingFileCheck(
     return;
   }
   // Clean buffer - full reload is safe. loadTabContent fires
-  // markFileMissing on a genuine 404 in its catch branch.
+  // markFileMissing on a genuine 404 in its catch branch, and keeps the text
+  // of a missing tab that may be its only copy where the file is back with
+  // other text (`fileBackUnderText`).
   await loadTabContent(tabId, path);
   if (tab.fileMissing) {
     void runSuggestReopenLookup(tabId, path);
@@ -10813,20 +10902,23 @@ async function runSuggestReopenLookup(
     candidates.length === 1 ? candidates[0] : null;
 }
 
-/// Try to reload the missing file at its ORIGINAL path. Used
-/// by the missing-file panel's Re-open button. Returns true
-/// when the load succeeded (the panel goes away in that
-/// branch); false when the file is still gone (caller falls
-/// through to FB navigation so the user can manually pick the
-/// moved file).
+/// Try to reload the missing file at its ORIGINAL path. Used by the
+/// missing-file panel's Re-open button. It asks first where the tab's text
+/// may be its only copy (`askReopenOverText`), since this read and the pick
+/// that follows it replace that text. Returns true when there is nothing
+/// more to do: the load succeeded (the panel goes away in that branch), the
+/// read failed another way, or the person kept the tab's text; false when
+/// the file is still gone and the person agreed (the caller falls through
+/// to FB navigation so the user can pick the moved file, with that answer).
 export async function attemptInPlaceReopen(
   tabId: string,
 ): Promise<boolean> {
+  if (!(await askReopenOverText(tabId))) return true;
   const found = findFileTabById(tabId);
   if (!found) return false;
   const path = found.tab.path;
   found.tab.loading = true;
-  const ended = await loadTabContent(tabId, path);
+  const ended = await loadTabContent(tabId, path, undefined, undefined, true);
   const after = findFileTabById(tabId);
   // A read that failed another way says nothing of where the file is: the
   // tab keeps its missing state and its text, the status says the reload
@@ -10918,11 +11010,14 @@ export function missingFileReopenInstructionShows(): boolean {
 /// Arm the re-open of a missing-file tab: the next file opened into its pane
 /// replaces it. A "pick" waits for the user to choose the moved file in Files
 /// and is live only while its instruction shows; an "open" ends when the
-/// caller's own open settles, through `endMissingFileReopen`.
-export function beginMissingFileReopen(tabId: string, by: "pick" | "open"): void {
+/// caller's own open settles, through `endMissingFileReopen`. `consented`
+/// says the person already agreed to replace the tab's text
+/// (`attemptInPlaceReopen` asked); otherwise the open asks first where that
+/// text may be its only copy.
+export function beginMissingFileReopen(tabId: string, by: "pick" | "open", consented = false): void {
   const found = findFileTabById(tabId);
   if (!found || found.tab.fileMissing === null) return;
-  pendingMissingFileReopen = { tabId, by };
+  pendingMissingFileReopen = { tabId, by, consented };
   const node = layout.nodes[found.paneId];
   if (node?.kind === "leaf") {
     const match = findTabInPane(node, tabId);
@@ -11016,13 +11111,15 @@ export async function forceReloadFromDisk(tabId: string): Promise<void> {
   const found = findFileTabById(tabId);
   if (!found) return;
   let t = found.tab;
-  if (holdsUnsavedText(t) || t.diskConflicted || isDocUnflushed(t.id)) {
+  if (holdsOnlyCopyText(t) || t.diskConflicted || isDocUnflushed(t.id)) {
     const throughSession = sessionReloads(t);
     const ok = await uiConfirm({
       title: "Reload from disk?",
       message: throughSession
         ? DOC_DISK_CONFLICT_BODY
-        : "Unsaved changes in this tab will be replaced by the file on disk.",
+        : holdsUnsavedText(t)
+          ? "Unsaved changes in this tab will be replaced by the file on disk."
+          : "This tab's text, which may be its only copy, will be replaced by the file on disk.",
       confirmLabel: throughSession ? "Use disk text (replace everyone's live edits)" : "Reload",
       destructive: true,
     });
@@ -11090,8 +11187,13 @@ async function takeDiskText(t: FileTab): Promise<void> {
   if (sessionReloads(t)) {
     const path = t.path;
     const over = t.content;
+    const chosen = chosenOnTab(t);
+    if (chosen === null) {
+      notify(notShownSentence("Reload from disk", path));
+      return;
+    }
     try {
-      await sendResolution(path, "reload", chosenOnTab(t), (response) => {
+      await sendResolution(path, "reload", chosen, (response) => {
         const live = liveFileTabById(t.id);
         if (live && live.path === path) adoptDiskResolution(live, response, over);
       });
@@ -11109,7 +11211,9 @@ async function takeDiskText(t: FileTab): Promise<void> {
     }
     return;
   }
-  await loadTabContent(t.id, t.path);
+  // The person chose the file's text, asked first where the tab's may be its
+  // only copy.
+  await loadTabContent(t.id, t.path, undefined, undefined, true);
 }
 
 /// The resolve route refused a Reload from disk: the session had taken an
@@ -11184,8 +11288,17 @@ async function askOverwriteDisk(tabId: string, message: string): Promise<void> {
   const asked = liveFileTabById(tabId);
   if (!asked || !asked.diskConflicted || asked.doc?.firstAttachChoice) return;
   const path = asked.path;
+  const chosen = chosenOnTab(asked);
+  if (chosen === null) {
+    notify(notShownSentence("Overwrite disk", path));
+    return;
+  }
   try {
-    await sendResolution(path, "overwrite", chosenOnTab(asked), (response) => {
+    // The disk's file time the session's conflict named is the file this
+    // Overwrite decides over: the server refuses it where the file changed
+    // since, and the page asks again.
+    const disk = diskConflictQueries.map((q) => q(asked.id)).find((at) => at !== null) ?? null;
+    await sendResolution(path, "overwrite", { ...chosen, ...(disk !== null ? { diskMtimeNs: disk } : {}) }, (response) => {
       const live = liveFileTabById(tabId);
       if (live && live.path === path) adoptConflictResolution(live, response, "server");
     });

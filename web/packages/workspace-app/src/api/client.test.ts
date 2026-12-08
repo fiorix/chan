@@ -847,6 +847,22 @@ describe("raw file writes", () => {
     ]);
   });
 
+  test("an Overwrite names the disk's file time its conflict showed, and a Reload names none", async () => {
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
+      new Response(
+        JSON.stringify({ path: "notes/a.md", content: "x\n", mtime: 2, mtime_ns: "200", authority_version: 8, disk_conflicted: false, writable: true }),
+        { status: 200 },
+      ));
+
+    await api.resolveSessionConflict("notes/a.md", "overwrite", { version: 3, epoch: "object-1", diskMtimeNs: "700" });
+    await api.resolveSessionConflict("notes/a.md", "reload", { version: 3, epoch: "object-1", diskMtimeNs: "700" });
+
+    expect(fetchMock.mock.calls.map(([, init]) => JSON.parse(String(init?.body)))).toEqual([
+      { path: "notes/a.md", action: "overwrite", authority_version: 3, authority_epoch: "object-1", disk_mtime_ns: "700" },
+      { path: "notes/a.md", action: "reload", authority_version: 3, authority_epoch: "object-1" },
+    ]);
+  });
+
   test("sends text directly with disk and authority preconditions in the query", async () => {
     const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(
       new Response(

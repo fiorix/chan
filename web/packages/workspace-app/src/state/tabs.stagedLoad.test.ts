@@ -487,7 +487,11 @@ describe("a missing file's re-open in place", () => {
       }),
     ]);
     nextRead = { status: 500, error: "read failed" };
-    const stays = await attemptInPlaceReopen(TAB);
+    // Asked first, since the tab's text may be its only copy, and answered yes.
+    const reopening = attemptInPlaceReopen(TAB);
+    await vi.waitFor(() => expect(confirmState.open).toBe(true));
+    resolveConfirm(true);
+    const stays = await reopening;
 
     const t = readTab(TAB)!;
     expect({ stays, content: t.content, saved: t.saved, missing: t.fileMissing?.path ?? null, error: t.error }).toEqual({
@@ -1449,7 +1453,7 @@ describe("a missing file's re-open by a pick", () => {
     ["finds the picked file gone too", { status: 404, error: `not found: ${MOVED}` }, "not found"],
   ] as const)("whose read %s keeps the tab's text, path and missing state, and the status names the re-open", async (_what, answer, why) => {
     resetLayout([missing()]);
-    beginMissingFileReopen(TAB, "open");
+    beginMissingFileReopen(TAB, "open", true);
     nextRead = answer;
     await openInPane("pane-test", MOVED);
 
@@ -1463,7 +1467,7 @@ describe("a missing file's re-open by a pick", () => {
 
   test("superseded by a Reload whose read fails: the tab stays on its own path and missing, with its text, and nothing is written to the picked file", async () => {
     resetLayout([missing()]);
-    beginMissingFileReopen(TAB, "open");
+    beginMissingFileReopen(TAB, "open", true);
     nextRead = "hold";
     const reopening = openInPane("pane-test", MOVED);
     await settle();
@@ -1490,12 +1494,16 @@ describe("a missing file's re-open by a pick", () => {
   // there that completes installs its text there.
   test("superseded by a Reload whose read completes: the tab takes its own file's text on its own path, and the pick's read installs nothing", async () => {
     resetLayout([missing()]);
-    beginMissingFileReopen(TAB, "open");
+    beginMissingFileReopen(TAB, "open", true);
     nextRead = "hold";
     const reopening = openInPane("pane-test", MOVED);
     await settle();
     const pick = held!;
-    await reloadTabFromDisk(TAB);
+    // Reload from disk, answered yes: the tab's text may be its only copy.
+    const reloading = forceReloadFromDisk(TAB);
+    await vi.waitFor(() => expect(confirmState.open).toBe(true));
+    resolveConfirm(true);
+    await reloading;
     const picked = { text: "the picked file", token: "900" };
     pick.meta(picked);
     pick.finish(picked, 0);
@@ -1513,7 +1521,7 @@ describe("a missing file's re-open by a pick", () => {
       fileTab({ id: "picked-sibling", path: MOVED, mode: "source", content: "theirs to", saved: "theirs to", savedMtime: 1,
         savedMtimeNs: "150" }),
     ]);
-    beginMissingFileReopen(TAB, "open");
+    beginMissingFileReopen(TAB, "open", true);
     nextRead = "hold";
     const reopening = openInPane("pane-test", MOVED);
     await settle();
@@ -1532,7 +1540,7 @@ describe("a missing file's re-open by a pick", () => {
   // A guard: a read that completes re-opens the tab on the picked file.
   test("whose read completes takes the picked file's path and text", async () => {
     resetLayout([missing()]);
-    beginMissingFileReopen(TAB, "open");
+    beginMissingFileReopen(TAB, "open", true);
     await openInPane("pane-test", MOVED);
 
     const t = readTab(TAB)!;
@@ -1543,7 +1551,7 @@ describe("a missing file's re-open by a pick", () => {
 
   test("whose read completes on a file of another kind takes that file's kind and mode with its path", async () => {
     resetLayout([{ ...missing(), mode: "wysiwyg" }]);
-    beginMissingFileReopen(TAB, "open");
+    beginMissingFileReopen(TAB, "open", true);
     await openInPane("pane-test", "moved/a.txt");
 
     const t = readTab(TAB)!;
@@ -1554,7 +1562,7 @@ describe("a missing file's re-open by a pick", () => {
 
   test("with a save asked for during the read: the save's word that the file is still loading ends where the picked file is found gone", async () => {
     resetLayout([missing()]);
-    beginMissingFileReopen(TAB, "open");
+    beginMissingFileReopen(TAB, "open", true);
     nextRead = "hold";
     const reopening = openInPane("pane-test", MOVED);
     await settle();
@@ -1576,7 +1584,7 @@ describe("a missing file's re-open by a pick", () => {
 
   test("whose tab's own path a folder rename moves while it reads: the re-open ends and the status says so, and the tab is read at its new path", async () => {
     resetLayout([missing()]);
-    beginMissingFileReopen(TAB, "open");
+    beginMissingFileReopen(TAB, "open", true);
     nextRead = "hold";
     const reopening = openInPane("pane-test", MOVED);
     await settle();
@@ -1612,7 +1620,7 @@ describe("a missing file's re-open by a pick", () => {
     // nothing of a change to the tab's own file.
     test("whose tab was edited while it read installs nothing and raises no changed-on-disk banner", async () => {
       resetLayout([missing()]);
-      beginMissingFileReopen(TAB, "open");
+      beginMissingFileReopen(TAB, "open", true);
       nextRead = "hold";
       const reopening = openInPane("pane-test", MOVED);
       await settle();
@@ -1637,7 +1645,7 @@ describe("a missing file's re-open by a pick", () => {
     test("whose read installs during the mode: the committed tab is on the picked file, with its kind, mode and text, and saves there", async () => {
       const PICKED = "moved/a.txt";
       resetLayout([{ ...missing(), mode: "wysiwyg" }]);
-      beginMissingFileReopen(TAB, "open");
+      beginMissingFileReopen(TAB, "open", true);
       nextRead = "hold";
       const reopening = openInPane("pane-test", PICKED);
       await settle();

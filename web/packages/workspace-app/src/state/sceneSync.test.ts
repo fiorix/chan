@@ -743,6 +743,29 @@ describe("the server's hello, the first frame of a scene socket", () => {
     });
   });
 
+  // A move holds the session it wrote for its rename and refuses a push by
+  // that name: the session dials again and its attach meets what the move
+  // left. The word says nothing of the file.
+  test("a push refused while a move holds the session: it redials and attaches at the next snapshot, and nothing marks the tab missing", () => {
+    const { warn } = silence();
+    const { tab, sock } = greeted();
+    sock.frame({ type: "error", message: "the session is moving with its file", reason: "moving" });
+    sock.drop();
+    const refused = { state: tab.doc?.state, missing: tab.fileMissing !== null };
+    vi.advanceTimersByTime(600);
+    const retry = lastSocket();
+    retry.open();
+    hello(retry);
+    retry.frame(snap());
+    expect({ refused, state: tab.doc?.state, missing: tab.fileMissing !== null, dials: sockets.length, warned: warn.mock.calls.length }).toEqual({
+      refused: { state: "connecting", missing: false },
+      state: "attached",
+      missing: false,
+      dials: 2,
+      warned: 1,
+    });
+  });
+
   test("an attach-failed error after it degrades with no redial and leaves the latch, as that error alone does", () => {
     const { warn } = silence();
     const { tab, session, sock } = greeted();

@@ -2895,7 +2895,11 @@ describe("a tab that carries the unsaved mark an earlier session's held save lef
       expect(f.session.chooseFirstAttach("reload")).toBe(true);
       await micro();
     }],
-    ["the person takes the disk's text", "hello", async (f: Marked) => {
+    // A held tab has shown none of the server's text, so its Reload from disk
+    // is sent once the person has taken that text.
+    ["the person takes the server's text, then the disk's", "hello", async (f: Marked) => {
+      expect(f.session.chooseFirstAttach("reload")).toBe(true);
+      await micro();
       f.authority.disk = "from disk";
       vi.spyOn(api, "resolveSessionConflict").mockImplementation(() => f.authority.resolveReload());
       const reloading = forceReloadFromDisk("writer");
@@ -2929,9 +2933,13 @@ describe("a tab that carries the unsaved mark an earlier session's held save lef
     });
   });
 
-  test("the person takes the disk's text while asked, and another writer edits it before the next snapshot: the doubt the mark left went with the text given up, so the tab takes the server's text with nothing asked", async () => {
+  test("the person takes the server's text when asked, then the disk's, and another writer edits it before the next snapshot: the doubt the mark left went with the text given up, so the tab takes the server's text with nothing asked", async () => {
     const f = await marked("hello");
     expect(f.session.firstAttachChoicePending()).toBe(true);
+    // A held tab has shown none of the server's text, so its Reload from
+    // disk is sent once the person has taken that text.
+    expect(f.session.chooseFirstAttach("reload")).toBe(true);
+    await micro();
     f.authority.disk = "from disk";
     vi.spyOn(api, "resolveSessionConflict").mockImplementation(() => f.authority.resolveReload());
     const reloading = forceReloadFromDisk("writer");
@@ -2951,9 +2959,13 @@ describe("a tab that carries the unsaved mark an earlier session's held save lef
     });
   });
 
-  test("the person takes the disk's text while asked: a save held before the next snapshot keeps its mark past the session's end, which heard nothing of the server's own, and the files route's save ends it", async () => {
+  test("the person takes the server's text when asked, then the disk's: a save held before the next snapshot keeps its mark past the session's end, which heard nothing of the server's own, and the files route's save ends it", async () => {
     const f = await marked("hello");
     expect(f.session.firstAttachChoicePending()).toBe(true);
+    // A held tab has shown none of the server's text, so its Reload from
+    // disk is sent once the person has taken that text.
+    expect(f.session.chooseFirstAttach("reload")).toBe(true);
+    await micro();
     f.authority.disk = "from disk";
     vi.spyOn(api, "resolveSessionConflict").mockImplementation(() => f.authority.resolveReload());
     const reloading = forceReloadFromDisk("writer");
@@ -9265,7 +9277,12 @@ describe("a Reload asked over text typed while Hybrid Nav is up", () => {
     const mtime = server!.touch();
     vi.spyOn(api, "readStream").mockResolvedValue({ path: "notes/a.md", content: back, mtime: Number(mtime) / 1e9,
       mtime_ns: mtime, writable: true } as Awaited<ReturnType<typeof api.readStream>>);
-    await reloadTabFromDisk("writer");
+    // Reload from disk, answered yes: the tab's text may be its only copy,
+    // so a read nobody chose over it would keep it.
+    const reloading = forceReloadFromDisk("writer");
+    await micro();
+    if (confirmState.open) resolveConfirm(true);
+    await reloading;
     const read = writer().content;
     commitPaneMode();
     const committed = { tab: writer().content, ...named() };
@@ -10825,13 +10842,32 @@ describe("what a Reload from disk names for a tab that holds no version of its o
     return named;
   }
 
-  test("it names the version and object its session last heard, so the server takes nothing of an edit the page has not heard", async () => {
+  // The tab shows its own text, and none of the session's: the server's text,
+  // and another writer's edit the server took since, are text the person
+  // never saw, which a Reload would discard.
+  test("a held tab sends nothing, and the status line says why: the server keeps text the tab never showed", async () => {
     const f = await heldWithNoVersion();
-    const heard = { version: f.authority.version, epoch: f.authority.epoch };
-    // Another writer's edit the server has taken and this page has not heard.
     f.authority.take("theirs\nlater");
+    const notice = vi.spyOn(notifications, "notify");
 
-    expect(await reloadNames(f.authority)).toEqual([heard]);
+    expect({ named: await reloadNames(f.authority), server: f.authority.text.toString(), tab: writer().content,
+      said: notice.mock.calls.at(-1)?.[0] }).toEqual({
+      named: [], server: "theirs\nlater", tab: "helloZ",
+      said: "Reload from disk was not sent: this tab has not shown the live text of notes/a.md, which it would decide over. Choose it again once the tab shows that text (live editing connected, or Use server text chosen).",
+    });
+  });
+
+  // A guard: once the tab takes the session's text, its Reload names the
+  // version of the text it shows.
+  test("a held tab that took the server's text names the version it shows", async () => {
+    const f = await heldWithNoVersion();
+    chooseFirstAttachForTab("writer", "reload");
+    await f.socket.drain();
+    await micro();
+    const shown = { version: writer().authorityVersion ?? null, epoch: writer().authorityEpoch ?? null };
+
+    expect(shown.version).not.toBeNull();
+    expect(await reloadNames(f.authority)).toEqual([shown]);
   });
 
   // A guard: with no session that has heard the server, there is nothing to

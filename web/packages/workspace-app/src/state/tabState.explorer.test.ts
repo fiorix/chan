@@ -2031,11 +2031,12 @@ const SCHEDULES: Record<string, readonly string[]> = {
     "dial wsAll type srvRead wsAll extEdit wsAll slow reload yes peer srvHttp http wsAll http yes http wsAll",
     "dial wsAll type srvRead wsAll extEdit wsAll slow overwriteDisk yes peer srvHttp http wsAll http yes http wsAll",
     "dial wsAll type srvRead wsAll extEdit wsAll slow overwriteDisk yes peerInLine srvHttp http revert http wsAll",
-    // A tab whose text a choice holds names no version of its own: its
-    // Reload names what its session last heard.
+    // A tab whose text a choice holds names no version of its own and has
+    // shown none of its session's text: its Reload is not sent.
     "peerInLine typeInLine reload dial wsAll peer yes",
     "peerInLine typeInLine reload dial wsAll peer yes http yes http wsAll",
     "type dial peer wsAll reload peer yes http",
+    "peerInLine dial type wsAll peerInLine ws reload yes",
     // The file removed under a session that held nothing unwritten: the
     // Reload finds it gone, and takes nothing the removal had not.
     "peerInLine typeInLine reload dial remove ws ws yes",
@@ -2167,8 +2168,14 @@ const SCHEDULES: Record<string, readonly string[]> = {
 
 /// Schedules that break a rule, each pinned as the open defect it is. An
 /// event written with a leading "!" is let through where the walks would
-/// hold it back. None is pinned at present.
-const OPEN: Record<string, string> = {};
+/// hold it back.
+const OPEN: Record<string, string> = {
+  // A Reload from a tab whose session has heard nothing names no version, so
+  // the server judges it without one; given up at its deadline, it can reach
+  // the server after the page sent an edit typed since, and discard it.
+  "a Reload that names no version, given up and taken after an edit typed since": "slow reload type timeout",
+  "a Reload that names no version, answered yes, given up and taken after an edit typed since": "t35 type reload slow yes timeout t35 typeInLine",
+};
 
 describe.each(Object.entries(SCHEDULES))("%s", (_what, schedules) => {
   test.each(schedules)("%s", async (events) => {

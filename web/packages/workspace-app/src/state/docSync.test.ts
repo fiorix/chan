@@ -3515,6 +3515,35 @@ describe("conflicts", () => {
     cleanup();
   });
 
+  // The conflict frame names the disk's file time, which is the file an
+  // Overwrite of the disk decides over: the server writes over it only while
+  // the file is still that one.
+  test("Overwrite disk names the disk time the conflict frame named, and none once the conflict ended", async () => {
+    const tab = fileTab();
+    resetLayout([tab]);
+    const { sock, cleanup } = await attached(tab);
+    const resolve = vi.spyOn(api, "resolveSessionConflict").mockRejectedValue(new Error("offline"));
+    const overwrite = async () => {
+      const done = overwriteDiskConflict(tab.id);
+      await vi.waitFor(() => expect(confirmState.open).toBe(true));
+      resolveConfirm(true);
+      await done;
+    };
+    sock.frame({ type: "conflict", active: true, disk_mtime_ns: MTIME });
+    await overwrite();
+    const first = resolve.mock.calls.at(-1)?.[2];
+    // A conflict that ended and began again with no time named sends none.
+    sock.frame({ type: "conflict", active: false });
+    sock.frame({ type: "conflict", active: true });
+    await overwrite();
+
+    expect({ first, second: resolve.mock.calls.at(-1)?.[2] }).toEqual({
+      first: expect.objectContaining({ diskMtimeNs: MTIME }),
+      second: expect.not.objectContaining({ diskMtimeNs: expect.anything() }),
+    });
+    cleanup();
+  });
+
   test("a conflicted snapshot marks the tab on attach", async () => {
     const tab = fileTab();
     resetLayout([tab]);

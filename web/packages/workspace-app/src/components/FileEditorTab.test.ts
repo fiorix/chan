@@ -51,6 +51,7 @@ import {
   ui,
 } from "../state/store.svelte";
 import { closeTabMenu, openTabMenu, tabMenu } from "../state/tabMenu.svelte";
+import { confirmState, resolveConfirm } from "../state/confirm.svelte";
 import { workspace } from "../state/workspace.svelte";
 import {
   bumpTabFocusPulse,
@@ -2625,6 +2626,11 @@ describe("the status line after a file action", () => {
       (b) => b.textContent?.trim() === "Re-open",
     );
     reopen!.click();
+    // The tab holds the file's text, which may be its only copy now: the
+    // re-open asks before anything replaces it.
+    await vi.waitFor(() => expect(confirmState.open).toBe(true));
+    expect(confirmState.message).toBe("Re-open replaces this tab's text, which may be its only copy.");
+    resolveConfirm(true);
     await settle();
     expect(ui.status).toBe("Choose the moved file in Files to re-open this tab");
 

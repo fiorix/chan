@@ -2230,6 +2230,10 @@ function replacedStatus(targetPath: string, ends: readonly (RefreshEnd | null)[]
   if (edited > 0) {
     parts.push(`${tabs(edited)} ${edited === 1 ? "was" : "were"} edited during the reload and ${edited === 1 ? "keeps its" : "keep their"} text`);
   }
+  const kept = count("kept");
+  if (kept > 0) {
+    parts.push(`${tabs(kept)} ${kept === 1 ? "keeps text that may be its only copy" : "keep text that may be their only copy"}, unsaved`);
+  }
   const replaced = `Replaced '${targetPath}'${how}`;
   return parts.length === 0 ? replaced : `${replaced}; ${parts.join("; ")}`;
 }
@@ -7009,7 +7013,15 @@ async function performMove(
   try {
     const resp = await api.move(path, target);
     forgetLinkKinds();
-    await refreshTree();
+    // The server made the move. A listing that fails from here leaves a stale
+    // view, not a failed move, and must not be reported as one or keep the
+    // tabs from following the file: `refreshTree` records its own failure in
+    // `tree.error`, and the watcher refreshes again behind it.
+    try {
+      await refreshTree();
+    } catch {
+      // Read from `tree.error`, where refreshTree put it.
+    }
     rekeyTabsForRename(path, target);
     // A word that the file went, heard from the path it left while the
     // move was on its way (a watcher event that slipped past `movingPaths`,

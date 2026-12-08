@@ -498,9 +498,11 @@ const PERMANENT_ERROR_REASONS = new Set(["attach-failed", "doc-too-large"]);
 /// Error reasons with which the server refuses a push whole and applies
 /// none of it: the push names another session object, a change set does
 /// not fit the document, a client id is reserved, the result is past the
-/// size limit, the server holds its editors for a storage reset, or the
-/// session let its file go and takes no push until a file is back
-/// (`removed`). Such a frame on the socket that carries the push in flight
+/// size limit, the server holds its editors for a storage reset, a move holds
+/// the session it wrote for its rename (`moving`: the session dials again,
+/// and its attach meets what the move left, a file that went or the session
+/// as it was), or the session let its file go and takes no push until a file
+/// is back (`removed`). Such a frame on the socket that carries the push in flight
 /// is that push's answer. Other reasons say nothing of a push: a frame the
 /// server could not parse may have been any frame, and a closed session's
 /// refusal follows a `closed` frame that already stopped this one.
@@ -510,6 +512,7 @@ const PUSH_REFUSAL_REASONS = new Set([
   "reserved-client-id",
   "doc-too-large",
   "resetting",
+  "moving",
   "removed",
 ]);
 
@@ -655,6 +658,9 @@ export class DocSession {
   private socketEpoch: string | null | undefined = undefined;
   private shadowMtimeNs: string | null = null;
   private shadowConflicted = false;
+  /// The disk's file time the conflict frame that began the shadow's
+  /// conflict named, or null where none named one (`diskConflictAt`).
+  private conflictDiskMtimeNs: string | null = null;
   private haveSnapshot = false;
   private firstAttachChoice = false;
   /// The base remains live until collab is installed. An update between a
@@ -2560,6 +2566,7 @@ export class DocSession {
         // text the disk lacks, and its flush, not the conflict's end, says
         // when the disk holds the server's text again.
         this.shadowConflicted = f.active;
+        this.conflictDiskMtimeNs = f.active ? (f.disk_mtime_ns ?? null) : null;
         if (f.active) this.serverDirty = true;
         if (!this.firstAttachChoice && this.firstAttachBase === null) {
           this.tab.diskConflicted = f.active;
@@ -2837,6 +2844,9 @@ export class DocSession {
     this.shadowVersion = f.version;
     this.shadowEpoch = epoch;
     this.shadowMtimeNs = f.mtime_ns ?? null;
+    // A snapshot names no disk time: a conflict it reports keeps the time a
+    // conflict frame named for it, and one it ends drops it.
+    if (f.conflicted !== true) this.conflictDiskMtimeNs = null;
     this.shadowConflicted = f.conflicted ?? false;
     this.noteDiskStat(f.mtime_ns, f.size);
     this.haveSnapshot = true;
@@ -2946,9 +2956,16 @@ export class DocSession {
   }
 
   /// The version and server object of the last word this session heard, or
-  /// null before its first snapshot. A session that has stopped names what
-  /// it last heard too: where the server has moved on since, it refuses what
-  /// is chosen over that, and the page asks again.
+  /// null before its first snapshot, a session that has stopped included:
+  /// whether it has heard text from the server that a tab naming no version
+  /// of its own has not shown (`chosenOnTab`).
+  /// The disk's file time this session's conflict named, while the session
+  /// holds one: what an Overwrite of the disk decides over. Null with no
+  /// conflict, or one no frame named a time for.
+  diskConflictAt(): string | null {
+    return this.shadowConflicted ? this.conflictDiskMtimeNs : null;
+  }
+
   heardAt(): { version: number; epoch: string | null } | null {
     if (!this.haveSnapshot) return null;
     return { version: this.shadowVersion, epoch: this.shadowEpoch };
@@ -3017,6 +3034,7 @@ export class DocSession {
     this.savedTextInDoubt = false;
     this.serverDirty = false;
     this.shadowConflicted = false;
+    this.conflictDiskMtimeNs = null;
     this.shadowText = Text.empty;
     this.haveSnapshot = false;
     this.firstAttachBase = null;
@@ -3693,6 +3711,9 @@ registerLiveSessionKind({
   },
   heard(tabId: string) {
     return registry.get(tabId)?.heardAt() ?? null;
+  },
+  diskConflictAt(tabId: string) {
+    return registry.get(tabId)?.diskConflictAt() ?? null;
   },
   // True in every state of a session that has not stopped for good,
   // whatever its socket's state.

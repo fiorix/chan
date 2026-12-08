@@ -1705,11 +1705,16 @@ describe("a push the server refuses", () => {
   });
 
   // The server refuses a push whole while editors are held for a storage
-  // reset ("resetting"), and closes the socket; the hold passes, so the page
-  // asks for the server's text and sends the edit again.
+  // reset ("resetting"), or while a move holds the session it wrote for the
+  // rename ("moving"), and closes the socket; the hold passes, so the page
+  // asks for the server's text and sends the edit again. A refusal while a
+  // move is out says nothing of the file: the redial's attach meets what the
+  // move left, and the tab is not marked missing.
   test.each([
     ["resetting", "", false],
     ["resetting", ", the editor remounted before the redial", true],
+    ["moving", "", false],
+    ["moving", ", the editor remounted before the redial", true],
   ] as const)("%s, which the server sends while it takes no edit for a moment, answers the push%s: none is left in doubt, and the snapshot that follows asks nothing and takes the edit once", async (reason, _how, remounted) => {
     const f = await setup();
     append(f.view, "A"); await micro();
@@ -1721,7 +1726,7 @@ describe("a push the server refuses", () => {
     f.authority.attachments.delete(f.socket);
     f.socket.drop();
     const refused = { livePush: writer().unresolvedLivePush === true, sent: writer().lastLivePushText ?? null,
-      writer: text(f.view), dirty: isDirty(writer()) };
+      writer: text(f.view), dirty: isDirty(writer()), missing: writer().fileMissing !== null };
     if (remounted) await remountView(f);
     await vi.advanceTimersByTimeAsync(500);
     let next = last();
@@ -1738,7 +1743,7 @@ describe("a push the server refuses", () => {
     expect({ refused, dialed, answered, accepted: f.authority.accepted.length, server: f.authority.text.toString(),
       dialog: conflictDialog.open, dirty: isDirty(writer()), livePush: writer().unresolvedLivePush === true,
       state: writer().doc?.state }).toEqual({
-      refused: { livePush: false, sent: null, writer: "helloA", dirty: true },
+      refused: { livePush: false, sent: null, writer: "helloA", dirty: true, missing: false },
       dialed: [null, null],
       answered: { choice: false, reason: null, saveError: null },
       accepted: 1, server: "helloA", dialog: false, dirty: false, livePush: false, state: "attached",

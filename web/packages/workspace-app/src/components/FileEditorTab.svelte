@@ -1255,9 +1255,12 @@
     // resolved. If the file is genuinely gone, fall through to
     // the FB-navigation flow so the user can pick the moved file
     // manually.
+    // It asks first where the tab's text may be its only copy, and a false
+    // answer means the person agreed and the file is still gone: the pick
+    // that follows replaces the text with that answer.
     if (await attemptInPlaceReopen(tab.id)) return;
     const parent = parentDir(tab.path);
-    beginMissingFileReopen(tab.id, "pick");
+    beginMissingFileReopen(tab.id, "pick", true);
     revealPathInBrowser(parent || tab.path, { inspectorOpen: true });
     ui.status = MISSING_FILE_REOPEN_STATUS;
   }

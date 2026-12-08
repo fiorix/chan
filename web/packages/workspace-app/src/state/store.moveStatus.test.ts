@@ -114,6 +114,19 @@ describe("a move the server refuses over edits not yet written", () => {
     });
   });
 
+  // The server made the move, and only the listing after its answer failed:
+  // a stale view, not a failed move.
+  test("a rename the server made whose listing then failed: the tab follows the file, and nothing says the move failed", async () => {
+    open();
+    vi.spyOn(api, "move").mockResolvedValue(moved());
+    vi.spyOn(api, "list").mockRejectedValue(new Error("busy"));
+    await fileOps.moveTo("a.md", "b.md");
+
+    expect({ path: readTab("doc")?.path, status: ui.status, releases, told }).toEqual({
+      path: "b.md", status: null, releases: [{ tabId: "doc", leavingPath: true }], told: ["released doc", "ended a.md"],
+    });
+  });
+
   // A guard: a move the server made takes the tab with the file, and tells
   // the session the tab leaves its path.
   test("a rename the server made: the tab follows the file, and its session is told it leaves the path", async () => {

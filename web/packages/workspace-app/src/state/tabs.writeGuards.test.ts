@@ -55,8 +55,10 @@ import {
   scheduleMissingFileCheck,
   type FileTab,
   type LeafNode,
+  forceReloadFromDisk,
 } from "./tabs.svelte";
 import { setNotifyHandler } from "./notify.svelte";
+import { confirmState, resolveConfirm } from "./confirm.svelte";
 import { fileTab, readTab, resetLayout } from "../__tests__/tabs";
 
 // Node's WebCrypto and hash, typed here: the package declares no types for
@@ -784,7 +786,12 @@ describe("create-only ends only where the tab takes a token for the file", () =>
     await saveMissingTabHere(TAB);
     file = { text: "theirs", token: "300" };
     tokenless = true;
-    await reloadTabFromDisk(TAB);
+    // Reload from disk, which asks first since the tab's text may be its
+    // only copy, answered yes.
+    const reloading = forceReloadFromDisk(TAB);
+    await vi.waitFor(() => expect(confirmState.open).toBe(true));
+    resolveConfirm(true);
+    await reloading;
     tokenless = false;
     const loaded = { content: readTab(TAB)!.content, token: readTab(TAB)!.savedMtimeNs ?? null };
     file = { text: "theirs again", token: "301" };
@@ -845,7 +852,7 @@ describe("create-only ends only where the tab takes a token for the file", () =>
     resetLayout([missingTab({ saved: TYPED, savedMtime: null, savedMtimeNs: null, createOnly: true })]);
     file = { text: "picked", token: "300" };
     tokenless = true;
-    beginMissingFileReopen(TAB, "open");
+    beginMissingFileReopen(TAB, "open", true);
     await openInPane("pane-test", "moved/a.md");
     tokenless = false;
     file = { text: "picked, changed since", token: "301" };
@@ -1163,7 +1170,7 @@ describe("a classic write that holds no token creates only, missing or not", () 
     resetLayout([missingTab({ saved: TYPED, savedMtime: null, savedMtimeNs: null })]);
     file = { text: "picked", token: "300" };
     tokenless = true;
-    beginMissingFileReopen(TAB, "open");
+    beginMissingFileReopen(TAB, "open", true);
     await openInPane("pane-test", "moved/a.md");
     tokenless = false;
     file = { text: "picked, changed since", token: "301" };

@@ -190,6 +190,15 @@ describe("Find-suggest lookup", () => {
   });
 });
 
+/// The Re-open button, answered yes where the tab's text may be its only
+/// copy: the question comes first, and these tests are about the read.
+async function reopenAgreed(tabId: string): Promise<boolean> {
+  const reopening = attemptInPlaceReopen(tabId);
+  await vi.waitFor(() => expect(confirmState.open).toBe(true));
+  resolveConfirm(true);
+  return reopening;
+}
+
 describe("attemptInPlaceReopen - Re-open button behaviour", () => {
   test("clears fileMissing when the original path is readable again", async () => {
     const seed = fileTab({
@@ -205,7 +214,7 @@ describe("attemptInPlaceReopen - Re-open button behaviour", () => {
       writable: true,
     });
 
-    const ok = await attemptInPlaceReopen(seed.id);
+    const ok = await reopenAgreed(seed.id);
 
     expect(ok).toBe(true);
     const after = readTab(seed.id);
@@ -223,7 +232,7 @@ describe("attemptInPlaceReopen - Re-open button behaviour", () => {
     resetLayout([seed]);
     vi.spyOn(api, "readStream").mockRejectedValue(ENOENT);
 
-    const ok = await attemptInPlaceReopen(seed.id);
+    const ok = await reopenAgreed(seed.id);
 
     expect(ok).toBe(false);
     expect(readTab(seed.id)?.fileMissing).not.toBeNull();
