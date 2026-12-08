@@ -1075,6 +1075,27 @@ export class SceneSession {
     });
   }
 
+  /// The backing file vanished on disk. Route into the missing-file
+  /// machinery; the acquire/release effect releases this session on the
+  /// fileMissing flip and the classic recovery UX takes over.
+  ///
+  /// A push in flight on this socket is answered by that word. The authority
+  /// answers frames in order, so the push reached it after it let its file
+  /// go, and chan-server takes no push into such a session: it refuses it by
+  /// the name `removed`. Elements merge by version, so a push that a server
+  /// of the previous release takes all the same lands once. The push is not
+  /// left in doubt, which would hold Save here for a file that is not coming
+  /// back: the board's changes are the tab's unsaved scene, and Save here is
+  /// the person's way to write it again. A push whose socket was lost before
+  /// this one is answered by nothing heard here, and stays in doubt.
+  private fileWent(): void {
+    if (this.pushInFlight) this.clearPushInFlight("settled");
+    this.tab.savedMtimeNs = null;
+    this.tab.savedMtime = null;
+    this.tab.authorityVersion = null;
+    markTabFileMissing(this.tabId);
+  }
+
   private send(frame: unknown): void {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
     try {
@@ -1248,16 +1269,17 @@ export class SceneSession {
         this.onFlush(f);
         return;
       case "removed":
-        // The backing file vanished on disk. Route into the missing-file
-        // machinery; the acquire/release effect releases this session on
-        // the fileMissing flip and the classic recovery UX takes over.
-        this.tab.savedMtimeNs = null;
-        this.tab.savedMtime = null;
-        this.tab.authorityVersion = null;
-        markTabFileMissing(this.tabId);
+        this.fileWent();
         return;
       case "error":
         console.warn("[chan] scene session error", this.path, f.reason, f.message);
+        // The authority let its file go and refuses a push by that name: the
+        // file is gone, whether or not `removed` reached this socket before
+        // the refusal's close.
+        if (f.reason === "removed") {
+          this.fileWent();
+          return;
+        }
         if (f.reason !== undefined && PERMANENT_ERROR_REASONS.has(f.reason)) {
           this.stopRetrying();
           this.degrade();
@@ -1301,8 +1323,9 @@ export class SceneSession {
     // clean drawing's scene is the one its base names, which a file held when
     // the tab named it (Save here's write, a load's or a resolution's
     // install). A board that holds changes of its own would push them after
-    // the replay, and the server writes a file again for a session that takes
-    // a push, which nobody chose over the deletion. So the session takes
+    // the replay: chan-server refuses a push into such a session, and a
+    // server of the previous release takes it and writes the file again,
+    // which nobody chose over the deletion. So the session takes
     // nothing of that snapshot: the board keeps its scene and the tab its
     // tokens, and the socket still counts as having no snapshot, so nothing
     // is replayed to a board and nothing is pushed, a stroke made meanwhile

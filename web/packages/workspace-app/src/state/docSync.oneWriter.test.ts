@@ -145,6 +145,10 @@ class Authority {
   /// attached the page to the session as it was: a snapshot of the text it let
   /// go, naming no file time, then `removed`.
   foldsAtAttach = true;
+  /// chan-server refuses a push into a session that let its file go, by the
+  /// name `removed`. `false` is the server before that rule, which took the
+  /// push as text its file lacks.
+  refusesRemoved = true;
   /// The file's time, which every write of the file moves: the token a
   /// write over the files route names and the disk path compares.
   mtimeNs = "1000000000";
@@ -273,6 +277,16 @@ class Authority {
     if (this.names && push.epoch !== undefined && push.epoch !== this.epoch) {
       this.refused.push(push);
       socket.inbound.push({ type: "error", reason: "wrong-epoch", message: "the push names another session object" });
+      return;
+    }
+    // A session that let its file go takes no push, whatever version it
+    // names (chan-server's `PushError::Removed`, checked before the version):
+    // the error, then the socket's close, which a test makes with `drop`.
+    if (this.gone && this.refusesRemoved) {
+      this.refused.push(push);
+      socket.inbound.push({ type: "error", reason: "removed",
+        message: "the file is gone; the edit was not applied, and none is until the file is back" });
+      this.attachments.delete(socket);
       return;
     }
     if (push.version !== this.version) {
@@ -9542,3 +9556,160 @@ describe("a write the session took and could not flush", () => {
     });
   });
 });
+
+// chan-server takes no push into a session that let its file go: it answers
+// the push with an error named `removed` and closes the socket. The page
+// keeps what the push carried as unsent text, marks the tab missing its file
+// and leaves no push in doubt, so Save here is the person's way to write the
+// text again, and it dials no socket to send the edit into the same refusal.
+describe("a push refused by a session that let its file go", () => {
+  /// What FileEditorTab's effect does for a tab missing its file: it
+  /// releases the tab's session at once.
+  function host() {
+    if (writer().fileMissing !== null && docSessionFor("writer") !== undefined) releaseDocSession("writer", { immediate: true });
+  }
+  /// Deliver what waits on `socket`, the host acting after each frame.
+  async function hear(socket: Socket, frames = socket.inbound.length) {
+    for (let i = 0; i < frames && socket.inbound.length > 0; i++) { socket.deliver(); await micro(); host(); }
+  }
+  const tabState = () => ({ tab: writer().content, saved: writer().saved, unsaved: isDirty(writer()),
+    missing: writer().fileMissing !== null, pushUnanswered: writer().unresolvedLivePush === true });
+  const KEPT = { tab: "helloA", saved: "hello", unsaved: true, missing: true, pushUnanswered: false };
+
+  /// "A" typed and on the wire as another program deletes the file. The
+  /// session lets the file go and says `removed`, then reads the push and
+  /// refuses it. chan-server forwards what it queued for a socket unless that
+  /// socket's push is there to read first, and then the refusal's close
+  /// leaves the queued `removed` unsent: `heard` says which the page gets.
+  async function refused(heard: "removed, then the refusal" | "the refusal alone") {
+    const f = await setup();
+    append(f.view, "A"); await micro();
+    expect(f.socket.pushes(), "fixture: the edit is on the wire").toHaveLength(1);
+    f.authority.deleted();
+    if (heard === "the refusal alone") f.socket.inbound.length = 0;
+    f.authority.process(f.socket);
+    expect(f.socket.inbound.map(frame => frame.reason ?? frame.type)).toEqual(
+      heard === "the refusal alone" ? ["removed"] : ["removed", "removed"]);
+    return f;
+  }
+
+  /// Save here, with the path read as gone, then a session takes the tab
+  /// again over the file that write made.
+  async function saveHereAndAttach(f: Fixture) {
+    vi.spyOn(api, "read").mockRejectedValue(new ApiError(404, "not found: notes/a.md"));
+    await saveMissingTabHere("writer");
+    const call = vi.mocked(api.write).mock.calls.at(-1);
+    const saved = { body: call?.[1] ?? null, createOnly: call?.[7] ?? false, unsaved: isDirty(writer()),
+      missing: writer().fileMissing !== null };
+    unmount(f);
+    f.session = acquireDocSession(writer())!;
+    f.view = mount(writer(), f.session);
+    await micro();
+    const socket = last();
+    f.authority.attach(socket); await socket.drain();
+    await f.authority.settle();
+    return { saved, sent: socket.pushes().length, accepted: f.authority.accepted.length, server: f.authority.text.toString(),
+      disk: f.authority.disk, tab: text(f.view), unsaved: isDirty(writer()) };
+  }
+
+  test.each(["removed, then the refusal", "the refusal alone"] as const)("%s: the text stays in the tab unsaved, the tab is missing its file with no push in doubt and no dial, and Save here writes it once", async (heard) => {
+    const f = await refused(heard);
+    const dials = sockets.length;
+    // Before the push is answered, a `removed` marks nothing: the answer says
+    // whether the push was taken.
+    const waiting = heard === "the refusal alone" ? null : (await hear(f.socket, 1), writer().fileMissing !== null);
+    await hear(f.socket);
+    const answered = tabState();
+    // The server closes the socket after its error frame.
+    f.socket.drop();
+    await vi.advanceTimersByTimeAsync(SETTLE_MS);
+    const settled = { ...tabState(), dials: sockets.length - dials, pushes: f.socket.pushes().length, paused: isDocSavePaused(writer()) };
+    const after = await saveHereAndAttach(f);
+
+    expect({ waiting, answered, settled, after }).toEqual({
+      waiting: heard === "the refusal alone" ? null : false,
+      answered: KEPT,
+      settled: { ...KEPT, dials: 0, pushes: 1, paused: false },
+      after: { saved: { body: "helloA", createOnly: true, unsaved: false, missing: false },
+        sent: 0, accepted: 0, server: "helloA", disk: "helloA", tab: "helloA", unsaved: false },
+    });
+  });
+
+  // A guard: the session dials nothing after the refusal by itself, before
+  // the tab's host has released it. A dial would attach to the same session
+  // and send the edits into the same refusal.
+  test("the refusal alone, with the session not yet released: no socket is dialed and nothing is sent again", async () => {
+    const f = await refused("the refusal alone");
+    const dials = sockets.length;
+    await f.socket.drain();
+    f.socket.drop();
+    await vi.advanceTimersByTimeAsync(SETTLE_MS);
+
+    expect({ ...tabState(), session: docSessionFor("writer") !== undefined, dials: sockets.length - dials,
+      pushes: f.socket.pushes().length }).toEqual({ ...KEPT, session: true, dials: 0, pushes: 1 });
+  });
+
+  test("a resume that sends the edits typed while its socket was down, into a session that let its file go meanwhile: refused, kept, missing, nothing in doubt", async () => {
+    const f = await setup();
+    f.socket.drop();
+    f.authority.attachments.delete(f.socket);
+    append(f.view, "A"); await micro();
+    f.authority.deleted();
+    await vi.advanceTimersByTimeAsync(500);
+    const resumed = last();
+    expect([resumed.query("version"), resumed.query("epoch")]).toEqual(["0", f.authority.epoch]);
+    f.authority.attach(resumed);
+    expect(resumed.inbound.map(frame => frame.type)).toEqual(["hello", "updates", "conflict", "flush", "removed"]);
+    // The edits leave at the answer's first frame, before the rest is read.
+    await hear(resumed, 2);
+    expect(resumed.pushes(), "fixture: the edits left at the resumed answer").toHaveLength(1);
+    f.authority.process(resumed);
+    const dials = sockets.length;
+    await hear(resumed);
+    resumed.drop();
+    await vi.advanceTimersByTimeAsync(SETTLE_MS);
+
+    expect({ ...tabState(), dials: sockets.length - dials, refused: f.authority.refused.length, accepted: f.authority.accepted.length,
+      paused: isDocSavePaused(writer()) }).toEqual({ ...KEPT, dials: 0, refused: 1, accepted: 0, paused: false });
+  });
+
+  // A server of the previous release takes the push all the same. The tab is
+  // missing its file once the push is answered, with nothing sent after it.
+  test("removed, then the push taken by a server that refuses none: the tab is missing once the push is answered, and nothing more is sent", async () => {
+    const f = await setup();
+    f.authority.refusesRemoved = false;
+    append(f.view, "A"); await micro();
+    f.authority.deleted();
+    await hear(f.socket, 1);
+    // Typed while the push is unanswered: unsent text behind it.
+    append(f.view, "B"); await micro();
+    const waiting = { missing: writer().fileMissing !== null, pushes: f.socket.pushes().length };
+    f.authority.process(f.socket);
+    await hear(f.socket);
+
+    expect({ waiting, pushes: f.socket.pushes().length, accepted: f.authority.accepted.length, tab: writer().content,
+      missing: writer().fileMissing !== null, pushUnanswered: writer().unresolvedLivePush === true }).toEqual({
+      waiting: { missing: false, pushes: 1 }, pushes: 1, accepted: 1, tab: "helloAB", missing: true, pushUnanswered: false,
+    });
+  });
+
+  // Nothing answered the push: it stays in doubt, as a push whose socket was
+  // lost does, and the tab is marked missing all the same.
+  test.each([
+    ["the socket lost before the push is answered", async (f: Fixture) => { f.socket.drop(); await micro(); }],
+    ["no answer within the bound", async (_f: Fixture) => { await vi.advanceTimersByTimeAsync(DOC_FLUSH_TIMEOUT_MS + 1); }],
+    ["the session released before the push is answered", async (_f: Fixture) => { releaseDocSession("writer", { immediate: true }); }],
+  ] as const)("removed, then %s: the tab is missing its file and the push stays in doubt", async (_what, then) => {
+    const f = await setup();
+    append(f.view, "A"); await micro();
+    f.authority.deleted();
+    await hear(f.socket, 1);
+    const waiting = writer().fileMissing !== null;
+    await then(f);
+    host();
+    await micro();
+
+    expect({ waiting, ...tabState() }).toEqual({ waiting: false, ...KEPT, pushUnanswered: true });
+  });
+});
+

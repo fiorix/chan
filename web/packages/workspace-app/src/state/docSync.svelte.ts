@@ -481,19 +481,19 @@ const PERMANENT_ERROR_REASONS = new Set(["attach-failed", "doc-too-large"]);
 /// Error reasons with which the server refuses a push whole and applies
 /// none of it: the push names another session object, a change set does
 /// not fit the document, a client id is reserved, the result is past the
-/// size limit, a classic save is writing the file of a removed session
-/// again, or the server holds its editors for a storage reset. Such a frame
-/// on the socket that carries the push in flight is that push's answer.
-/// Other reasons say nothing of a push: a frame the server could not parse
-/// may have been any frame, and a closed session's refusal follows a
-/// `closed` frame that already stopped this one.
+/// size limit, the server holds its editors for a storage reset, or the
+/// session let its file go and takes no push until a file is back
+/// (`removed`). Such a frame on the socket that carries the push in flight
+/// is that push's answer. Other reasons say nothing of a push: a frame the
+/// server could not parse may have been any frame, and a closed session's
+/// refusal follows a `closed` frame that already stopped this one.
 const PUSH_REFUSAL_REASONS = new Set([
   "wrong-epoch",
   "bad-changeset",
   "reserved-client-id",
   "doc-too-large",
-  "path-busy",
   "resetting",
+  "removed",
 ]);
 
 export type PeerCursor = {
@@ -718,6 +718,9 @@ export class DocSession {
   /// refused), and has sent no other since: its edits never reached the
   /// server's document and are unsent text in the tab.
   private endForgotUnsent = false;
+  /// Set while a `removed` waits for the answer to the push in flight on its
+  /// socket (`awaitPushThenFileWent`): the bound on that wait.
+  private removedTimer: ReturnType<typeof setTimeout> | null = null;
   /// The person chose Overwrite server text and no editor's collab has taken
   /// the tab's text in since: what the next attach sends is the difference
   /// from the server's text to the tab's, built of whole changed lines
@@ -1456,8 +1459,9 @@ export class DocSession {
   /// say `removed`. A clean tab's text is the one its base names, which a
   /// file held when the tab named it (Save here's write, a load's or a
   /// resolution's install). A tab that holds edits of its own on the let-go
-  /// text would push them, and the server writes a file again for a session
-  /// that takes text, which nobody chose over the deletion. So either tab
+  /// text would push them: chan-server refuses a push into such a session,
+  /// and a server of the previous release takes it and writes the file
+  /// again, which nobody chose over the deletion. So either tab
   /// keeps its text, saved text and tokens and the session attaches nothing
   /// and sends nothing; the `removed` that follows marks the tab missing,
   /// where Save here is the person's choice to write the file again, and a
@@ -1692,6 +1696,8 @@ export class DocSession {
   private maybePush(): void {
     if (!this.view || !this.collabInstalled) return;
     if (this.awaitingInitialSnapshot || this.firstAttachChoice) return;
+    // The session said its file went: nothing more is sent into it.
+    if (this.removedTimer !== null) return;
     // A degraded or off session has no socket the server answered, or has
     // stopped for good with its socket not yet closed by the server:
     // nothing is sent on either. Promotion to `attached` re-opens the pump.
@@ -2088,6 +2094,9 @@ export class DocSession {
     this.lastWordOutdated = true;
     this.clearPushInFlight("unresolved");
     this.staleLatch = null;
+    // The socket went before it answered the push a `removed` waited on:
+    // the push stays in doubt, and the file is gone all the same.
+    if (this.removedTimer !== null) this.fileWent();
     if (this.closedByUs || this.retryStopped) return;
     // Capability probe: the first doc-ws connect the SERVER closes
     // before any frame means an old server; latch module-wide and go
@@ -2149,7 +2158,46 @@ export class DocSession {
 
   // ---- frames ------------------------------------------------------------
 
+  /// Take a frame, then route a `removed` that waited for the answer to the
+  /// push in flight on its socket, once a frame has answered that push.
   private onFrame(f: ServerFrame): void {
+    this.takeFrame(f);
+    if (this.removedTimer !== null && !this.pushInFlight) this.fileWent();
+  }
+
+  /// The backing file is gone: its version and time go with it, and the tab
+  /// is marked missing its file. The acquire/release effect releases this
+  /// session on that flip and the classic recovery takes over; the release is
+  /// this session's end, and ends an open choice after it has settled the
+  /// unsaved mark.
+  private fileWent(): void {
+    this.clearRemovedTimer();
+    this.forgetFileTokens();
+    markTabFileMissing(this.tabId);
+  }
+
+  private clearRemovedTimer(): void {
+    if (this.removedTimer !== null) clearTimeout(this.removedTimer);
+    this.removedTimer = null;
+  }
+
+  /// A `removed` heard while a push is in doubt on its socket. chan-server
+  /// answers frames in order, so that push reached the session after it let
+  /// its file go, and the server's next word on this socket is the push's
+  /// answer: a refusal named `removed` from a server that takes no push into
+  /// such a session, which says nothing of it was applied or will be. That
+  /// answer is what lets the tab leave with no push in doubt, and a session
+  /// that marks the tab missing is released before it could hear it. So the
+  /// mark waits for the answer, and nothing more is sent meanwhile
+  /// (`maybePush`). A socket lost first, a release, or no answer within the
+  /// bound a dead channel is given, leaves the push in doubt as before and
+  /// marks the tab missing all the same.
+  private awaitPushThenFileWent(): void {
+    if (this.removedTimer !== null) return;
+    this.removedTimer = setTimeout(() => this.fileWent(), DOC_FLUSH_TIMEOUT_MS);
+  }
+
+  private takeFrame(f: ServerFrame): void {
     if (!this.acceptsFrameEpoch(f)) {
       console.warn("[chan] doc frame names another session object, resyncing", this.path);
       this.hardResync();
@@ -2279,12 +2327,14 @@ export class DocSession {
         return;
       case "removed":
         // The backing file vanished on disk. Route into the missing-file
-        // machinery; the acquire/release effect releases this session on
-        // the fileMissing flip and the classic recovery UX takes over. That
-        // release is this session's end, and ends an open choice after it
-        // has settled the unsaved mark.
-        this.forgetFileTokens();
-        markTabFileMissing(this.tabId);
+        // machinery, once a push in flight on this socket is answered. One
+        // the shadow already answers (its echo came, or another writer's
+        // update passed its base) is not in doubt, and waits for nothing.
+        if (this.pushInFlight && this.ws !== null && this.pushSocket === this.ws && !this.batchAnsweredByShadow()) {
+          this.awaitPushThenFileWent();
+        } else {
+          this.fileWent();
+        }
         return;
       case "error": {
         console.warn("[chan] doc session error", this.path, f.reason, f.message);
@@ -2305,6 +2355,19 @@ export class DocSession {
         // text before it sends again. One it does not outlive ends save
         // ownership before the settle, so nothing installs collab on the
         // editor of a session that is stopping.
+        if (refused && f.reason === "removed") {
+          // The session let its file go and took none of the push, and takes
+          // none until a file is back: the edits are unsent text in the tab,
+          // nothing is in doubt, and the tab is missing its file, whether
+          // `removed` reached this socket before the refusal or the server
+          // read the push first. No dial follows: a push sent again would
+          // meet the same refusal.
+          this.closeSocket();
+          this.endForgotUnsent = true;
+          this.clearPushInFlight("settled");
+          this.fileWent();
+          return;
+        }
         if (refused) {
           if (!permanent) this.needsSnapshot = true;
           else this.retryStopped = true;
@@ -3144,6 +3207,9 @@ export class DocSession {
     this.clearReconnectTimer();
     this.clearAttachTimer();
     this.clearCursorTimer();
+    // A release ends the wait of a `removed` for its push's answer: the file
+    // is gone all the same, and the end names nothing on a missing tab.
+    if (this.removedTimer !== null) this.fileWent();
     this.endSession();
     // A save that waits on a released session is the classic path's.
     this.settleFlushWaiters("stopped");

@@ -32,8 +32,9 @@
 // The events: the person types, saves, reloads, answers each question each
 // way, enters Hybrid Nav and leaves it by Escape and by Enter, renames the
 // file, closes the tab and moves it to another window; a layout from another
-// window arrives; the server takes a dial, reads a push, flushes, drops a
-// clean session, closes its sessions; the socket is lost; an HTTP answer, a
+// window arrives; the server takes a dial, reads a push (before or after it
+// forwards what it queued for that socket), flushes, drops a clean session,
+// closes its sessions; the socket is lost; an HTTP answer, a
 // socket frame and a watcher frame are each delivered; time passes; and
 // other writers act: a peer's edit, another program's edit, its revert to an
 // earlier text, its removal of the file and its recreation.
@@ -345,6 +346,14 @@ function readFrame(sock: Sock): void {
       s.socks.delete(sock);
       return;
     }
+    // A session that let its file go takes no push, whatever version it
+    // names.
+    if (s.removed) {
+      sock.inbound.push({ type: "error", reason: "removed",
+        message: "the file is gone; the edit was not applied, and none is until the file is back" }, { type: "__close" });
+      s.socks.delete(sock);
+      return;
+    }
     if (push.version !== s.version) {
       sock.inbound.push({ type: "push-stale", version: s.version, epoch: s.epoch });
       return;
@@ -366,6 +375,15 @@ function readFrame(sock: Sock): void {
 function sweepAfter(work: () => void): void {
   work();
   sweep();
+}
+
+/// Whether the server refuses the push `sock` carries next, and closes the
+/// socket after saying so.
+function refusesNext(sock: Sock): boolean {
+  const frame = sock.outbound[0] as { type?: string; epoch?: string } | undefined;
+  const s = [...w.sessions.values()].find((x) => x.socks.has(sock));
+  if (frame?.type !== "push" || s === undefined) return false;
+  return s.removed || (frame.epoch !== undefined && frame.epoch !== s.epoch);
 }
 
 /// The reconciler meets a change another program made to `path`'s file. A
@@ -691,17 +709,13 @@ const EVENTS: Record<string, Event> = {
   overwriteServer: { on: () => live()?.doc?.firstAttachChoice === true, act: () => { decided(); chooseFirstAttachForTab(w.tabId, "overwrite"); } },
   overwriteDisk: { on: () => live()?.diskConflicted === true && !confirmState.open, act: () => quiet(overwriteDiskConflict(w.tabId)) },
   saveHere: { on: () => Boolean(live()?.fileMissing), act: () => { decided(); quiet(saveMissingTabHere(w.tabId)); } },
-  // Two renames are held back. One back to a path whose session object the
-  // server still holds: the model takes a push into a session that let its
-  // file go and writes that file again, and the text that write leaves is
-  // then one another program can put back, the person's own among it. And
-  // one while the session at the tab's path holds text its file lacks
-  // (`OPEN`): the move takes the file without that text, and the tab goes
-  // with it naming the text as saved.
+  // One rename is held back (`OPEN`): one while the session at the tab's
+  // path holds text its file lacks. The move takes the file without that
+  // text, and the tab goes with it naming the text as saved.
   rename: { on: () => {
     const t = live();
     if (t === undefined || !w.files.has(t.path)) return false;
-    return w.unheld || (!w.sessions.has(t.path === PATH_A ? PATH_B : PATH_A) && w.sessions.get(t.path)?.dirty !== true);
+    return w.unheld || w.sessions.get(t.path)?.dirty !== true;
   }, act: () => {
     const from = live()!.path;
     const to = from === PATH_A ? PATH_B : PATH_A;
@@ -716,6 +730,15 @@ const EVENTS: Record<string, Event> = {
     while (sock.inbound.length > 0) { deliverFrame(sock); await settle(1); }
   } },
   srvRead: { weight: 3, on: () => unread() !== undefined, act: () => readFrame(unread()!) },
+  // The server reads a socket's push before it forwards what it had queued
+  // for that socket, as it does where both are ready. Where it refuses the
+  // push, its close leaves those frames unsent: the refusal is all the page
+  // hears on that socket.
+  srvReadFirst: { on: () => { const sock = unread(); return sock !== undefined && sock.inbound.length > 0 && refusesNext(sock); }, act: () => {
+    const sock = unread()!;
+    sock.inbound.length = 0;
+    readFrame(sock);
+  } },
   drop: { on: () => openSock() !== undefined, act: () => {
     const sock = openSock()!;
     sock.inbound.length = 0;
@@ -1274,9 +1297,19 @@ const SCHEDULES: Record<string, readonly string[]> = {
     "reload reload http t35 type moveOut",
   ],
   "a push in doubt across a rename away and back lands once": [
-    "dial wsAll type srvRead type !rename wsAll http dial ws ws !rename http",
-    "dial wsAll type srvRead type !rename wsAll http dial ws ws !rename http dial wsAll overwriteServer",
-    "dial wsAll type rename http extEdit dial wsAll !rename http",
+    "dial wsAll type srvRead type !rename wsAll http dial ws ws rename http",
+    "dial wsAll type srvRead type !rename wsAll http dial ws ws rename http dial wsAll overwriteServer",
+    "dial wsAll type rename http extEdit dial wsAll rename http",
+    "dial wsAll type rename http dial wsAll rename http",
+  ],
+  "a push refused by a session that let its file go stays in the tab, unsaved, and Save here writes it once": [
+    "dial wsAll type remove srvRead wsAll saveHere http http",
+    "dial wsAll type remove srvReadFirst wsAll saveHere http http",
+    "dial wsAll type remove ws srvRead wsAll saveHere http http",
+    "dial wsAll drop type remove t1 dial ws ws srvRead wsAll saveHere http http",
+    "dial wsAll drop type remove t1 dial ws ws srvReadFirst wsAll saveHere http http",
+    "dial wsAll type remove srvRead wsAll recreate watch",
+    "dial wsAll type rename http srvRead dial revert revert",
   ],
   "Overwrite server text met by another writer's change keeps the person's text whole": [
     "extEdit type peer type dial wsAll overwriteServer revert",

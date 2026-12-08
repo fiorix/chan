@@ -1071,9 +1071,22 @@ describe("a push on the wire when its session is released", () => {
     return { ...m, write };
   }
 
+  /// The server's end of the socket goes with no further frame.
+  function lose(sock: FakeDocSocket): void {
+    sock.readyState = 3;
+    sock.onclose?.();
+  }
+
+  // A file found missing does not end the session at once while its push is
+  // in doubt: the `removed` waits for the push's answer, which says whether
+  // the push was taken (below). A socket lost before that answer leaves the
+  // push unanswered, as the mode switch does.
   test.each([
     ["a switch to a mode with no live session", (tab: FileTab) => setMode(tab, "pretty")],
-    ["a file found missing", (_tab: FileTab, s0: FakeDocSocket) => s0.frame({ type: "removed" })],
+    ["a file found missing and the socket lost before the push is answered", (_tab: FileTab, s0: FakeDocSocket) => {
+      s0.frame({ type: "removed" });
+      lose(s0);
+    }],
   ] as const)("%s: the socket closes at once and the push stays unanswered, so the tab reads unsaved, its save is held with the sentence that says so and writes nothing, and the push's late answer reaches nobody", async (_how, end) => {
     const { tab, s0, write } = await pushOnTheWire();
     end(tab, s0);
@@ -1110,10 +1123,45 @@ describe("a push on the wire when its session is released", () => {
     `path and live editing has checked whether the last sent edits arrived. ${DOC_SAVE_SENTENCES.stopped}`;
   const HELD_STATE = `File moved or deleted ${DATA.path} ${PUSH_HELD} Save here Find Close`;
 
-  test("a file found missing with a push on the wire: the missing state says the edits are kept and why Save here cannot write them yet, and a click writes nothing and says it again", async () => {
+  const SAVE_HERE_STATE = `File moved or deleted ${DATA.path} The unsaved edits are still in this tab. Save here writes them to this path again. Save here Find Close`;
+
+  test.each([
+    ["removed, then the refusal", ["removed", "error"]],
+    ["the refusal alone", ["error"]],
+  ] as const)("a file found missing with a push on the wire that the server refuses as removed, %s: nothing is in doubt, the missing state offers Save here, and a click writes the tab's text once, as a file that is not there", async (_heard, frames) => {
+    const { tab, target, s0, write } = await pushOnTheWire();
+    vi.spyOn(api, "read").mockRejectedValue(new ApiError(404, "not found"));
+    const dials = docSockets.length;
+    let waiting: boolean | null = null;
+    for (const type of frames) {
+      if (type === "error") waiting = frames.length > 1 ? tab.fileMissing !== null : null;
+      s0.frame(type === "removed" ? { type } : { type, reason: "removed",
+        message: "the file is gone; the edit was not applied, and none is until the file is back" });
+      await settle();
+    }
+    // The server closes the socket after its error frame.
+    lose(s0);
+    await settle();
+    const refused = { session: docSessionFor(tab.id) !== undefined, dials: docSockets.length - dials,
+      pushes: s0.frames("push").length, ...marks(tab) };
+    const shown = missingState(target);
+    await clickSaveHere(target);
+    const call = write.mock.calls.at(-1);
+
+    expect({ waiting, refused, shown, saved: { missing: tab.fileMissing !== null, body: call?.[1] ?? null, createOnly: call?.[7] ?? false,
+      writes: write.mock.calls.length, ...marks(tab) } }).toEqual({
+      waiting: frames.length > 1 ? false : null,
+      refused: { session: false, dials: 0, pushes: 1, push: false, mark: false, line: null, unsaved: true },
+      shown: { text: SAVE_HERE_STATE, buttons: ["Save here", "Find", "Close"] },
+      saved: { missing: false, body: '{"a":1} ', createOnly: true, writes: 1, push: false, mark: false, line: null, unsaved: false },
+    });
+  });
+
+  test("a file found missing with a push on the wire and the socket lost before its answer: the missing state says the edits are kept and why Save here cannot write them yet, and a click writes nothing and says it again", async () => {
     const { tab, target, s0, write } = await pushOnTheWire();
     vi.spyOn(api, "read").mockRejectedValue(new ApiError(404, "not found"));
     s0.frame({ type: "removed" });
+    lose(s0);
     await settle();
     const shown = missingState(target);
     await clickSaveHere(target);

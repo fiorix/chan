@@ -1268,6 +1268,54 @@ describe("lifecycle", () => {
     expect(tab.authorityVersion).toBeNull();
   });
 
+  // chan-server takes no push into a session that let its file go: it
+  // refuses the push by the name `removed` and closes the socket, after the
+  // `removed` it said when the file went, or with that frame left unsent
+  // where the push was there to read first. A scene's push cannot land
+  // twice, so either word answers it: the stroke stays the tab's unsaved
+  // scene, the tab is missing its file, and no push is left in doubt to hold
+  // Save here.
+  test.each([
+    ["removed, then the refusal", [{ type: "removed" }, { type: "error", reason: "removed", message: "the file is gone" }]],
+    ["the refusal alone", [{ type: "error", reason: "removed", message: "the file is gone" }]],
+  ] as const)("a stroke on the wire as the session lets its file go, %s: the tab is missing its file, unsaved, with no push in doubt", (_heard, frames) => {
+    const [tab] = installTabs([sceneTab()]);
+    const { session, sock, binding } = attached(tab);
+    binding.pending = [elem("stroke")];
+    const sent = session.pushScene([elem("stroke")]);
+    for (const frame of frames) {
+      if (sceneSessionFor(tab.id) === undefined) break;
+      sock.frame(frame);
+      // What the tab's host does for a tab missing its file.
+      if (tab.fileMissing !== null) releaseSceneSession(tab.id, { immediate: true });
+    }
+
+    expect({ sent, pushes: sock.frames("push").length, missing: tab.fileMissing !== null, token: tab.savedMtimeNs ?? null,
+      version: tab.authorityVersion ?? null, pushUnanswered: tab.unresolvedLivePush === true, paused: isDocSavePaused(tab),
+      session: sceneSessionFor(tab.id) !== undefined }).toEqual({
+      sent: true, pushes: 1, missing: true, token: null, version: null, pushUnanswered: false, paused: false, session: false,
+    });
+  });
+
+  // A guard: a push whose socket was lost before the file went is answered
+  // by nothing the page heard, and stays in doubt.
+  test("a stroke whose socket was lost, then removed on the next socket: that push stays in doubt", () => {
+    vi.useFakeTimers();
+    const [tab] = installTabs([sceneTab()]);
+    const { session, sock, binding } = attached(tab);
+    binding.pending = [elem("stroke")];
+    session.pushScene([elem("stroke")]);
+    sock.drop();
+    vi.advanceTimersByTime(500);
+    const next = lastSocket();
+    next.open();
+    next.frame({ type: "removed" });
+    if (tab.fileMissing !== null) releaseSceneSession(tab.id, { immediate: true });
+
+    expect({ another: next !== sock, missing: tab.fileMissing !== null, pushUnanswered: tab.unresolvedLivePush === true })
+      .toEqual({ another: true, missing: true, pushUnanswered: true });
+  });
+
   test("release lingers for a remount and immediate release detaches now", () => {
     vi.useFakeTimers();
     const tab = sceneTab();

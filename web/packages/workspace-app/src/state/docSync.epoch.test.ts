@@ -1702,14 +1702,11 @@ describe("a push the server refuses", () => {
     expect({ dialog: conflictDialog.open, dirty: isDirty(writer()), state: writer().doc?.state }).toEqual({ dialog: false, dirty: false, state: "attached" });
   });
 
-  // The server refuses a push whole while a classic save writes the file of a
-  // removed session again ("path-busy") and while editors are held for a
-  // storage reset ("resetting"), and closes the socket; both pass, so the
-  // page asks for the server's text and sends the edit again.
+  // The server refuses a push whole while editors are held for a storage
+  // reset ("resetting"), and closes the socket; the hold passes, so the page
+  // asks for the server's text and sends the edit again.
   test.each([
-    ["path-busy", "", false],
     ["resetting", "", false],
-    ["path-busy", ", the editor remounted before the redial", true],
     ["resetting", ", the editor remounted before the redial", true],
   ] as const)("%s, which the server sends while it takes no edit for a moment, answers the push%s: none is left in doubt, and the snapshot that follows asks nothing and takes the edit once", async (reason, _how, remounted) => {
     const f = await setup();
