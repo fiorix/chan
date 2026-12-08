@@ -3172,7 +3172,8 @@ async fn flush_session_locked(
 /// Unreadable or unparseable content enters a retained conflict
 /// instead of risking authority loss, except in a removed session, which
 /// let its scene go with its file and stays removed over a file it cannot
-/// read or parse, and in a conflicted one, which keeps its disk side.
+/// read or parse, and in a conflicted one, which takes it in as its disk
+/// side once it holds.
 pub(crate) async fn reconcile_session(session: &Arc<SceneSession>, workspace: &Arc<Workspace>) {
     let _io = session.io_lock.lock().await;
     reconcile_session_locked(session, workspace).await;
@@ -3255,10 +3256,12 @@ async fn reconcile_session_locked(session: &Arc<SceneSession>, workspace: &Arc<W
             Ok(Ok(read)) => read,
             Ok(Err(e)) => {
                 let mut st = session.lock_state();
-                // Already conflicted: keep the disk side it holds, as a
-                // document session does. An unreadable read must not clobber
-                // a good disk side.
+                // A file it cannot read as text is a disk side too, as a
+                // document session takes it: named by the marker of its
+                // size, time and failure, and taken in once it holds steady.
                 if matches!(st.session_state, SessionState::Conflicted(_)) {
+                    let hash = unreadable_disk_hash(&stat, &e);
+                    reconcile_conflicted_locked(&mut st, &stat, hash);
                     return;
                 }
                 // A removed session let its scene go with its file; parity
@@ -3411,7 +3414,9 @@ async fn reconcile_session_locked(session: &Arc<SceneSession>, workspace: &Arc<W
 /// fold is, so a read that lies never swaps the side the person is about to
 /// resolve to. Every change of the side tells the pages. Unlike a document's,
 /// a drawing's conflict does not end when the file comes to hold one of its
-/// sides: only a resolution or a close ends it.
+/// sides: only a resolution or a close ends it. `hash` is the hash of the
+/// file's text, or of the marker of a file it could not read as text, which
+/// is taken in the same way.
 fn reconcile_conflicted_locked(st: &mut SceneState, disk_stat: &FileStat, hash: u64) {
     let held = match &st.session_state {
         SessionState::Conflicted(conflict) => conflict.disk_version,

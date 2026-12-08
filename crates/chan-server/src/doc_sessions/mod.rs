@@ -4488,7 +4488,8 @@ pub(crate) async fn file_is_back(workspace: &Arc<Workspace>, path: &str) -> bool
 /// corroborates. Unreadable content (non-UTF-8, oversized) enters a
 /// retained conflict instead of risking authority loss, except in a
 /// removed session, which let its text go with its file and stays
-/// removed over a file it cannot read.
+/// removed over a file it cannot read, and in a conflicted one, which
+/// takes it in as its disk side once it holds.
 pub(crate) async fn reconcile_session(session: &Arc<DocSession>, workspace: &Arc<Workspace>) {
     let io = session.lock_io().await;
     let _io = reconcile_session_locked(session, workspace, false, io).await;
@@ -4604,10 +4605,12 @@ async fn reconcile_session_locked(
             Ok(Err(e)) => {
                 let mut st = session.lock_state();
                 if matches!(st.session_state, SessionState::Conflicted(_)) {
-                    // Already conflicted: keep the retained capture. An
-                    // unreadable read must not clobber a good disk side
-                    // (and the size/mtime-stamped marker would churn a
-                    // fresh conflict id per failing read).
+                    // A file it cannot read as text is a disk side too, or
+                    // no resolution could ever be asked of it. Its marker
+                    // names its size, time and failure, so it is taken in
+                    // as any change is, once it holds steady.
+                    let hash = unreadable_disk_hash(&stat, &e);
+                    reconcile_conflicted_locked(&mut st, None, &stat, hash);
                     return io;
                 }
                 if matches!(st.session_state, SessionState::Removed) {
@@ -4642,7 +4645,12 @@ async fn reconcile_session_locked(
     let corroborated = 'fold: {
         let mut st = session.lock_state();
         if matches!(st.session_state, SessionState::Conflicted(_)) {
-            reconcile_conflicted_locked(&mut st, disk_text, &disk_stat, hash, disk_verbatim);
+            reconcile_conflicted_locked(
+                &mut st,
+                Some((disk_text, disk_verbatim)),
+                &disk_stat,
+                hash,
+            );
             return io;
         }
         // A file back at a removed session's path is the person's (Save here,
@@ -4750,12 +4758,18 @@ async fn reconcile_session_locked(
 /// refreshes the retained side in place. The retained bytes at another
 /// time take that time at once. Every change of the retained side is
 /// fanned as a `conflict` frame naming its time.
+///
+/// `disk` is the file's text, its line ends folded, and whether that is
+/// byte for byte the file; `None` for a file it could not read as text,
+/// whose side `hash` names by the marker of its size, time and failure.
+/// Such a file is taken in as the retained side once it holds, as any other
+/// change is, and it holds neither side's text, so it never ends the
+/// conflict: an overwrite writes the session's text over it.
 fn reconcile_conflicted_locked(
     st: &mut DocState,
-    disk_text: String,
+    disk: Option<(String, bool)>,
     disk_stat: &FileStat,
     hash: u64,
-    disk_verbatim: bool,
 ) {
     let retained = match &st.session_state {
         SessionState::Conflicted(conflict) => conflict.disk_version,
@@ -4800,6 +4814,10 @@ fn reconcile_conflicted_locked(
         }
         return;
     }
+    let Some((disk_text, disk_verbatim)) = disk else {
+        DocSession::enter_conflict_locked(st, hash, disk_stat.mtime_ns);
+        return;
+    };
     if disk_text == st.text {
         // The external writer converged on the live authority: the
         // divergence is gone and the conflict evaporates.

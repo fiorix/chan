@@ -14709,6 +14709,195 @@ mod scene_divert_tests {
         );
     }
 
+    /// A conflict over a file that turned unreadable as text can still be
+    /// resolved. Another program rewrites the file of a conflicted document
+    /// and of a conflicted drawing with bytes that are not UTF-8, at another
+    /// time or putting the conflict's time back. The watcher's first report
+    /// takes nothing in: the pages hear nothing and a read names the side
+    /// they were shown. Once the file has held steady past the corroboration
+    /// window, each conflict takes it in as its disk side, and its pages hear
+    /// a `conflict` frame naming the file's time and a new `disk_side`, which
+    /// a read names too. A Reload then answers 409, as over any file it
+    /// cannot read, and keeps the conflict, the session's text and the file.
+    /// An Overwrite naming the side the pages were told lands: the session's
+    /// text replaces the unreadable file.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_conflict_over_a_file_that_turned_unreadable_takes_it_in_and_can_be_resolved() {
+        const LATER: i64 = 1_700_000_000_000_000_777;
+        const DOC_BYTES: &[u8] = b"\xff\xfe not text\n";
+        const BOARD_BYTES: &[u8] = b"{\"type\":\"excalidraw\",\"elements\":[\xff]}";
+        type Named = (Option<Value>, Option<Value>);
+        for put_time_back in [false, true] {
+            let (_cfg, root, state) = divert_app();
+            let workspace = state.try_workspace().unwrap();
+            let (doc, canvas) = conflicted_note_and_board(&state).await;
+            let mut doc_page = state
+                .doc_sessions
+                .attach(&workspace, "n.md", "win-2", None)
+                .await
+                .unwrap();
+            let mut board_page = state
+                .scene_sessions
+                .attach(&workspace, "b.excalidraw", "win-2")
+                .await
+                .unwrap();
+            let mut doc_frames = doc_page.take_frames();
+            let mut board_frames = board_page.take_frames();
+            let _ = (heard(&mut doc_frames), heard(&mut board_frames));
+            let (Some(Some(doc_time)), Some(Some(board_time))) = (
+                doc.session().http_write_view().conflict_mtime_ns,
+                canvas.session().http_write_view().conflict_mtime_ns,
+            ) else {
+                panic!("fixture: both sessions are in conflict over a present file");
+            };
+            let doc_shown = read_names_disk_side(&state, "n.md").await;
+            let board_shown = read_names_disk_side(&state, "b.excalidraw").await;
+
+            std::fs::write(root.path().join("n.md"), DOC_BYTES).unwrap();
+            std::fs::write(root.path().join("b.excalidraw"), BOARD_BYTES).unwrap();
+            let (doc_at, board_at) = if put_time_back {
+                (doc_time, board_time)
+            } else {
+                (LATER, LATER)
+            };
+            set_file_time(&state, root.path(), "n.md", doc_at);
+            set_file_time(&state, root.path(), "b.excalidraw", board_at);
+            assert!(
+                workspace.read_text_with_stat("n.md").is_err()
+                    && workspace.read_text_with_stat("b.excalidraw").is_err(),
+                "fixture: neither file reads as text"
+            );
+
+            watcher_saw(&state, &["n.md", "b.excalidraw"]).await;
+            let at_first_report = (
+                heard(&mut doc_frames),
+                heard(&mut board_frames),
+                read_names_disk_side(&state, "n.md").await == doc_shown,
+                read_names_disk_side(&state, "b.excalidraw").await == board_shown,
+            );
+            watcher_reports(&state, &["n.md", "b.excalidraw"]).await;
+            let told = (heard(&mut doc_frames), heard(&mut board_frames));
+            let doc_now = read_names_disk_side(&state, "n.md").await;
+            let board_now = read_names_disk_side(&state, "b.excalidraw").await;
+
+            let doc_version = doc.session().http_read_view().authority_version;
+            let board_version = canvas.session().http_read_view().authority_version;
+            let ask = |body: Value| {
+                let state = state.clone();
+                async move {
+                    let response = resolve_with(&state, body).await;
+                    (response.status(), body_json(response).await)
+                }
+            };
+            let reload = |path: &str, version: u64| json!({ "path": path, "action": "reload", "authority_version": version });
+            let reloads = (
+                ask(reload("n.md", doc_version)).await,
+                ask(reload("b.excalidraw", board_version)).await,
+            );
+            let after_reload = (
+                std::fs::read(root.path().join("n.md")).unwrap(),
+                std::fs::read(root.path().join("b.excalidraw")).unwrap(),
+                doc.session().authority_view().0,
+                scene_ids(&canvas),
+                doc.session().http_read_view().disk_conflicted,
+                canvas.session().http_read_view().disk_conflicted,
+                read_names_disk_side(&state, "n.md").await == doc_now,
+                read_names_disk_side(&state, "b.excalidraw").await == board_now,
+            );
+            let overwrites = (
+                ask(overwrite_over_side("n.md", doc_version, &doc_now))
+                    .await
+                    .0,
+                ask(overwrite_over_side(
+                    "b.excalidraw",
+                    board_version,
+                    &board_now,
+                ))
+                .await
+                .0,
+            );
+            // Bytes, and the drawing's elements only where it reads as text, so
+            // a file the Overwrite left unreadable is a finding, not a panic.
+            let after_overwrite = (
+                std::fs::read(root.path().join("n.md")).unwrap(),
+                String::from_utf8(std::fs::read(root.path().join("b.excalidraw")).unwrap())
+                    .ok()
+                    .map(|board| board_elements(&board)),
+                doc.session().http_read_view().disk_conflicted,
+                canvas.session().http_read_view().disk_conflicted,
+            );
+
+            let name = |side: &Named| side.1.as_ref().and_then(Value::as_str).map(str::to_string);
+            let taken_in = |ns: i64, now: &Named| {
+                vec![json!({
+                    "type": "conflict",
+                    "active": true,
+                    "disk_mtime_ns": ns.to_string(),
+                    "disk_side": now.1.clone().unwrap_or(Value::Null),
+                })]
+            };
+            let failed = |kind: &str| {
+                (
+                    StatusCode::CONFLICT,
+                    json!({ "error": format!("{kind} session conflict could not be resolved") }),
+                )
+            };
+            assert_eq!(
+                (
+                    at_first_report,
+                    told,
+                    (doc_now.0.clone(), board_now.0.clone()),
+                    [&doc_shown, &doc_now, &board_shown, &board_now]
+                        .map(|side| name(side).is_some()),
+                    (
+                        name(&doc_shown) != name(&doc_now),
+                        name(&board_shown) != name(&board_now),
+                    ),
+                    reloads,
+                    after_reload,
+                    overwrites,
+                    after_overwrite,
+                ),
+                (
+                    (Vec::new(), Vec::new(), true, true),
+                    (taken_in(doc_at, &doc_now), taken_in(board_at, &board_now)),
+                    (
+                        Some(json!(doc_at.to_string())),
+                        Some(json!(board_at.to_string())),
+                    ),
+                    [true; 4],
+                    (true, true),
+                    (failed("document"), failed("scene")),
+                    (
+                        DOC_BYTES.to_vec(),
+                        BOARD_BYTES.to_vec(),
+                        "mine\n".to_string(),
+                        vec!["x".to_string()],
+                        true,
+                        true,
+                        true,
+                        true,
+                    ),
+                    (StatusCode::OK, StatusCode::OK),
+                    (
+                        b"mine\n".to_vec(),
+                        Some(vec![("x".to_string(), 2)]),
+                        false,
+                        false,
+                    ),
+                ),
+                "the time put back: {put_time_back}; ((what the document's and the drawing's \
+                 pages heard at the first report, whether each read named the side shown then), \
+                 what each page heard once the file held, the time a read names now, whether \
+                 the read named a side (document before and now, drawing before and now), \
+                 whether the side named now is another, each Reload's answer, (the files, the \
+                 document's text, the drawing's elements, both conflicts, whether each read \
+                 names the same side) after the Reloads, each Overwrite naming the side named \
+                 now, (the files, both conflicts) after the Overwrites)"
+            );
+        }
+    }
+
     /// Reload from disk works in every state of a document session, and
     /// discards what the session holds unwritten. Asked over a version the
     /// session has passed since (a page that gave up on its request and
