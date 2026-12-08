@@ -2184,7 +2184,8 @@ describe("the side panels' widths", () => {
 
   test("a tab on a draft that is gone says so by the draft's readable path and offers only Close", async () => {
     const path = draftPath("untitled-1");
-    const tab = seat(fileTab({ path, fileMissing: { path, fragment: null } }));
+    // The tab holds a new draft's seed, which is nothing of its own to show or to save.
+    const tab = seat(fileTab({ path, content: "# Draft\n", saved: "# Draft\n", fileMissing: { path, fragment: null } }));
     const { target } = await render(tab);
     await settle();
     const state = target.querySelector<HTMLElement>(".missing-file-state")!;

@@ -22,6 +22,7 @@ import {
 import type {
   DraftPromoteResponse,
   FileResponse,
+  FileWriteResponse,
   TerminalRosterEntry,
 } from "../api/types";
 import type { FindRange } from "../editor/find";
@@ -68,7 +69,7 @@ import {
 // store's eager draft-promotion-sink registration. See the cycle note
 // below.
 import { isDraftPath } from "./workspace.svelte";
-import { decidingStale, DraftGoneError, draftGone, onDraftsListed, refreshDrafts } from "./drafts.svelte";
+import { decidingStale, DraftGoneError, draftGone, noteDraftBorn, onDraftsListed, refreshDrafts } from "./drafts.svelte";
 import { reportUncertainOutcome } from "./mutationReport";
 import { flushPendingBufferWrites, readEditorBuffer } from "./editorBuffer";
 import {
@@ -4744,6 +4745,16 @@ function holdsDraftText(t: FileTab): boolean {
   return t.content.length > 0 && t.content !== NEW_DRAFT_SEED && t.content !== NEW_DIAGRAM_SEED;
 }
 
+/// Whether `t` is a draft's tab that is missing its file and holds text that
+/// is not a new draft's (`holdsDraftText`). The draft was the file of that
+/// text, so the tab holds the only copy, whether it reads saved or not. While
+/// this holds, the tab's recovery record is kept as an unsaved tab's is, and
+/// its missing state shows the text and offers Save as new draft
+/// (`saveGoneDraftAsNewDraft`).
+export function holdsGoneDraftText(t: FileTab): boolean {
+  return t.fileMissing !== null && isDraftTab(t) && holdsDraftText(t);
+}
+
 /// Whether the close of a tab whose draft is gone goes on. The draft was the
 /// file of the tab's text, so once it is gone the tab holds the only copy of
 /// that text, whether it reads saved or not. The close asks before it drops
@@ -5027,6 +5038,106 @@ export async function saveDraftTabToWorkspace(tab: FileTab): Promise<boolean> {
     );
     return false;
   }
+}
+
+/// The tabs whose Save as new draft is out: a second ask of one makes no
+/// second draft.
+const savingAsNewDraft = new Set<string>();
+
+/// Save the text of a tab whose draft is gone as a new draft and move the tab
+/// to it: the missing state's Save as new draft. Answers whether the text was
+/// written.
+///
+/// The draft that is gone has nothing left to inspect, save or promote, so
+/// nothing is asked of it. A new draft is made, a drawing's for a drawing,
+/// and the tab's text is written into it whole, whitespace and line ends as
+/// the tab holds them. Only then does the tab move: it takes the new draft's
+/// path and the write's answer as its base (the text written as its saved
+/// text, the file's time as its token), so it is no longer missing its file
+/// and reads saved, and what it held of the file that went ends as it does at
+/// an accepted save. It keeps its mode where the new draft's file has it. A
+/// load still reading the gone draft ends there: its answer would mark the
+/// tab missing on the draft the tab is on by then. A tab that left the gone
+/// draft while the requests were out (closed, or moved to the file its draft
+/// was saved as) is left as it is, and the new draft holds a copy of its
+/// text.
+///
+/// A step that fails leaves the tab as it was, missing its file with its
+/// text, and the status line says why. So does a drawing's text that does
+/// not parse, which no save writes: a board opened over it could replace it.
+/// A draft made before its write failed stays, listed with the others, as
+/// does one whose making got no answer in time.
+export async function saveGoneDraftAsNewDraft(tabId: string): Promise<boolean> {
+  const tab = liveFileTabById(tabId);
+  if (!tab || !holdsGoneDraftText(tab) || savingAsNewDraft.has(tabId)) return false;
+  const from = tab.path;
+  const content = tab.content;
+  const drawing = isExcalidraw(from);
+  const unparsed = drawing ? validateJsonBuffer(content) : null;
+  if (unparsed !== null) {
+    notify(`Save as new draft failed: ${DRAWING_PARSE_FAILURE_PREFIX}${unparsed})`);
+    return false;
+  }
+  savingAsNewDraft.add(tabId);
+  let made: { path: string; name: string } | null = null;
+  let written: FileWriteResponse;
+  try {
+    made = drawing ? await api.createDiagram() : await api.createDraft();
+    // This window knows of the draft from here: a list asked for before the
+    // draft existed does not have it, and is not read as saying it is gone
+    // once the tab is on it.
+    noteDraftBorn(made.path);
+    written = await api.write(made.path, content);
+  } catch (e) {
+    // The text was not written, whatever became of the draft: one made
+    // before its write failed, or one whose making got no answer in time,
+    // is listed with the others.
+    if (made) void refreshDrafts();
+    const why = reportUncertainOutcome("making the new draft", e, refreshDrafts) ?? (e as Error).message;
+    notify(`Save as new draft failed: ${why}`);
+    return false;
+  } finally {
+    savingAsNewDraft.delete(tabId);
+  }
+  const live = liveFileTabById(tabId);
+  if (live && live.fileMissing !== null && live.path === from) {
+    if (live.loading) {
+      endLoadKeepingText(live, `Reload of ${tabLabel(live)} ended: its text was saved as the new draft ${made.name}.`);
+    }
+    const pathKind = classifyPath(made.path);
+    live.path = made.path;
+    live.fileKind = pathKind === "document" || pathKind === "text" ? pathKind : "document";
+    if (!isModeValidForPath(live.mode, live.path, live.fileKind)) {
+      live.mode = defaultModeForPath(live.path, live.fileKind);
+    }
+    live.saved = content;
+    live.openedEmpty = false;
+    live.savedMtime = written.mtime ?? null;
+    live.savedMtimeNs = written.mtime_ns ?? null;
+    live.authorityVersion = written.authority_version ?? null;
+    live.authorityEpoch = written.authority_epoch ?? null;
+    live.diskConflicted = written.disk_conflicted ?? false;
+    live.error = null;
+    live.fileMissing = null;
+    live.fsWritable = true;
+    live.externalChange = false;
+    live.refusedUnwritten = false;
+    live.unresolvedLivePush = false;
+    endUnsavedMark(live, "classic-save");
+    overwritePending.delete(live.id);
+    // An answer that names the file's time gives the tab a token.
+    if (namesFileTime(written)) live.createOnly = false;
+  }
+  notify(`Saved as new draft ${made.name}`);
+  try {
+    // Lazy import to break the eager cyclic dependency with store.svelte
+    // (see the import-site comment at the top of this module).
+    const { noteDraftCreated } = await import("./store.svelte");
+    await noteDraftCreated(made.path);
+  } catch (e) {
+    console.warn("[chan] listing the new draft failed", e);
+  }
+  return true;
 }
 
 export async function closeTabsInPane(

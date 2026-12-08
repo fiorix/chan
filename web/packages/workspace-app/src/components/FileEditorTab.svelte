@@ -81,6 +81,7 @@
     attemptInPlaceReopen,
     beginMissingFileReopen, endMissingFileReopen, MISSING_FILE_REOPEN_STATUS, missingFileReopenInstructionShows,
     saveMissingTabHere,
+    saveGoneDraftAsNewDraft,
     closeTab,
     chooseFirstAttachForTab,
     dismissExternalChange,
@@ -89,6 +90,7 @@
     isDocAttached,
     isClassicSaveRunning,
     isDirty,
+    holdsGoneDraftText,
     holdsUnsavedText,
     openFind,
     overwriteDiskConflict,
@@ -487,10 +489,12 @@
     // the saved text already holds, so a stale entry can't outlive the
     // edit. Another load's entry that differs from the saved text stays:
     // it is that window's live work or a recovery copy still on offer.
+    // A tab whose draft is gone holds the only copy of the text it holds,
+    // read saved or not, so its copy is persisted as a dirty editor's is.
     const content = tab.content;
     const saved = tab.saved;
     if (saved === undefined || tab.loading) return;
-    const dirty = isDirty(tab) || tab.doc?.firstAttachChoice === true;
+    const dirty = isDirty(tab) || tab.doc?.firstAttachChoice === true || holdsGoneDraftText(tab);
     setBufferOwnerContent(tab.path, bufferOwner, dirty ? content : null);
     if (!dirty) {
       cancelPendingBufferWrite(tab.path, bufferOwner);
@@ -1279,6 +1283,31 @@
     void saveMissingTabHere(tab.id);
   }
 
+  /// A tab whose draft is gone shows the text it holds and offers to save it
+  /// as a new draft, since that text has no other copy. A tab that holds a
+  /// new draft's seed, or nothing, has nothing to show or to save.
+  const goneDraftText = $derived(holdsGoneDraftText(tab));
+  let savingAsNewDraft = $state(false);
+
+  async function doSaveAsNewDraft(): Promise<void> {
+    if (savingAsNewDraft) return;
+    const from = tab.path;
+    savingAsNewDraft = true;
+    let saved: boolean;
+    try {
+      saved = await saveGoneDraftAsNewDraft(tab.id);
+    } finally {
+      savingAsNewDraft = false;
+    }
+    if (!saved) return;
+    // The tab is on the new draft, which holds its text, so the copy kept
+    // for the gone draft goes as a saved tab's does. It is stored under the
+    // gone draft's path, which this tab's effects have let go of by the next
+    // tick; another tab still on that draft keeps it.
+    await tick();
+    if (tab.path !== from) clearCleanEditorBuffer(from, tab.saved);
+  }
+
   function doFindMissing(): void {
     const fragment = tab.fileMissing?.fragment;
     if (fragment) searchPanel.query = fragment;
@@ -1761,14 +1790,35 @@
   {/if}
   {#if tab.fileMissing && isWorkspaceDraftTab}
     <!-- A workspace's draft did not move within the workspace: there is
-         nothing to re-open or to look for, only the tab to close. -->
+         nothing to re-open or to look for. A tab that holds text of it
+         holds the only copy, so the state shows that text, read-only, to
+         read, select and copy, and offers to save it as a new draft. Any
+         other tab is only closed. -->
     <div class="missing-file-state">
       <div class="missing-title">This draft no longer exists</div>
       <div class="missing-path">{displayPath(tab.fileMissing.path)}</div>
       <div class="missing-suggest">
         It was discarded, or saved to the workspace, here or in another window.
       </div>
+      {#if goneDraftText}
+        <div class="missing-suggest">
+          This tab holds the only copy of its text. Save as new draft writes it to a new draft.
+        </div>
+        <textarea
+          class="missing-text"
+          readonly
+          spellcheck="false"
+          aria-label="Text of the draft that no longer exists"
+          value={tab.content}
+        ></textarea>
+      {/if}
       <div class="missing-actions">
+        {#if goneDraftText}
+          <button type="button" disabled={savingAsNewDraft} onclick={doSaveAsNewDraft}>
+            <Save size={15} strokeWidth={1.75} aria-hidden="true" />
+            <span>Save as new draft</span>
+          </button>
+        {/if}
         <button type="button" onclick={doCloseTab}>
           <X size={15} strokeWidth={1.75} aria-hidden="true" />
           <span>Close</span>
@@ -2448,6 +2498,24 @@
   .missing-held {
     color: var(--danger-text, #d33);
   }
+  /* The text of a draft that is gone, to read, select and copy: it takes
+     the room the state has left and scrolls inside it. */
+  .missing-text {
+    flex: 1 1 8rem;
+    min-height: 4rem;
+    width: min(42rem, 90%);
+    box-sizing: border-box;
+    padding: 0.6rem 0.7rem;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: var(--bg-card);
+    color: var(--text-primary);
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 12.5px;
+    line-height: 1.5;
+    text-align: left;
+    resize: none;
+  }
   .missing-suggest code {
     font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
     font-size: 12px;
@@ -2474,6 +2542,10 @@
   }
   .missing-actions button:hover {
     background: var(--bg-hover, var(--bg-card));
+  }
+  .missing-actions button:disabled {
+    opacity: 0.6;
+    cursor: default;
   }
   .missing-actions button.suggest-reopen {
     border-color: var(--link);

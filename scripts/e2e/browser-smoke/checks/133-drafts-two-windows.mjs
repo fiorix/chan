@@ -4,7 +4,8 @@
 //
 //   - a draft made in A appears in B's Drafts group;
 //   - B has that draft open in a tab; A discards it, and B's tab says the
-//     draft no longer exists, with Close alone;
+//     draft no longer exists, shows the text it still holds and offers to
+//     save it as a new draft or to close;
 //   - B has a second draft open; A saves it to the workspace, and B's tab
 //     follows it to the file it became.
 //
@@ -128,15 +129,28 @@ export default {
       ).catch(() => {
         throw new Error("the other window's tab did not say the discarded draft no longer exists");
       });
-      const offered = await B.evaluate(() =>
-        [...document.querySelectorAll(".editor-tab.active .missing-actions button")].map((b) => b.textContent.trim()),
-      );
-      if (JSON.stringify(offered) !== JSON.stringify(["Close"])) {
-        throw new Error(`a gone draft's tab offers: ${offered.join(", ")}`);
+      const state = await B.evaluate(() => ({
+        offered: [...document.querySelectorAll(".editor-tab.active .missing-actions button")].map((b) => b.textContent.trim()),
+        text: document.querySelector(".editor-tab.active .missing-file-state textarea")?.value ?? null,
+      }));
+      if (JSON.stringify(state.offered) !== JSON.stringify(["Save as new draft", "Close"])) {
+        throw new Error(`a gone draft's tab offers: ${state.offered.join(", ")}`);
+      }
+      if (!state.text?.includes(`to discard ${stamp}`)) {
+        throw new Error(`a gone draft's tab does not show the text it holds: ${JSON.stringify(state.text)}`);
       }
       await assertNothingMarkedShown(B, [gone.id], "B, on the gone draft");
       await ctx.shot("b-gone", B);
-      await B.click(".editor-tab.active .missing-actions button");
+      const close = (
+        await B.evaluateHandle(
+          () =>
+            [...document.querySelectorAll(".editor-tab.active .missing-actions button")].find(
+              (b) => b.textContent.trim() === "Close",
+            ) ?? null,
+        )
+      ).asElement();
+      if (!close) throw new Error("a gone draft's tab has no Close button");
+      await close.click();
       await waitGroup(B, gone.name, false);
 
       // A makes a second draft; B opens it; A saves it to the workspace.
