@@ -2928,7 +2928,9 @@ async fn flush_session_locked(
 /// merge gate after corroboration; a vanished file routes into the
 /// removed path.
 /// Unreadable or unparseable content enters a retained conflict
-/// instead of risking authority loss.
+/// instead of risking authority loss, except in a removed session, which
+/// let its scene go with its file and stays removed over a file it cannot
+/// read or parse.
 pub(crate) async fn reconcile_session(session: &Arc<SceneSession>, workspace: &Arc<Workspace>) {
     let _io = session.io_lock.lock().await;
     reconcile_session_locked(session, workspace).await;
@@ -2991,6 +2993,12 @@ async fn reconcile_session_locked(session: &Arc<SceneSession>, workspace: &Arc<W
         match tokio::task::spawn_blocking(move || ws.read_text_with_stat(&read_path)).await {
             Ok(Ok(read)) => read,
             Ok(Err(e)) => {
+                let mut st = session.lock_state();
+                // A removed session let its scene go with its file; parity
+                // with doc_sessions.
+                if matches!(st.session_state, SessionState::Removed) {
+                    return;
+                }
                 tracing::warn!(
                     error = %e,
                     path = %session.path,
@@ -3000,7 +3008,6 @@ async fn reconcile_session_locked(session: &Arc<SceneSession>, workspace: &Arc<W
                     "{UNREADABLE_DISK_MARKER}:{}:{:?}:{e}",
                     stat.size, stat.mtime_ns
                 );
-                let mut st = session.lock_state();
                 SceneSession::enter_conflict_locked(
                     &mut st,
                     content_hash(&marker),
@@ -3061,8 +3068,13 @@ async fn reconcile_session_locked(session: &Arc<SceneSession>, workspace: &Arc<W
         }
         // A removed session holds no scene of its own: the file back at its
         // path, an empty one included, folds in as it is; parity with
-        // doc_sessions.
+        // doc_sessions. Text that is not a scene is not the let-go scene's
+        // either, and a conflict over it would bring that scene back: the
+        // session stays removed, as over a file it cannot read.
         if matches!(st.session_state, SessionState::Removed) {
+            if scene::validate_merge_input(&disk_text).is_err() {
+                return;
+            }
             drop(st);
             session.merge_disk(disk_text, &disk_stat);
             return;

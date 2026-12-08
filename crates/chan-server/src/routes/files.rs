@@ -14878,6 +14878,139 @@ mod text_safety_tests {
         );
     }
 
+    /// A file back at a removed session's path that the session cannot take
+    /// (bytes that are not UTF-8; for a drawing, text that is not a scene)
+    /// leaves the session removed: it never comes back as a conflict over
+    /// the text it let go, and keeps no record of that text. A read answers
+    /// as it does for the same file at a path no session holds, and an
+    /// attach meets the removed session, as while the file was absent.
+    /// Documents and drawings.
+    #[tokio::test]
+    async fn a_file_back_that_cannot_be_read_leaves_a_removed_session_removed() {
+        use crate::doc_sessions::recovery::{self, RecoveryKind};
+        let (_cfg, root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        let board = json!({
+            "type": "excalidraw", "version": 2, "source": "t",
+            "elements": [{"id": "let-go", "type": "rectangle", "version": 1, "versionNonce": 1,
+                          "index": "a1", "isDeleted": false}],
+            "appState": {}, "files": {},
+        })
+        .to_string();
+        let binary: &[u8] = &[0xff, 0xfe, 0x00, 0x9f, b'\n'];
+        let not_a_scene: &[u8] = b"this is not a drawing\n";
+        // Each removed path, what comes back at it, and a path no session
+        // holds where the same bytes are put.
+        let paths: [(&str, &[u8], &str); 3] = [
+            ("n.md", binary, "control.md"),
+            ("b.excalidraw", not_a_scene, "control-b.excalidraw"),
+            ("c.excalidraw", binary, "control-c.excalidraw"),
+        ];
+        workspace.write_text("n.md", "let go\n").unwrap();
+        workspace.write_text("b.excalidraw", &board).unwrap();
+        workspace.write_text("c.excalidraw", &board).unwrap();
+        let (page, _frames, _) = attach_page(&state, "n.md", "w-first").await;
+        let mut canvases = Vec::new();
+        for name in ["b.excalidraw", "c.excalidraw"] {
+            let mut canvas = state
+                .scene_sessions
+                .attach(&workspace, name, "w-first")
+                .await
+                .unwrap();
+            let frames = canvas.take_frames();
+            canvases.push((canvas, frames));
+        }
+        for (name, _, _) in paths {
+            std::fs::remove_file(root.path().join(name)).unwrap();
+            let removed =
+                WatchEvent::file(WatchKind::Removed, name, WorkspaceGeneration::default());
+            state
+                .doc_sessions
+                .reconcile_event(&workspace, removed.clone())
+                .await;
+            state
+                .scene_sessions
+                .reconcile_event(&workspace, removed)
+                .await;
+        }
+        page.session().test_backdate_pending_removal();
+        for (canvas, _) in &canvases {
+            canvas.session().test_backdate_pending_removal();
+        }
+        state.doc_sessions.reconcile_pending(&workspace).await;
+        state.scene_sessions.reconcile_pending(&workspace).await;
+        let all_removed = |canvases: &[(crate::scene_sessions::SceneAttachHandle, _)]| {
+            page.session().is_removed()
+                && canvases
+                    .iter()
+                    .all(|(canvas, _)| canvas.session().is_removed())
+        };
+        assert!(all_removed(&canvases), "fixture: every removal is held");
+
+        for (name, bytes, control) in paths {
+            std::fs::write(root.path().join(name), bytes).unwrap();
+            std::fs::write(root.path().join(control), bytes).unwrap();
+        }
+        crate::doc_sessions::reconcile_session(page.session(), &workspace).await;
+        for (canvas, _) in &canvases {
+            crate::scene_sessions::reconcile_session(canvas.session(), &workspace).await;
+        }
+        let records = (
+            recovery::list(&workspace, RecoveryKind::Document).unwrap(),
+            recovery::list(&workspace, RecoveryKind::Scene).unwrap(),
+        );
+        assert_eq!(
+            (all_removed(&canvases), records),
+            (true, (Vec::new(), Vec::new())),
+            "(every session still removed, the records kept) once the files came back"
+        );
+
+        // A read of each path answers as at the path no session holds.
+        for (name, _, control) in paths {
+            let (status, read) = http(&state, "GET", &format!("/api/fs/{name}"), "").await;
+            let (expected, control_read) =
+                http(&state, "GET", &format!("/api/fs/{control}"), "").await;
+            assert_eq!(
+                (status, read.to_string().replace(name, "PATH")),
+                (expected, control_read.to_string().replace(control, "PATH")),
+                "the read of {name} against the same file at {control}"
+            );
+        }
+
+        // An attach meets the removed session and hears `removed`.
+        let kinds = |frames: Vec<Value>| {
+            frames
+                .iter()
+                .map(|frame| frame["type"].as_str().unwrap_or("").to_string())
+                .collect::<Vec<_>>()
+        };
+        let mut second = state
+            .doc_sessions
+            .attach(&workspace, "n.md", "w-second", None)
+            .await
+            .unwrap();
+        let mut heard = vec![kinds(drain(&mut second.take_frames()))];
+        for name in ["b.excalidraw", "c.excalidraw"] {
+            let mut canvas = state
+                .scene_sessions
+                .attach(&workspace, name, "w-second")
+                .await
+                .unwrap();
+            heard.push(kinds(drain(&mut canvas.take_frames())));
+        }
+        assert_eq!(
+            (
+                heard
+                    .iter()
+                    .map(|kinds| kinds.contains(&"removed".to_string()))
+                    .collect::<Vec<_>>(),
+                all_removed(&canvases),
+            ),
+            (vec![true; 3], true),
+            "(each attach heard removed, every session still removed): {heard:?}"
+        );
+    }
+
     /// A write that names a session's version or object and nothing of the
     /// file (no token, no base hash, no create-only), which only a session
     /// that holds no file time judges, finds no session to take it: the

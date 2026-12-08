@@ -4223,15 +4223,6 @@ async fn flush_session_locked(
     (false, io)
 }
 
-/// Bring one session in line with the disk: an unchanged token or a
-/// read matching the session's own recent disk content is our flush
-/// echo (adopt the token, keep the authority); equal content adopts
-/// the token silently; clean divergent content becomes a `$disk`
-/// update, while dirty divergence enters the three-way merge gate only
-/// once corroborated (a lying read must never destroy live state); a
-/// vanished file routes into the removed path after absence
-/// corroborates. Unreadable content (non-UTF-8, oversized) enters a
-/// retained conflict instead of risking authority loss.
 /// Whether a regular file is at `path` now, for an attach that found a
 /// removed session there. A look that fails finds none.
 pub(crate) async fn file_is_back(workspace: &Arc<Workspace>, path: &str) -> bool {
@@ -4246,6 +4237,17 @@ pub(crate) async fn file_is_back(workspace: &Arc<Workspace>, path: &str) -> bool
     .unwrap_or(false)
 }
 
+/// Bring one session in line with the disk: an unchanged token or a
+/// read matching the session's own recent disk content is our flush
+/// echo (adopt the token, keep the authority); equal content adopts
+/// the token silently; clean divergent content becomes a `$disk`
+/// update, while dirty divergence enters the three-way merge gate only
+/// once corroborated (a lying read must never destroy live state); a
+/// vanished file routes into the removed path after absence
+/// corroborates. Unreadable content (non-UTF-8, oversized) enters a
+/// retained conflict instead of risking authority loss, except in a
+/// removed session, which let its text go with its file and stays
+/// removed over a file it cannot read.
 pub(crate) async fn reconcile_session(session: &Arc<DocSession>, workspace: &Arc<Workspace>) {
     let io = session.lock_io().await;
     let _io = reconcile_session_locked(session, workspace, false, io).await;
@@ -4365,6 +4367,15 @@ async fn reconcile_session_locked(
                     // unreadable read must not clobber a good disk side
                     // (and the size/mtime-stamped marker would churn a
                     // fresh conflict id per failing read).
+                    return io;
+                }
+                if matches!(st.session_state, SessionState::Removed) {
+                    // The session let its text go with its file. A file
+                    // back at the path that it cannot read is not that
+                    // text's, and a conflict over it would bring the text
+                    // back: it stays removed and holds no record, and a
+                    // read goes to the disk, which reports the file as any
+                    // file it cannot read.
                     return io;
                 }
                 tracing::warn!(
