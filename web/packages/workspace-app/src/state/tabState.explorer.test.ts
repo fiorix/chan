@@ -312,6 +312,8 @@ class World {
   violation: Violation | null = null;
   /// The schedule has ended, and the page was told of every move still out.
   over = false;
+  /// The reasons of the refusals the page heard (`error` frames).
+  refusals: string[] = [];
   constructor(readonly tabId: string) {}
 }
 
@@ -494,9 +496,18 @@ function readFrame(sock: Sock): void {
       s.socks.delete(sock);
       return;
     }
-    // A session that let its file go, or that a move has written and is
-    // taking the file from, takes no push, whatever version it names.
-    if (s.removed || s.leaving) {
+    // A session a move has written and is taking the file from takes no
+    // push until the move's rename has ended, whatever version it names, and
+    // says so as chan-server does (`moving`, checked first).
+    if (s.leaving) {
+      sock.inbound.push({ type: "error", reason: "moving",
+        message: "the file is being moved; the edit was not applied and is sent again later" }, { type: "__close" });
+      s.socks.delete(sock);
+      return;
+    }
+    // A session that let its file go takes no push, whatever version it
+    // names.
+    if (s.removed) {
       sock.inbound.push({ type: "error", reason: "removed",
         message: "the file is gone; the edit was not applied, and none is until the file is back" }, { type: "__close" });
       s.socks.delete(sock);
@@ -985,6 +996,7 @@ function deliverFrame(sock: Sock): void {
   const frame = sock.inbound.shift()!;
   if (sock.readyState !== 1) return;
   if (frame.type === "push-ok" || frame.type === "push-stale" || frame.type === "error") sock.answers += 1;
+  if (frame.type === "error") w.refusals.push(String(frame.reason));
   if (typeof frame.epoch === "string") w.heard.add(frame.epoch);
   if (frame.type === "snapshot") sock.heard = { epoch: frame.epoch as string, version: frame.version as number };
   if (frame.type === "updates") {
@@ -1839,6 +1851,16 @@ describe("the explorer runs what it is given", () => {
   ])("a write %s", async (_what, how, file) => {
     const o = await replay(`dial wsAll srvClosed wsAll sibling http http ${how} type save dial srvHttp`.split(" "));
     expect({ violation: o.violation, ran: o.schedule.includes(how), file: w.files.get(PATH_A)?.text }).toEqual({ violation: null, ran: true, file });
+  });
+
+  // As chan-server does, the model refuses a push into a session a move has
+  // written and not yet renamed as `moving`, and the page sends the edit
+  // again where the move leaves it.
+  test("the model refuses a push in a move's mark as moving, and the edit lands once", async () => {
+    const o = await replay("dial wsAll stalled rename type srvRead wsAll srvHttp wsAll http dial wsAll srvRead wsAll".split(" "));
+    expect({ violation: o.violation, refusals: w.refusals, moved: w.files.get(PATH_B)?.text }).toEqual({
+      violation: null, refusals: ["moving"], moved: "hello\n[T1]",
+    });
   });
 
   test("an edit typed, taken and written leaves the tab saved over the file's text", async () => {

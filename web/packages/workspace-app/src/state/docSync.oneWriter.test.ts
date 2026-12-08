@@ -154,7 +154,7 @@ class Authority {
   refusesRemoved = true;
   /// A move has written this session and marked it as leaving its path
   /// (chan-server's `write_for_move`): from here to the end of the move's
-  /// rename it takes no push, each refused as `removed`.
+  /// rename it takes no push, each refused as `moving`.
   leaving = false;
   /// The file's time, which every write of the file moves: the token a
   /// write over the files route names and the disk path compares.
@@ -286,10 +286,21 @@ class Authority {
       socket.inbound.push({ type: "error", reason: "wrong-epoch", message: "the push names another session object" });
       return;
     }
+    // A session a move has written and marked takes no push until the
+    // move's rename has ended, whatever version it names (chan-server's
+    // `PushError::Moving`, checked before the removed check): the error,
+    // then the socket's close, which a test makes with `drop`.
+    if (this.leaving) {
+      this.refused.push(push);
+      socket.inbound.push({ type: "error", reason: "moving",
+        message: "the file is being moved; the edit was not applied and is sent again later" });
+      this.attachments.delete(socket);
+      return;
+    }
     // A session that let its file go takes no push, whatever version it
     // names (chan-server's `PushError::Removed`, checked before the version):
     // the error, then the socket's close, which a test makes with `drop`.
-    if ((this.gone || this.leaving) && this.refusesRemoved) {
+    if (this.gone && this.refusesRemoved) {
       this.refused.push(push);
       socket.inbound.push({ type: "error", reason: "removed",
         message: "the file is gone; the edit was not applied, and none is until the file is back" });
@@ -10667,7 +10678,9 @@ describe("a move this page asked for, whose server says removed at the path the 
     });
   });
 
-  test("Z typed while the move is on its way, its push read after the move's write and refused as removed: Z stays the tab's, the tab is not missing its file, and the session at the new path sends Z once", async () => {
+  // The refusal says nothing of the file: the session dials again at once,
+  // and that dial waits for the move, which the page then follows.
+  test("Z typed while the move is on its way, its push read after the move's write and refused as moving: Z stays the tab's, the tab is not missing its file, and the session at the new path sends Z once", async () => {
     const f = await setup();
     ownMoveIsOut([FROM], true);
     f.authority.moveWrites();
@@ -10688,7 +10701,7 @@ describe("a move this page asked for, whose server says removed at the path the 
       pushes: next.socket.pushes().length, taken: next.authority.accepted.length, server: next.authority.text.toString(),
       disk: next.authority.disk, writes } }).toEqual({
       during: { path: FROM, tab: "helloZ", missing: false, unsaved: true, mark: false, line: null, token: "1000000000",
-        editor: "helloZ", refused: 1, pushUnanswered: false, redials: 0 },
+        editor: "helloZ", refused: 1, pushUnanswered: false, redials: 1 },
       after: { path: TO, tab: "helloZ", missing: false, unsaved: false, mark: false, line: null, token: null },
       out: { editor: "helloZ", asks: false, pushes: 1, taken: 1, server: "helloZ", disk: "helloZ", writes: [] },
     });
@@ -10716,8 +10729,10 @@ describe("a move this page asked for, whose server says removed at the path the 
   });
 
   // The rename failed after the move's write: the server's session is as it
-  // was, and said nothing but the refusal of the push it read meanwhile.
-  test("a push refused as removed by a move whose rename then failed: at the move's failure the session takes a snapshot and sends the edit to the session it was refused by, once", async () => {
+  // was, and said nothing but the refusal of the push it read meanwhile. The
+  // session's dial after that refusal waits for the move, and meets the
+  // session as the failed rename left it.
+  test("a push refused as moving by a move whose rename then failed: the session's dial again takes a snapshot and sends the edit to the session it was refused by, once", async () => {
     const f = await setup();
     ownMoveIsOut([FROM], true);
     f.authority.moveWrites();
@@ -10728,7 +10743,7 @@ describe("a move this page asked for, whose server says removed at the path the 
     f.authority.moveFailed();
     const during = { ...reads(), redials: sockets.length - 2 };
     ownMoveIsOut([FROM], false);
-    await micro();
+    await vi.advanceTimersByTimeAsync(500);
     const redial = last();
     const asked = { another: redial !== f.socket && redial !== f.observerSocket, resumes: redial.query("version") };
     f.authority.attach(redial); await redial.drain();
@@ -10759,9 +10774,13 @@ describe("a move this page asked for, whose server says removed at the path the 
     const during = { writer: reads().missing, observer: reads("observer").missing };
     ownMoveIsOut([FROM], false);
     await micro();
+    // The writer's push was refused as moving, which says nothing of the
+    // file: its session dials again on its own timer, as the observer, told
+    // the file went, does at the move's end.
+    await vi.advanceTimersByTimeAsync(500);
     // Each session's answer is the text the server's session let go, then
-    // `removed`. The writer's editor still carries Z, and the push it sends
-    // at the snapshot is refused as the first was.
+    // `removed`. The writer's editor still carries Z, which it sends nothing
+    // of over that text.
     for (const socket of sockets.slice(2)) {
       f.authority.attach(socket); await socket.drain();
       while (socket.outbound.length) f.authority.process(socket);
