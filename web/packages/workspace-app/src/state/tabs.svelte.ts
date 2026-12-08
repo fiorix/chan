@@ -1627,10 +1627,9 @@ export function shouldCloseTabAfterDragEnd(
   // watcher closes the window - correct (no empty terminal window).
   if (dropEffect !== "move") return false;
   const localDrop = consumeLocalTabDrop(paneId, tabId, side);
-  const n = layout.nodes[paneId];
-  if (!n || n.kind !== "leaf") return false;
-  const tabs = side ? paneTabs(n, side) : allPaneTabs(n);
-  const stillHere = tabs.some((t) => t.id === tabId);
+  // The pane is the one the drag began in, which the window drew: the
+  // draft's while Hybrid Nav is up.
+  const stillHere = tabNamedInPane(paneId, tabId, side) !== null;
   return stillHere && !localDrop;
 }
 
@@ -4493,13 +4492,24 @@ function locateTab(tabId: string): {
 /// layout lacks. A pane of the draft that shows the tab therefore names it as
 /// the layout's own pane does, and the tab closed is the one the layout holds
 /// under that id. A tab only the draft holds is not the layout's to close.
-function tabNamedByClose(paneId: string, tabId: string): Tab | null {
+/// `side` asks for the tab on that side of the pane alone.
+function tabNamedByClose(paneId: string, tabId: string, side?: PaneSide): Tab | null {
   const draft = paneMode.active ? paneMode.draft : null;
   const drawn = draft ? leafPaneFrom(draft, paneId) : null;
-  if (drawn && findTabInPane(drawn, tabId)) return locateTab(tabId)?.tab ?? null;
+  if (drawn && findTabInPane(drawn, tabId, side)) return locateTab(tabId)?.tab ?? null;
   // A pane only the draft has holds nothing of the layout's.
   if (drawn && !leafPaneFrom(layout, paneId)) return null;
-  return findTabInPane(pane(paneId), tabId)?.tab ?? null;
+  return findTabInPane(pane(paneId), tabId, side)?.tab ?? null;
+}
+
+/// The tab pane `paneId` names as `tabId`, read as a close reads it
+/// (`tabNamedByClose`), or null where no pane of the layout or of the draft
+/// has that id. What follows a tab's drag to another window asks through
+/// here: the drag began in a pane the window drew, and the save and the close
+/// that let the tab go must find the tab that pane showed.
+export function tabNamedInPane(paneId: string, tabId: string, side?: PaneSide): Tab | null {
+  if (!leafPaneFrom(layout, paneId) && !leafPaneFrom(activeLayout(), paneId)) return null;
+  return tabNamedByClose(paneId, tabId, side);
 }
 
 /// Remove `ids` from wherever each one sits now, and only from there.
@@ -9269,19 +9279,23 @@ function restoreExtensionTabFromSer(sertab: SerTab): ExtensionTab | null {
 /// that reads over unsaved text: the tab holds that text until the load's
 /// install, a save over a load writes nothing, and the target window reads
 /// the file from disk, which lacks it.
+///
+/// `paneId` is the pane the tab was dragged from, the draft's while Hybrid
+/// Nav is up, so the tab is the one the close below finds
+/// (`tabNamedInPane`): a tab this function did not find would be closed
+/// with nothing flushed or saved.
 export async function closeFileTabAfterMove(
   paneId: string,
   tabId: string,
 ): Promise<void> {
-  const node = layout.nodes[paneId];
-  if (!node || node.kind !== "leaf") return;
-  const tab = allPaneTabs(node).find((t) => t.id === tabId);
-  if (tab?.kind === "file") pendingEditFlushes.get(tab.id)?.();
-  if (tab?.kind === "file" && tab.loading && holdsUnsavedText(tab)) {
+  const tab = tabNamedInPane(paneId, tabId);
+  if (!tab) return;
+  if (tab.kind === "file") pendingEditFlushes.get(tab.id)?.();
+  if (tab.kind === "file" && tab.loading && holdsUnsavedText(tab)) {
     notify(`${namedSaveError(tab, "it is still loading from disk")} It stays in this window.`);
     return;
   }
-  if (tab?.kind === "file" && isDirty(tab)) {
+  if (tab.kind === "file" && isDirty(tab)) {
     try {
       await performSave(tab);
     } catch (e) {

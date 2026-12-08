@@ -8,19 +8,22 @@
 // session, a load's install, a resolution's answer, a save's answer), and
 // nothing has to be carried from one copy to another when the mode ends. A
 // close names the pane that draws its tab, the draft's during the mode, and
-// closes the tab the layout holds, which the draft then lets go of too.
+// closes the tab the layout holds, which the draft then lets go of too. So
+// does what lets a tab go after its drag to another window.
 
-import { afterEach, describe, expect, test } from "vitest";
+import { afterEach, describe, expect, test, vi } from "vitest";
 
+import { api } from "../api/client";
 import { fileTab, readTab, resetLayout, terminalTab } from "../__tests__/tabs";
 import {
-  activeLayout, cancelPaneMode, closeTab, closeTabsInPane, commitPaneMode, enterPaneMode, layout, liveFileTabById,
-  moveActiveTabToSide, moveTab, paneMode, paneModeOpenTerminal, paneModeSplit, paneModeSwap, registerTerminalCloseSink,
-  reorderTab, splitPane, type FileTab, type LeafNode, type Tab,
+  activeLayout, cancelPaneMode, closeFileTabAfterMove, closeTab, closeTabsInPane, commitPaneMode, enterPaneMode, layout,
+  liveFileTabById, moveActiveTabToSide, moveTab, paneMode, paneModeOpenTerminal, paneModeSplit, paneModeSwap,
+  registerTerminalCloseSink, reorderTab, shouldCloseTabAfterDragEnd, splitPane, type FileTab, type LeafNode, type Tab,
 } from "./tabs.svelte";
 
 afterEach(() => {
   cancelPaneMode();
+  vi.restoreAllMocks();
 });
 
 /// The object the shown layout holds for `id`.
@@ -315,6 +318,95 @@ describe("a file tab the layout closes during the mode leaves the draft too", ()
     expect(await closeTabsInPane(pane.id)).toBe(true);
 
     expect({ held: pane.tabs.map((t) => t.id), drawn: drawn(pane.id) }).toEqual({ held: [], drawn: { tabs: [], front: null } });
+  });
+});
+
+describe("a tab dragged to another window is let go from the pane the draft showed it in", () => {
+  /// `other` in the first pane and `doc` in the second, then the mode and a
+  /// swap: the draft shows `doc` in the first pane, and the layout holds it
+  /// in the second.
+  function swapped(doc: Partial<FileTab> = {}): { first: string; second: string } {
+    resetLayout([fileTab({ id: "other", path: "notes/b.md" })]);
+    const first = layout.rootId;
+    const second = splitPane(first, "row")!;
+    const pane = layout.nodes[second] as LeafNode;
+    pane.tabs.push(fileTab({ id: "doc", mode: "source", content: "hello", saved: "hello", ...doc }));
+    pane.activeTabId = "doc";
+    enterPaneMode();
+    paneModeSwap("left");
+    expect({ shown: (paneMode.draft!.nodes[first] as LeafNode).tabs.map((t) => t.id), held: pane.tabs.map((t) => t.id) })
+      .toEqual({ shown: ["doc"], held: ["doc"] });
+    return { first, second };
+  }
+
+  /// The text of each write of a file the page made.
+  function written(write: { mock: { calls: unknown[][] } }): unknown[] {
+    return write.mock.calls.map((call) => call[1]);
+  }
+
+  test("text the tab has not saved is written before the tab goes", async () => {
+    const { first } = swapped({ content: "hello and more" });
+    const write = vi.spyOn(api, "write").mockResolvedValue({ mtime: 2, mtime_ns: "2000000000" });
+
+    await closeFileTabAfterMove(first, "doc");
+
+    expect({ written: written(write), held: readTab("doc") ?? null }).toEqual({ written: ["hello and more"], held: null });
+  });
+
+  test("a save that fails keeps the tab and its text in this window", async () => {
+    const { first } = swapped({ content: "hello and more" });
+    vi.spyOn(api, "write").mockRejectedValue(new Error("disk full"));
+
+    await closeFileTabAfterMove(first, "doc");
+
+    expect({ text: readTab("doc")?.content, line: readTab("doc")?.saveError })
+      .toEqual({ text: "hello and more", line: "the save request failed (disk full)" });
+  });
+
+  test("a tab whose load reads over text it has not saved stays in this window", async () => {
+    const { first } = swapped({ content: "hello and more", loading: true });
+    const write = vi.spyOn(api, "write").mockResolvedValue({ mtime: 2, mtime_ns: "2000000000" });
+
+    await closeFileTabAfterMove(first, "doc");
+
+    expect({ written: written(write), text: readTab("doc")?.content }).toEqual({ written: [], text: "hello and more" });
+  });
+
+  test("the drag's end finds the tab still in the pane the draft showed it in", () => {
+    const { first } = swapped();
+
+    expect(shouldCloseTabAfterDragEnd(first, "doc", "move", "a")).toBe(true);
+  });
+
+  test("the drag's end finds the tab still in a pane only the draft has", () => {
+    resetLayout([fileTab({ id: "doc", mode: "source", content: "hello", saved: "hello" })]);
+    enterPaneMode();
+    paneModeSplit("row");
+    const fresh = paneMode.draft!.activePaneId;
+    paneModeSwap("left");
+    expect({ shown: (paneMode.draft!.nodes[fresh] as LeafNode).tabs.map((t) => t.id), inLayout: fresh in layout.nodes })
+      .toEqual({ shown: ["doc"], inLayout: false });
+
+    expect(shouldCloseTabAfterDragEnd(fresh, "doc", "move")).toBe(true);
+  });
+
+  test("a pane that does not show the tab, its other side, and an id that is no pane let nothing go", async () => {
+    const { second } = swapped({ content: "hello and more" });
+    const write = vi.spyOn(api, "write").mockResolvedValue({ mtime: 2, mtime_ns: "2000000000" });
+    paneModeSwap("right");
+    paneModeSplit("row");
+    const fresh = paneMode.draft!.activePaneId;
+
+    const asked = [
+      shouldCloseTabAfterDragEnd(fresh, "doc", "move"),
+      shouldCloseTabAfterDragEnd(second, "doc", "move", "b"),
+      shouldCloseTabAfterDragEnd("no-such-pane", "doc", "move"),
+    ];
+    await closeFileTabAfterMove(fresh, "doc");
+    await closeFileTabAfterMove("no-such-pane", "doc");
+
+    expect({ asked, written: written(write), text: readTab("doc")?.content })
+      .toEqual({ asked: [false, false, false], written: [], text: "hello and more" });
   });
 });
 

@@ -55,6 +55,7 @@
     setActivePane,
     setTerminalActivity,
     shouldCloseTabAfterDragEnd,
+    tabNamedInPane,
     type PaneSide,
     type LeafNode,
     type SerTab,
@@ -962,15 +963,17 @@
     if (!source || paneMode.stale) return;
     const movedOut = shouldCloseTabAfterDragEnd(source.paneId, tabId, e.dataTransfer?.dropEffect, source.side);
     const node = layout.nodes[source.paneId];
-    if (node?.kind !== "leaf") return;
-    if (draggedPress && !movedOut && allPaneTabs(node).some((tab) => tab.id === tabId)) {
+    if (node?.kind === "leaf" && draggedPress && !movedOut && allPaneTabs(node).some((tab) => tab.id === tabId)) {
       if (layout.activePaneId !== node.id || paneActiveTabId(node, draggedPress.side) !== tabId) {
         selectTabInPane(node.id, tabId);
       }
     }
     if (!movedOut) return;
-    const t = allPaneTabs(node).find((tab) => tab.id === tabId);
-    if (t?.kind === "terminal") {
+    // The pane the drag began in is one the window drew, the draft's while
+    // Hybrid Nav is up, so the tab is found as its close finds it.
+    const t = tabNamedInPane(source.paneId, tabId);
+    if (!t) return;
+    if (t.kind === "terminal") {
       // Cross-window MOVE: the target window re-attached to this SAME live PTY
       // (shared `/terminal` registry), or, for a tab with no session, opened a
       // new shell from its snapshot. Remove the source tab WITHOUT killing
@@ -979,17 +982,17 @@
       // `force` skips the "live terminal still running, close anyway?" confirm
       // (a move is not a destroy, and a tab with no session runs nothing).
       markTerminalMovingOut(tabId);
-      void closeTab(node.id, tabId, { force: true });
+      void closeTab(source.paneId, tabId, { force: true });
       return;
     }
-    if (t?.kind === "file") {
+    if (t.kind === "file") {
       // Same distinction one kind over: the target window now owns this file,
       // so the source must let it go without running the draft promote /
       // discard flow, which would delete or relocate the file mid-move.
-      void closeFileTabAfterMove(node.id, tabId);
+      void closeFileTabAfterMove(source.paneId, tabId);
       return;
     }
-    void closeTab(node.id, tabId);
+    void closeTab(source.paneId, tabId);
   }
 
   /// Open a cross-window tab payload in this pane. Used by the
