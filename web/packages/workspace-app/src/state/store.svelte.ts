@@ -98,6 +98,7 @@ import {
   paneActiveTabId,
   paneMode,
   paneModeDeferRemoteLayout,
+  paneModeLayoutsSemanticallyEqual,
   paneSide,
   paneTabs,
   parseGraphLink,
@@ -4438,6 +4439,13 @@ function followerSuppressesSessionDelete(): boolean {
   return sessionState.leader !== null && sessionState.leader !== sessionWindowId();
 }
 
+/// The layout of the snapshot this window last sent or seeded, or null where
+/// it sent none or that of a window with no layout.
+function lastSentSessionLayout(): SerNode | null {
+  if (!lastSessionSnapshot) return null;
+  return (JSON.parse(lastSessionSnapshot) as SessionPayload).layout ?? null;
+}
+
 /// Record `snapshot` as sent and as held by the server, where no answer is
 /// due: an apply, a peer's DELETE, a discard, an empty window that saves
 /// nothing, or a gateway window's empty view while another window leads.
@@ -4742,8 +4750,15 @@ async function applyRemoteSessionBlob(): Promise<void> {
   // window's. A stale transaction screens it all the same: once stale, even
   // a newer snapshot that resembles its entry baseline must replace the
   // pending one.
+  //
+  // The layout is what makes a blob the window's own there, not its bytes.
+  // Another page of this window saves the layout it shows, the one this
+  // window last sent, with a tree expansion or another volatile field of its
+  // own, and that blob lacks the waiting change just the same.
   const own = JSON.stringify(fetched) === lastSessionSnapshot;
-  if ((paneMode.stale || !own) && paneModeDeferRemoteLayout(remoteLayout)) {
+  const ownLayout =
+    own || (paneMode.active && paneModeLayoutsSemanticallyEqual(lastSentSessionLayout(), remoteLayout));
+  if ((paneMode.stale || !ownLayout) && paneModeDeferRemoteLayout(remoteLayout)) {
     // A reactive save armed before the conflict must not write the local
     // baseline back over the authoritative peer snapshot.
     if (sessionTimer) {
@@ -4756,6 +4771,11 @@ async function applyRemoteSessionBlob(): Promise<void> {
   if (sessionPeerFrames === framesAsked) sessionPeerSaveUnread = false;
   // An echo of a blob this window already carries needs no apply.
   if (own) return;
+  // The layout this window last sent, read in the mode under a save that
+  // waits in the debounce or the back-off: the waiting save is the newer
+  // word, as it is outside the mode, where it goes out before the read.
+  // Applied, the blob would undo the change that save waits to send.
+  if (ownLayout && (sessionTimer !== null || sessionRetryTimer !== null)) return;
   applyRemoteSessionLayout(remoteLayout);
 }
 

@@ -451,6 +451,95 @@ test("a read in Hybrid Nav that finds the window's own earlier save leaves the d
   });
 });
 
+/// What another page of this window saves when it shows the layout
+/// `payload` holds: that layout, with a folder open in its own file tree.
+function savedByAnotherPage(payload: unknown): unknown {
+  return { ...(structuredClone(payload) as object), treeExpanded: { notes: true } };
+}
+
+test("a read in Hybrid Nav that finds the layout this window last sent, saved again by another page of the window, leaves the draft fresh, the window's change in place and its waiting save armed", async () => {
+  holdWrites();
+  await save();
+  writes[0]!.answer();
+  await vi.advanceTimersByTimeAsync(0);
+  // A second document opens and Hybrid Nav begins at once: its save waits.
+  openBeside();
+  tabs.enterPaneMode();
+  stored = savedByAnotherPage(stored);
+  peerFrame();
+
+  await vi.advanceTimersByTimeAsync(250);
+  expect(reads, "setup: the read goes out during the mode").toBe(1);
+  const read = { stale: tabs.paneMode.stale, pending: tabs.paneMode.pendingRemoteLayout, open: openPaths() };
+  await vi.advanceTimersByTimeAsync(750);
+  const sent = writes.length;
+  writes[1]?.answer();
+  await vi.advanceTimersByTimeAsync(0);
+  tabs.cancelPaneMode();
+
+  expect({ read, sent, stored: storedHasPath("notes/b.md"), afterEscape: openPaths() }).toEqual({
+    read: { stale: false, pending: null, open: ["notes/a.md", "notes/b.md"] },
+    sent: 2,
+    stored: true,
+    afterEscape: ["notes/a.md", "notes/b.md"],
+  });
+});
+
+test("the same read while the window's change waits in the back-off of a failed save leaves that change in place too", async () => {
+  holdWrites();
+  await save();
+  writes[0]!.answer();
+  await vi.advanceTimersByTimeAsync(0);
+  // The second document's save fails twice: its retry waits two seconds.
+  openBeside();
+  await vi.advanceTimersByTimeAsync(750);
+  await fail(1);
+  await vi.advanceTimersByTimeAsync(1000);
+  await fail(2);
+  expect(writes, "setup: the save and its first retry went out").toHaveLength(3);
+  // That save reached the server though its answer was lost, and another
+  // page of the window saved the layout again.
+  stored = savedByAnotherPage(writes[2]!.payload);
+  // A third document opens while the retry waits, and Hybrid Nav begins.
+  (tabs.layout.nodes["pane-saves"] as LeafNode).tabs.push(fixtures.fileTab({ id: "file-3", path: "notes/c.md" }));
+  store.scheduleSessionSave();
+  tabs.enterPaneMode();
+  await vi.advanceTimersByTimeAsync(760);
+  peerFrame();
+
+  await vi.advanceTimersByTimeAsync(250);
+  expect({ reads, sent: writes.length }, "setup: the read goes out during the mode, before the retry").toEqual({ reads: 1, sent: 3 });
+  const read = { stale: tabs.paneMode.stale, open: openPaths() };
+  await vi.advanceTimersByTimeAsync(1000);
+  writes[3]?.answer();
+  await vi.advanceTimersByTimeAsync(0);
+  tabs.cancelPaneMode();
+
+  const all = ["notes/a.md", "notes/c.md", "notes/b.md"];
+  expect({ read, stored: storedHasPath("notes/c.md"), afterEscape: openPaths() }).toEqual({
+    read: { stale: false, open: all },
+    stored: true,
+    afterEscape: all,
+  });
+});
+
+test("with no save waiting, the layout this window last sent, saved by another page in another focus colour, is applied in Hybrid Nav", async () => {
+  holdWrites();
+  await save();
+  writes[0]!.answer();
+  await vi.advanceTimersByTimeAsync(0);
+  tabs.enterPaneMode();
+  const theirs = structuredClone(stored) as { layout: { wc?: string } };
+  theirs.layout.wc = "g";
+  stored = theirs;
+  peerFrame();
+
+  await vi.advanceTimersByTimeAsync(250);
+
+  expect({ reads, stale: tabs.paneMode.stale, colour: tabs.layout.focusColor }).toEqual({ reads: 1, stale: false, colour: "green" });
+  tabs.cancelPaneMode();
+});
+
 test("another window's layout read in Hybrid Nav while a save waits makes the draft stale, and the save is not sent over it", async () => {
   holdWrites();
   await save();
