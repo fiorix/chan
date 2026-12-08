@@ -9375,6 +9375,66 @@ describe("a session that let its file go, met by a tab whose text a file at the 
   });
 });
 
+describe("a session that let its file go, met by a tab that holds an edit of its own", () => {
+  /// The writer with Z typed over the text a file held, no session yet, and
+  /// the server's session for the path, which let that file go when another
+  /// program deleted it: its answer to an attach is the text it let go, clean
+  /// and with no file time, and then `removed`. The answer waits in the
+  /// socket's queue.
+  async function editMeetsLetGoText() {
+    resetLayout([fileTab({ id: "writer", mode: "source", content: "helloZ", saved: "hello", savedMtimeNs: "1000000000" })]);
+    const authority = new Authority("hello");
+    server = authority;
+    authority.deleted();
+    const session = acquireDocSession(writer())!;
+    const socket = last();
+    const view = mount(writer(), session);
+    await micro();
+    authority.attach(socket);
+    return { authority, session, socket, view, answer: socket.inbound.map(frame => frame.type) };
+  }
+
+  test("the let-go text with no file time, then removed: nothing is pushed before the removed or after it, so the server's session takes no text to write the deleted file with again, and the tab keeps its edit, unsaved and missing its file, with no push in doubt", async () => {
+    const f = await editMeetsLetGoText();
+    // The hello and the snapshot, with the removed still to come.
+    f.socket.deliver(); await micro();
+    f.socket.deliver(); await micro();
+    const judged = { pushes: f.socket.pushes().length, tab: writer().content, saved: writer().saved,
+      token: writer().savedMtimeNs ?? null, missing: writer().fileMissing !== null };
+    await f.socket.drain();
+    // FileEditorTab's effect releases the session of a tab missing its file.
+    if (writer().fileMissing !== null) releaseDocSession("writer", { immediate: true });
+    await vi.advanceTimersByTimeAsync(SETTLE_MS);
+    expect({ answer: f.answer, judged, pushes: f.socket.pushes().length, tab: writer().content, editor: text(f.view),
+      saved: writer().saved, unsaved: isDirty(writer()), missing: writer().fileMissing !== null,
+      pushUnanswered: writer().unresolvedLivePush === true, writes }).toEqual({
+      answer: ["hello", "snapshot", "removed"],
+      judged: { pushes: 0, tab: "helloZ", saved: "hello", token: "1000000000", missing: false },
+      pushes: 0, tab: "helloZ", editor: "helloZ", saved: "hello", unsaved: true, missing: true,
+      pushUnanswered: false, writes: [],
+    });
+  });
+
+  test("the let-go text with no file time, then a snapshot that names the file: the edit is judged against that snapshot and pushed as the tab's own", async () => {
+    const f = await editMeetsLetGoText();
+    f.socket.deliver(); await micro();
+    f.socket.deliver(); await micro();
+    const waiting = f.socket.pushes().length;
+    // The file is back before the removed is said: the session holds it
+    // again and says so with a snapshot to every attachment.
+    f.socket.inbound.length = 0;
+    f.authority.gone = false;
+    f.authority.reloadUnchanged();
+    await f.authority.settle();
+    expect({ waiting, pushes: f.socket.pushes().length, server: f.authority.text.toString(), disk: f.authority.disk,
+      tab: writer().content, unsaved: isDirty(writer()), missing: writer().fileMissing !== null,
+      state: writer().doc?.state }).toEqual({
+      waiting: 0, pushes: 1, server: "helloZ", disk: "helloZ", tab: "helloZ", unsaved: false, missing: false,
+      state: "attached",
+    });
+  });
+});
+
 describe("an unedited CRLF file", () => {
   test("a tab read from a file with CRLF line ends attaches to the session's LF text: it reads saved, sends nothing, and its close asks nothing", async () => {
     resetLayout([fileTab({ id: "writer", mode: "source", content: "a\r\nb", saved: "a\r\nb" })]);

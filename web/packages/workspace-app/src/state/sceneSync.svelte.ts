@@ -1300,12 +1300,16 @@ export class SceneSession {
     // went, which no file and no record holds, and `removed` follows it. A
     // clean drawing's scene is the one its base names, which a file held when
     // the tab named it (Save here's write, a load's or a resolution's
-    // install). So the session takes nothing of that snapshot: the board
-    // keeps its scene and the tab its tokens, and the socket still counts as
-    // having no snapshot, so nothing is replayed to a board and nothing is
-    // pushed. The `removed` that follows marks the tab missing, and a later
+    // install). A board that holds changes of its own would push them after
+    // the replay, and the server writes a file again for a session that takes
+    // a push, which nobody chose over the deletion. So the session takes
+    // nothing of that snapshot: the board keeps its scene and the tab its
+    // tokens, and the socket still counts as having no snapshot, so nothing
+    // is replayed to a board and nothing is pushed, a stroke made meanwhile
+    // included. The `removed` that follows marks the tab missing, where Save
+    // here is the person's choice to write the file again, and a later
     // snapshot is taken as the socket's first.
-    if (!later && holdsNoFile(f) && this.tab.content === this.tab.saved && this.allLocalConfirmed()) return;
+    if (!later && holdsNoFile(f)) return;
     this.shadowElements = new Map();
     for (const el of f.elements) this.foldIntoShadow(el);
     this.shadowAppState = f.appState;

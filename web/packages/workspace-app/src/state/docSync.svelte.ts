@@ -1375,13 +1375,18 @@ export class DocSession {
 
   /// The first attach's judgment: hold the tab's text and ask, adopt the
   /// server's text, attach the tab's text as edits to push, or wait, where a
-  /// clean tab meets a server object that holds no file (`holdsNoFile`). That
-  /// object's text is the one it let go when its file went, which no file and
-  /// no record holds, and its answer goes on to say `removed`. The tab's text
-  /// is the one its base names, which a file held when the tab named it (Save
-  /// here's write, a load's or a resolution's install), so the tab keeps its
-  /// text and saved text and the session attaches nothing; the `removed` that
-  /// follows marks it missing, and a later snapshot is judged afresh.
+  /// tab whose text is not the server's meets a server object that holds no
+  /// file (`holdsNoFile`). That object's text is the one it let go when its
+  /// file went, which no file and no record holds, and its answer goes on to
+  /// say `removed`. A clean tab's text is the one its base names, which a
+  /// file held when the tab named it (Save here's write, a load's or a
+  /// resolution's install). A tab that holds edits of its own on the let-go
+  /// text would push them, and the server writes a file again for a session
+  /// that takes text, which nobody chose over the deletion. So either tab
+  /// keeps its text, saved text and tokens and the session attaches nothing
+  /// and sends nothing; the `removed` that follows marks the tab missing,
+  /// where Save here is the person's choice to write the file again, and a
+  /// later snapshot is judged afresh.
   private rejudgeFirstAttach(discardViewInput = false): "adopt" | "pending" | "hold" | "wait" {
     if (!discardViewInput) {
       try {
@@ -1409,7 +1414,7 @@ export class DocSession {
       if (enteringHold) showFirstAttachConflict(this.tab);
       return "hold";
     }
-    if (buffer === base && buffer !== authority && this.holdsNoFile()) return "wait";
+    if (buffer !== authority && this.holdsNoFile()) return "wait";
     this.firstAttachUnknownPush = false;
     this.savedTextInDoubt = false;
     this.endFirstAttachChoice();

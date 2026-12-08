@@ -1376,6 +1376,37 @@ describe("an authority that holds no file, met at a socket's first snapshot", ()
       .toEqual({ handed: [["theirs"]], state: "attached", token: MTIME, missing: false });
   });
 
+  /// A drawing whose board holds an element no authority has taken, mirrored
+  /// into the tab's buffer and not saved.
+  const EDITED = SCENE_BUFFER.replace('"elements":[]', '"elements":[{"id":"mine"}]');
+  const edited = () => sceneTab({ content: EDITED });
+
+  test("a drawing that holds an element of its own: the board is handed nothing of the scene the session let go and pushes nothing, a stroke made meanwhile is not taken, and the removed that follows leaves the tab missing its file and unsaved, the element still the board's, with no push in doubt", () => {
+    const [tab] = installTabs([edited()]);
+    const { session, sock, binding } = greeted(tab, [elem("mine", 2)]);
+    sock.frame(letGo());
+    const waiting = { handed: handed(binding), pushes: sock.frames("push").length, state: tab.doc?.state,
+      token: tab.savedMtimeNs ?? null, stroke: session.pushScene([elem("stroke")]) };
+    sock.frame({ type: "removed" });
+
+    expect({ waiting, handed: handed(binding), pushes: sock.frames("push").length, missing: tab.fileMissing !== null,
+      unsaved: isDirty(tab), board: binding.pending.map((el) => el.id), pushUnanswered: tab.unresolvedLivePush === true })
+      .toEqual({
+        waiting: { handed: [], pushes: 0, state: "connecting", token: "1000000000", stroke: false },
+        handed: [], pushes: 0, missing: true, unsaved: true, board: ["mine"], pushUnanswered: false,
+      });
+  });
+
+  test("a drawing that holds an element of its own, whose next snapshot on that socket names the file: the board is handed that scene and pushes its element", () => {
+    const [tab] = installTabs([edited()]);
+    const { sock, binding } = greeted(tab, [elem("mine", 2)]);
+    sock.frame(letGo());
+    sock.frame(snap([elem("theirs")]));
+
+    expect({ handed: handed(binding), pushed: sock.frames("push").map((f) => (f.elements as WireElement[]).map((el) => el.id)),
+      state: tab.doc?.state }).toEqual({ handed: [["theirs"]], pushed: [["mine"]], state: "attached" });
+  });
+
   test("a snapshot that names no file time on a socket that had its own: the board is handed it, as it is any later snapshot", () => {
     const [tab] = installTabs([sceneTab()]);
     const { sock, binding } = greeted(tab);
