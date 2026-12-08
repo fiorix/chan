@@ -39,7 +39,7 @@ conflicts=('chan' 'chan-desktop')
 options=(!strip !debug)
 # arch=() admits only x86_64, so makepkg refuses any other $CARCH before the
 # URL is used.
-source=("https://github.com/fiorix/chan/releases/download/v$pkgver/chan-desktop-bin-$pkgver-$pkgrel-$CARCH.tar.zst")
+source=("https://github.com/@GITHUB_REPO@/releases/download/v$pkgver/chan-desktop-bin-$pkgver-$pkgrel-$CARCH.tar.zst")
 sha256sums=('@SHA256_SRC@')
 
 package() {

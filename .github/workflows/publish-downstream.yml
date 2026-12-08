@@ -38,6 +38,11 @@
 #   DOCKERHUB_TOKEN               scoped Docker Hub access token
 # Variable:
 #   DOCKERHUB_NAMESPACE           Docker Hub organization/user namespace
+#
+# CANONICAL marks a run in chan's own repository, where an absent
+# publication secret is an error rather than a fork's no-op. Both
+# hexcroft/chan and fiorix/chan, the same repository under its previous
+# owner, count as canonical.
 
 name: publish-downstream
 
@@ -252,7 +257,7 @@ jobs:
           RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.event.workflow_run.head_branch }}
           POSTED_AT: ${{ needs.copr-chan-trigger.outputs.posted_at }}
           WEBHOOK_PRESENT: ${{ needs.copr-chan-trigger.outputs.webhook_present }}
-          CANONICAL: ${{ github.repository == 'fiorix/chan' }}
+          CANONICAL: ${{ contains(fromJSON('["fiorix/chan","hexcroft/chan"]'), github.repository) }}
         run: packaging/distros/copr/verify-copr-publication.sh
 
   copr-desktop-trigger:
@@ -323,7 +328,7 @@ jobs:
           RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.event.workflow_run.head_branch }}
           POSTED_AT: ${{ needs.copr-desktop-trigger.outputs.posted_at }}
           WEBHOOK_PRESENT: ${{ needs.copr-desktop-trigger.outputs.webhook_present }}
-          CANONICAL: ${{ github.repository == 'fiorix/chan' }}
+          CANONICAL: ${{ contains(fromJSON('["fiorix/chan","hexcroft/chan"]'), github.repository) }}
         run: packaging/distros/copr/verify-copr-publication.sh
 
   # Source-package assembly compiles nothing (the vendored tarball is a
@@ -483,7 +488,7 @@ jobs:
       - name: Report the PPA dry run
         if: ${{ !cancelled() && env.PUBLISH != 'true' }}
         env:
-          CANONICAL: ${{ github.repository == 'fiorix/chan' }}
+          CANONICAL: ${{ contains(fromJSON('["fiorix/chan","hexcroft/chan"]'), github.repository) }}
         run: |
           if [ "${SIGNED:-}" = "1" ]; then
             echo "publish=false; the source packages were built and signed but not uploaded."
@@ -656,7 +661,7 @@ jobs:
       - name: Report the AUR dry run
         if: env.PUBLISH != 'true' || env.PUSHABLE != 'true'
         env:
-          CANONICAL: ${{ github.repository == 'fiorix/chan' }}
+          CANONICAL: ${{ contains(fromJSON('["fiorix/chan","hexcroft/chan"]'), github.repository) }}
         run: packaging/distros/arch/publish-aur.sh report /tmp/generated
 
       - name: Push to the AUR
@@ -807,7 +812,7 @@ jobs:
       - name: Report the AUR dry run
         if: env.PUBLISH != 'true' || env.PUSHABLE != 'true'
         env:
-          CANONICAL: ${{ github.repository == 'fiorix/chan' }}
+          CANONICAL: ${{ contains(fromJSON('["fiorix/chan","hexcroft/chan"]'), github.repository) }}
         run: packaging/distros/arch/publish-aur.sh report /tmp/generated
 
       - name: Publish the release asset
@@ -819,7 +824,7 @@ jobs:
           url="$(sed -n 's/^[[:space:]]*source = //p' /tmp/generated/.SRCINFO)"
           pinned="$(sed -n 's/^[[:space:]]*sha256sums = //p' /tmp/generated/.SRCINFO)"
           asset="$(basename "$url")"
-          if [ "$url" != "https://github.com/fiorix/chan/releases/download/$RELEASE_TAG/$asset" ]; then
+          if [ "$url" != "https://github.com/$GITHUB_REPOSITORY/releases/download/$RELEASE_TAG/$asset" ]; then
             echo "::error::the recipe sources $url, not an asset of $RELEASE_TAG"
             exit 1
           fi
@@ -911,7 +916,7 @@ jobs:
       - name: Verify Cachix publication credential
         env:
           CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
-          CANONICAL: ${{ github.repository == 'fiorix/chan' }}
+          CANONICAL: ${{ contains(fromJSON('["fiorix/chan","hexcroft/chan"]'), github.repository) }}
           PUBLISH: ${{ needs.context.outputs.publish }}
         run: |
           set -euo pipefail
@@ -978,7 +983,7 @@ jobs:
     needs: [context, cachix-build]
     if: >-
       always() &&
-      github.repository == 'fiorix/chan' &&
+      contains(fromJSON('["fiorix/chan","hexcroft/chan"]'), github.repository) &&
       needs.context.result == 'success' &&
       needs.cachix-build.result == 'success' &&
       needs.context.outputs.publish == 'true' &&
@@ -1181,7 +1186,7 @@ jobs:
       - name: Report the Homebrew dry run
         if: env.PUBLISH != 'true' || env.PUSHABLE != 'true'
         env:
-          CANONICAL: ${{ github.repository == 'fiorix/chan' }}
+          CANONICAL: ${{ contains(fromJSON('["fiorix/chan","hexcroft/chan"]'), github.repository) }}
         run: |
           echo "Validated the rendered tap definitions for $RELEASE_TAG and pushed nothing."
           echo "publish=$PUBLISH credential-usable=$PUSHABLE"

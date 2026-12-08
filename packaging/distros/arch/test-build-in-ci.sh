@@ -52,7 +52,7 @@ run_wrapper() {
     local name="$1"
     shift
     rm -f "$work/state/docker."*args
-    env -u CARGO_BUILD_JOBS -u AUR_CARGO_JOBS \
+    env -u CARGO_BUILD_JOBS -u AUR_CARGO_JOBS -u GITHUB_REPOSITORY \
         RELEASE_TAG=v1.2.3 AUR_PKGREL=4 PKGBASE=chan \
         STUB_STATE="$work/state" PATH="$work/docker-bin:$PATH" \
         "$@" "$arch/build-in-ci.sh" arch:test \
@@ -60,7 +60,7 @@ run_wrapper() {
 }
 
 assert_docker_args() {
-    local name="$1" jobs="$2" i
+    local name="$1" jobs="$2" github_repo="${3:-hexcroft/chan}" i
     local -a args expected
     mapfile -t args < "$work/state/docker.args"
     printf '%s\n' "${args[@]}" | grep -Fxq -- "CARGO_BUILD_JOBS=$jobs" || \
@@ -71,6 +71,7 @@ assert_docker_args() {
         -e AUR_LOCAL_SOURCE=
         -e "HOST_UID=$(id -u)" -e "HOST_GID=$(id -g)"
         -e "CARGO_BUILD_JOBS=$jobs"
+        -e "GITHUB_REPOSITORY=$github_repo"
         -v "$repo:/src:ro"
         -v "$repo/target/aur-ci-out:/out"
         arch:test bash /src/packaging/distros/arch/build-in-container.sh)
@@ -85,6 +86,8 @@ run_wrapper default || fail 'default wrapper invocation failed'
 assert_docker_args default 2
 run_wrapper override AUR_CARGO_JOBS=3 || fail 'override wrapper invocation failed'
 assert_docker_args override 3
+run_wrapper repository GITHUB_REPOSITORY=fiorix/chan || fail 'repository wrapper invocation failed'
+assert_docker_args repository 2 fiorix/chan
 
 for invalid in 0 -2 word ''; do
     if run_wrapper invalid "AUR_CARGO_JOBS=$invalid"; then
@@ -95,7 +98,7 @@ for invalid in 0 -2 word ''; do
     assert_contains 'AUR_CARGO_JOBS must be a positive integer' \
         "$work/invalid.log" "AUR_CARGO_JOBS=$invalid refusal"
 done
-echo 'ok wrapper default, override, preserved args, and invalid values'
+echo 'ok wrapper default, override, repository, preserved args, and invalid values'
 
 # The snapshot defaults to six weeks before the checked-out commit.
 git -C "$repo" init -q

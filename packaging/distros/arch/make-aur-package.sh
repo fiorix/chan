@@ -11,6 +11,11 @@
 # AUR_LOCAL_ASSET may name a local copy of it; the recipe still points at the
 # release URL, and the copy is placed beside it, where makepkg uses it instead
 # of downloading. Without it the published asset is hashed.
+#
+# GITHUB_REPOSITORY (owner/name, default hexcroft/chan) names the repository
+# whose archive and release assets the recipe sources. Actions sets it to the
+# repository running the release, so a recipe always points at the releases it
+# was built from.
 
 set -euo pipefail
 
@@ -37,6 +42,11 @@ fi
     echo "error: pkgrel must be a positive integer, got '$pkgrel'" >&2
     exit 1
 }
+github_repo="${GITHUB_REPOSITORY:-hexcroft/chan}"
+[[ "$github_repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || {
+    echo "error: GITHUB_REPOSITORY must be owner/name, got '$github_repo'" >&2
+    exit 1
+}
 command -v makepkg >/dev/null 2>&1 || {
     echo "error: makepkg not found; run through make aur-check or inside Arch" >&2
     exit 1
@@ -50,7 +60,7 @@ mkdir -p "$dest"
 
 if [ "$pkgbase" = chan-desktop-bin ]; then
     asset="$("$here/desktop-bin-asset.sh" name "$version" "$pkgrel")"
-    source_value="https://github.com/fiorix/chan/releases/download/v$version/$asset"
+    source_value="https://github.com/$github_repo/releases/download/v$version/$asset"
     if [ -n "${AUR_LOCAL_ASSET:-}" ]; then
         [ -f "$AUR_LOCAL_ASSET" ] || {
             echo "error: AUR_LOCAL_ASSET does not exist: $AUR_LOCAL_ASSET" >&2
@@ -71,13 +81,14 @@ elif [ -n "${AUR_LOCAL_SOURCE:-}" ]; then
     source_value="$source_name"
     source_sha="$(sha256sum "$dest/$source_name" | awk '{print $1}')"
 else
-    source_value="chan-$version.tar.gz::https://github.com/fiorix/chan/archive/v$version.tar.gz"
-    source_sha="$(curl -fsSL --retry 3 "https://github.com/fiorix/chan/archive/v$version.tar.gz" | sha256sum | awk '{print $1}')"
+    source_value="chan-$version.tar.gz::https://github.com/$github_repo/archive/v$version.tar.gz"
+    source_sha="$(curl -fsSL --retry 3 "https://github.com/$github_repo/archive/v$version.tar.gz" | sha256sum | awk '{print $1}')"
 fi
 
 sed -e "s|@PKGVER@|$version|g" \
     -e "s|@PKGREL@|$pkgrel|g" \
     -e "s|@SOURCE@|$source_value|g" \
+    -e "s|@GITHUB_REPO@|$github_repo|g" \
     -e "s|@SHA256_SRC@|$source_sha|g" \
     "$tpl" > "$dest/PKGBUILD"
 

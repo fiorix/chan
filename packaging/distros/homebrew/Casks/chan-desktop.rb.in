@@ -6,7 +6,7 @@ cask "chan-desktop" do
   version "@PKGVER@"
   sha256 "@SHA256_DMG@"
 
-  url "https://github.com/fiorix/chan/releases/download/v#{version}/Chan_#{version}.dmg"
+  url "https://github.com/@GITHUB_REPO@/releases/download/v#{version}/Chan_#{version}.dmg"
   name "Chan"
   desc "Supercharged terminal emulator, desktop app"
   homepage "https://chan.app/"

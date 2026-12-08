@@ -1423,7 +1423,7 @@ jobs:
         run: |
           set -e
           npm run build
-          node scripts/collect-release-assets.mjs --tag "$TAG" --latest-count 5 --out /var/tmp/chan-release-assets.json
+          node scripts/collect-release-assets.mjs --repo "$GITHUB_REPOSITORY" --tag "$TAG" --latest-count 5 --out /var/tmp/chan-release-assets.json
           node scripts/generate-release-metadata.mjs --manifest /var/tmp/chan-release-assets.json --out dist/dl
           find dist/dl -type f | sort
 

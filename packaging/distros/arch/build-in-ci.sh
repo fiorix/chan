@@ -6,7 +6,8 @@
 # Usage: build-in-ci.sh <image>
 #
 # Reads RELEASE_TAG (GA vX.Y.Z), AUR_PKGREL, PKGBASE, and optionally
-# AUR_LOCAL_SOURCE and AUR_CARGO_JOBS from the environment. The source must
+# AUR_LOCAL_SOURCE, AUR_CARGO_JOBS and GITHUB_REPOSITORY from the environment;
+# the last names the repository the recipe sources (default hexcroft/chan). The source must
 # live under the repo so its read-only /src bind reaches the current commit.
 #
 # PKGBASE=chan-desktop-bin runs two containers. The first builds chan-desktop
@@ -31,6 +32,7 @@ pkgbase="${PKGBASE:?PKGBASE must be set}"
 cargo_jobs="${AUR_CARGO_JOBS-2}"
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 local_source="${AUR_LOCAL_SOURCE:-}"
+github_repo="${GITHUB_REPOSITORY:-hexcroft/chan}"
 
 case "$pkgbase" in
     chan|chan-desktop|chan-desktop-bin) ;;
@@ -80,6 +82,7 @@ run_container() {
         -e AUR_LOCAL_SOURCE="$guest_source" \
         -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
         -e CARGO_BUILD_JOBS="$cargo_jobs" \
+        -e GITHUB_REPOSITORY="$github_repo" \
         "$@" \
         -v "$repo:/src:ro" \
         -v "$out:/out" \

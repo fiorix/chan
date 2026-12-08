@@ -12,6 +12,10 @@
 # GitHub Release asset. ruby is required because this script always
 # syntax-checks what it renders. Asset names must match
 # web/packages/marketing/scripts/release-assets.mjs.
+#
+# GITHUB_REPOSITORY (owner/name, default hexcroft/chan) names the repository
+# whose release assets the definitions download. Actions sets it to the
+# repository running the release.
 
 set -euo pipefail
 
@@ -54,9 +58,14 @@ command -v ruby >/dev/null 2>&1 || {
     exit 1
 }
 [ -f "$tpl" ] || { echo "error: no template at $tpl" >&2; exit 1; }
+github_repo="${GITHUB_REPOSITORY:-hexcroft/chan}"
+[[ "$github_repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || {
+    echo "error: GITHUB_REPOSITORY must be owner/name, got '$github_repo'" >&2
+    exit 1
+}
 
 asset="${asset_pattern//@PKGVER@/$version}"
-url="https://github.com/fiorix/chan/releases/download/v$version/$asset"
+url="https://github.com/$github_repo/releases/download/v$version/$asset"
 if [ -n "${HOMEBREW_LOCAL_ASSET:-}" ]; then
     [ -f "$HOMEBREW_LOCAL_ASSET" ] || {
         echo "error: HOMEBREW_LOCAL_ASSET does not exist: $HOMEBREW_LOCAL_ASSET" >&2
@@ -70,6 +79,7 @@ fi
 dest="$outdir/$relpath"
 mkdir -p "$(dirname "$dest")"
 sed -e "s|@PKGVER@|$version|g" \
+    -e "s|@GITHUB_REPO@|$github_repo|g" \
     -e "s|$sha_placeholder|$sha|g" \
     "$tpl" > "$dest"
 

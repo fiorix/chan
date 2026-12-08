@@ -10,8 +10,9 @@ import {
   updaterAssets,
 } from "./release-assets.mjs";
 import { versionFromTag } from "./release-version.mjs";
+import { releaseRepo } from "./repo.mjs";
 
-const repo = "fiorix/chan";
+const repo = releaseRepo();
 const apiBase = `https://api.github.com/repos/${repo}`;
 const githubToken = readGithubToken();
 
@@ -137,7 +138,9 @@ assets. VERSION and SHA256SUMS are checked when present, but /dl metadata is
 the release source of truth. --release-json reads the release object from a
 file instead of the API and checks only the required-name manifest offline
 (the VERSION/SHA256SUMS/signature byte checks are skipped); pair it with
---skip-asset-url-heads to make no network calls.
+--skip-asset-url-heads to make no network calls. The release is read from
+GITHUB_REPOSITORY (set by GitHub Actions), else from the repository named in
+scripts/repo.mjs.
 `);
 }
 

@@ -18,8 +18,7 @@ import {
   validateReleaseTag,
   versionFromTag,
 } from "./release-version.mjs";
-
-const defaultRepo = "fiorix/chan";
+import { releaseRepo } from "./repo.mjs";
 
 // The asset name lists (CLI, desktop, gateway .debs, Windows, updater) are
 // single-sourced in release-assets.mjs and must stay in sync with the download
@@ -60,7 +59,7 @@ function parseArgs(args) {
     latestCount: 0,
     out: "",
     releaseJson: "",
-    repo: defaultRepo,
+    repo: releaseRepo(),
     tag: "",
   };
   for (let i = 0; i < args.length; i += 1) {
@@ -105,12 +104,14 @@ function parseArgs(args) {
 }
 
 function printHelp() {
-  console.log(`usage: node scripts/collect-release-assets.mjs --out release-assets.json [--tag vX.Y.Z[-rcN]] [--latest-count N]
+  console.log(`usage: node scripts/collect-release-assets.mjs --out release-assets.json [--tag vX.Y.Z[-rcN]] [--latest-count N] [--repo OWNER/NAME]
 
 Collects uploaded GitHub Release assets into the manifest consumed by
 generate-release-metadata.mjs. The script downloads asset bytes to compute
 SHA256 values (unless the GitHub API already reports a "sha256:<hex>" digest
 for the asset) and reads updater signature assets for signed platform entries.
+The releases are read from --repo, else from GITHUB_REPOSITORY (set by
+GitHub Actions), else from the repository named in scripts/repo.mjs.
 
 With --latest-count N the output is an array of manifests, newest first: the
 requested tag (or the latest GA release) plus its GA predecessors, so /dl
