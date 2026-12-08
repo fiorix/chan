@@ -2116,10 +2116,21 @@ const mirror = (f: Board, buffer: string) => {
   f.session.bufferMirrored();
 };
 
+/// A read of `tab`'s path while its session holds a conflict with the disk:
+/// the session's scene and version, and the disk's file time the conflict
+/// holds.
+function conflictRead(tab: FileTab) {
+  return vi.spyOn(api, "read").mockResolvedValue({ path: tab.path, content: tab.content, mtime: 1, mtime_ns: "100",
+    authority_version: 1, disk_conflicted: true, conflict_disk_mtime_ns: "150", writable: true });
+}
+
 /// A resolution chosen on `tab` and answered yes, its request out: Reload
 /// from disk, or Overwrite disk.
 async function resolutionChosen(tab: FileTab, action: "reload" | "overwrite") {
   const held = heldResolve();
+  // Scene frames name no disk time for a conflict, so Overwrite disk reads
+  // the path first, which names the one the server's conflict holds.
+  if (action === "overwrite") conflictRead(tab);
   const done = action === "reload" ? forceReloadFromDisk(tab.id) : overwriteDiskConflict(tab.id);
   await vi.waitFor(() => expect(confirmState.open).toBe(true));
   resolveConfirm(true);

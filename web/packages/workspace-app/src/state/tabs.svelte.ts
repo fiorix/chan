@@ -7635,19 +7635,17 @@ async function readToAskAgain(path: string): Promise<FileResponse | null> {
 
 /// The disk side an Overwrite of the tab `tabId`'s conflict decides over
 /// where none is known (no frame, read or refusal named one): a read of
-/// `path` now, so the Overwrite never names none, which the server would
-/// take over any write of the file since. Undefined where the read names
-/// none either (a server of the previous release), null for a conflict over
-/// a file that is gone. "stop" where the read fails, the conflict is over or
-/// a move took the tab, each said on the status line where it is the tab's.
-async function readConflictSide(tabId: string, path: string, verb: string): Promise<string | null | undefined | "stop"> {
+/// `path` now, so the Overwrite names the disk time the server's conflict
+/// holds and not none, which the server would take over any write of the
+/// file since. Undefined where the read names none: the session has not met
+/// the file the refusal did yet, or a server of the previous release names
+/// none, and the Overwrite goes as before, for the server to judge. Null for
+/// a conflict over a file that is gone. "stop" where the read fails, which
+/// the status line says, or a move took the tab meanwhile.
+async function readConflictSide(tabId: string, path: string): Promise<string | null | undefined | "stop"> {
   const read = await readToAskAgain(path);
   if (read === null || liveFileTabById(tabId)?.path !== path) return "stop";
-  if (read.disk_conflicted !== true) {
-    notify(`${verb} was not applied: the conflict of ${path} with the disk is over, and nothing was written.`);
-    return "stop";
-  }
-  return read.conflict_disk_mtime_ns;
+  return read.disk_conflicted === true ? read.conflict_disk_mtime_ns : undefined;
 }
 
 /// What the conflict dialog showed of the session when the person answered:
@@ -7725,7 +7723,7 @@ export async function overwriteConflictedTab(): Promise<void> {
       // is the session's.
       let disk = asked.diskMtimeNs !== undefined ? asked.diskMtimeNs : conflictDiskOf(found.tab);
       if (disk === undefined) {
-        const read = await readConflictSide(tabId, path, "Overwrite");
+        const read = await readConflictSide(tabId, path);
         if (read === "stop") return;
         disk = read;
       }
@@ -11585,7 +11583,7 @@ async function askOverwriteDisk(tabId: string, message: string, readDisk?: strin
     // conflict's time on the server and sends no frame.
     let disk = readDisk !== undefined ? readDisk : conflictDiskOf(asked);
     if (disk === undefined) {
-      const read = await readConflictSide(tabId, path, "Overwrite disk");
+      const read = await readConflictSide(tabId, path);
       if (read === "stop") return;
       disk = read;
     }

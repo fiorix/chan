@@ -1791,9 +1791,9 @@ describe("a write a session that holds no file time judges by its version, over 
       content: t.content, unsaved: isDirty(t) } }).toEqual({
       refused: REFUSED,
       asked: { open: true, tab: TAB, current: null, version: 3, epoch: "object-1", disk: false, content: TYPED, unsaved: true,
-        requests: ["resolve overwrite", "read"] },
+        requests: ["read", "resolve overwrite", "read"] },
       met: { open: true, tab: TAB, current: "300", version: 3, epoch: "object-1", disk: true, requests: ["write"] },
-      resolved: { ...CLOSED, requests: ["resolve overwrite"], file: "server", conflicted: false, content: TYPED,
+      resolved: { ...CLOSED, requests: ["read", "resolve overwrite"], file: "server", conflicted: false, content: TYPED,
         unsaved: true },
     });
   });
@@ -1866,7 +1866,7 @@ describe("a save of a tab that read the text of a session that holds no file tim
     expect({ refused, again, resolved, landed: { asked: prompt(), ...held() }, puts, versions, epochs }).toEqual({
       refused: KEPT,
       again: KEPT,
-      resolved: { ...KEPT, asked: CLOSED, requests: ["resolve overwrite"], file: "server" },
+      resolved: { ...KEPT, asked: CLOSED, requests: ["read", "resolve overwrite"], file: "server" },
       landed: {
         asked: CLOSED,
         tab: { content: TYPED, saved: TYPED, token: "302", version: 4, unsaved: false },
@@ -1911,9 +1911,9 @@ describe("a save of a tab that read the text of a session that holds no file tim
     };
     expect({ refused, asked, again, resolved, saved: { asked: prompt(), ...held() }, puts, versions, epochs }).toEqual({
       refused: KEPT,
-      asked: { ...KEPT, asked: { ...ASKED, current: null, disk: false }, requests: ["resolve overwrite", "read"] },
+      asked: { ...KEPT, asked: { ...ASKED, current: null, disk: false }, requests: ["read", "resolve overwrite", "read"] },
       again: { ...KEPT, requests: ["write"] },
-      resolved: { ...TAKEN, requests: ["resolve overwrite"] },
+      resolved: { ...TAKEN, requests: ["read", "resolve overwrite"] },
       saved: TAKEN,
       puts: [
         { token: null, base: sha256("server"), ifAbsent: null, body: "server" },

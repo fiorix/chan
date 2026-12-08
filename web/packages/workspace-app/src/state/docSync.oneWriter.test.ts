@@ -4227,7 +4227,7 @@ describe("a push on the wire when its session is released", () => {
     await takenAgain(f);
     const judged = { choice: f.session.firstAttachChoicePending(), fenced: f.session.isHoldingDiscardedBatch(),
       push: writer().unresolvedLivePush === true };
-    await overwriteOverObserver(f);
+    expect(f.session.chooseFirstAttach("overwrite")).toBe(true);
     await f.authority.settle();
     expect({ judged, pushes: f.socket.pushes().length, editor: text(f.view), server: f.authority.text.toString() }).toEqual({
       judged: { choice: true, fenced: false, push: false }, pushes: 1, editor: "hello!Y", server: "hello!Y",

@@ -6,6 +6,7 @@ import { EditorView } from "@codemirror/view";
 import { getSyncedVersion } from "@codemirror/collab";
 import { history, undo, redo } from "@codemirror/commands";
 import { api } from "../api/client";
+import { confirmState, resolveConfirm } from "./confirm.svelte";
 import { setSocketFactory } from "../api/transport";
 import { fileTab, readTab, resetLayout } from "../__tests__/tabs";
 import {
@@ -322,6 +323,14 @@ describe("snapshots from a restarted authority", () => {
   });
 });
 
+/// Overwrite server text takes out a line the observer, a second tab of the
+/// file in this page, shows: the question that asks first is answered yes.
+async function yesOverObserver(): Promise<void> {
+  expect({ asked: confirmState.open, title: confirmState.title }).toEqual({ asked: true, title: "Overwrite server text?" });
+  resolveConfirm(true);
+  await micro();
+}
+
 describe("equal-version snapshots", () => {
   test.each([false, true].flatMap(destroyed => [0, 2].flatMap(version =>
     ["local", "sent-tail", "sent-no-tail", "base", "divergent"].map(row => ({ destroyed, version, row })),
@@ -339,6 +348,8 @@ describe("equal-version snapshots", () => {
       expect([text(f.observer), f.authority.text.toString(), f.authority.disk]).toEqual([document, document, document]);
       if (!destroyed) {
         expect(f.session.chooseFirstAttach("overwrite")).toBe(true);
+        await micro();
+        await yesOverObserver();
         await f.authority.settle();
         converged(f, local);
       }
@@ -1111,6 +1122,7 @@ describe("settlement recovery", () => {
     expect(f.authority.text.toString()).toBe("Phello");
     await overwriteConflictedTab();
     await micro();
+    await yesOverObserver();
     await f.authority.settle();
     const tab = readTab(f.tab.id)!;
     const after = { choice: f.session.firstAttachChoicePending(), dialog: conflictDialog.open, pushes: replacement.pushes().length, ...documents(f) };
@@ -1635,6 +1647,7 @@ describe("document refusal and choice settlement", () => {
     }
     const moved = { saveError: readTab(f.tab.id)!.saveError, dialog: conflictDialog.open, choice: f.session.firstAttachChoicePending() };
     await overwriteConflictedTab(); await micro();
+    await yesOverObserver();
     await f.authority.settle();
     expect({ waiting, moved, ...settlementState(f) }).toEqual({ waiting: { saveError: WAIT, dialog: true }, moved: { saveError: CHOICE, dialog: true, choice: true }, ...cleanSettlement("helloAB") });
   });

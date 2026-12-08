@@ -175,13 +175,14 @@ describe("forceReloadFromDisk", () => {
 
 describe("overwriteDiskConflict", () => {
   test("a conflicted tab overwrites server-side after the destructive prompt", async () => {
-    const tab = fileTab({ diskConflicted: true });
+    // A read named the disk side the conflict holds, which the request names.
+    const tab = fileTab({ diskConflicted: true, diskConflictMtimeNs: "200" });
     resetLayout([tab]);
     const done = overwriteDiskConflict(tab.id);
     await Promise.resolve();
     resolveConfirm(true);
     await done;
-    expect(resolveSpy).toHaveBeenCalledWith("notes/a.md", "overwrite", { version: null, epoch: null });
+    expect(resolveSpy).toHaveBeenCalledWith("notes/a.md", "overwrite", { version: null, epoch: null, diskMtimeNs: "200" });
     expect(readTab(tab.id)?.diskConflicted).toBe(false);
   });
 

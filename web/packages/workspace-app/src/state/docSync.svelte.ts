@@ -454,15 +454,18 @@ function lineChange(from: string, to: string): ChangeSet {
 }
 
 /// The lines `lineChange(from, to)` takes out of `from`: each line of a run
-/// it replaces that the run's replacement does not hold. Blank lines are
-/// left out, since every text holds them.
+/// it replaces whose text no line of the run's replacement holds, whole or
+/// as part of a longer line (a line the tab's text only adds to is kept).
+/// Blank lines are left out, since every text holds them.
 function linesTakenOut(from: string, to: string): string[] {
   const a = from.split("\n");
   const b = to.split("\n");
   const out: string[] = [];
   for (const run of changedLineRuns(a, b)) {
-    const kept = new Set(b.slice(run.fromB, run.toB));
-    for (const line of a.slice(run.fromA, run.toA)) if (line.trim() !== "" && !kept.has(line)) out.push(line);
+    const replacement = b.slice(run.fromB, run.toB);
+    for (const line of a.slice(run.fromA, run.toA)) {
+      if (line.trim() !== "" && !replacement.some((kept) => kept.includes(line))) out.push(line);
+    }
   }
   return out;
 }

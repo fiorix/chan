@@ -19,6 +19,7 @@ import { ChangeSet, EditorState, Text } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
 import { history } from "@codemirror/commands";
 import { api } from "../api/client";
+import { confirmState, resolveConfirm } from "./confirm.svelte";
 import { setSocketFactory } from "../api/transport";
 import { fileTab, readTab, resetLayout } from "../__tests__/tabs";
 import {
@@ -797,6 +798,14 @@ describe("a socket counts as up when the server has answered the attach", () => 
   });
 });
 
+/// Overwrite server text takes out a line the observer, a second tab of the
+/// file in this page, shows: the question that asks first is answered yes.
+async function yesOverObserver(): Promise<void> {
+  expect({ asked: confirmState.open, title: confirmState.title }).toEqual({ asked: true, title: "Overwrite server text?" });
+  resolveConfirm(true);
+  await micro();
+}
+
 describe("another object at a number the page holds", () => {
   test("a clean tab at its own version gets a snapshot and takes the other text", async () => {
     const f = await setup();
@@ -834,6 +843,7 @@ describe("another object at a number the page holds", () => {
       expect([text(f.observer), f.authority.text.toString()]).toEqual(["peer", "peer"]);
       // The choice is taken at once: there is no version of this object to wait for.
       await overwriteConflictedTab(); await micro();
+      await yesOverObserver();
       await f.authority.settle();
       converged(f, local);
       expect({ dialog: conflictDialog.open, choice: f.session.firstAttachChoicePending(), saveError: writer().saveError ?? null })
@@ -1568,6 +1578,7 @@ describe("waits on a version of one object say what ends them", () => {
     await replacement.drain(); await f.observerSocket.drain();
     expect(writer().saveError).toBe(DOC_SAVE_SENTENCES.choosing);
     await overwriteConflictedTab(); await micro();
+    await yesOverObserver();
     await f.authority.settle();
     converged(f, "helloAB");
   });

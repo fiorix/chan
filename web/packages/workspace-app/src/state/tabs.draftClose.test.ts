@@ -755,8 +755,10 @@ describe("the reopen of a draft whose path was deleted mints a new draft", () =>
   });
 
   test.each([
-    { route: "its tab", op: { kind: "close_tab", pane_id: PANE_ID, tab_id: "draft-missing" } },
-    { route: "its pane", op: { kind: "close_pane", pane_id: PANE_ID } },
+    // A gone draft's tab may hold the only copy of its text: an unforced
+    // close from the CLI is refused for it, so the scripted close is forced.
+    { route: "its tab", op: { kind: "close_tab", pane_id: PANE_ID, tab_id: "draft-missing", force: true } },
+    { route: "its pane", op: { kind: "close_pane", pane_id: PANE_ID, force: true } },
   ])("as does a draft whose file was already found missing, after a scripted close of $route", async ({ op }) => {
     resetLayout(
       [

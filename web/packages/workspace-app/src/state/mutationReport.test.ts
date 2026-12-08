@@ -387,7 +387,9 @@ describe("each caller of a mutation with no answer", () => {
   });
 
   test("an overwrite from the conflict dialog reads nothing", async () => {
-    resetLayout([fileTab({ id: "conflicted", path: "notes/a.md", diskConflicted: true, loading: false })]);
+    // A read named the disk side the conflict holds, so nothing is read before
+    // the Overwrite either.
+    resetLayout([fileTab({ id: "conflicted", path: "notes/a.md", diskConflicted: true, diskConflictMtimeNs: "100", loading: false })]);
     vi.spyOn(api, "resolveSessionConflict").mockRejectedValue(uncertain("POST", "/api/session-conflicts/resolve"));
     const read = vi.spyOn(api, "read");
     Object.assign(conflictDialog, { open: true, kind: "classic", tabId: "conflicted", diskConflicted: true });
@@ -399,7 +401,9 @@ describe("each caller of a mutation with no answer", () => {
   });
 
   test("overwriting disk with the server live document reads nothing", async () => {
-    resetLayout([fileTab({ id: "conflicted", path: "notes/a.md", diskConflicted: true, loading: false })]);
+    // A read named the disk side the conflict holds, so nothing is read before
+    // the Overwrite either.
+    resetLayout([fileTab({ id: "conflicted", path: "notes/a.md", diskConflicted: true, diskConflictMtimeNs: "100", loading: false })]);
     vi.spyOn(api, "resolveSessionConflict").mockRejectedValue(uncertain("POST", "/api/session-conflicts/resolve"));
     const read = vi.spyOn(api, "read");
     const done = overwriteDiskConflict("conflicted");
