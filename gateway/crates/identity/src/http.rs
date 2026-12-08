@@ -365,9 +365,26 @@ pub fn routers(
         .fallback(static_files::handler)
         .with_state(state)
         .layer(session_layer)
-        .layer(TraceLayer::new_for_http());
+        .layer(TraceLayer::new_for_http().make_span_with(public_request_span));
 
     (public, internal)
+}
+
+/// The span the public router's trace layer opens per request: DEBUG with
+/// the method, URI and version, as tower-http's default is, except that an
+/// OAuth callback records its path alone. Its query carries the
+/// authorization code and the state.
+fn public_request_span(request: &axum::http::Request<axum::body::Body>) -> tracing::Span {
+    let uri = request.uri();
+    let path = uri.path();
+    let is_callback = path.starts_with("/auth/") && path.ends_with("/callback");
+    let shown: &dyn std::fmt::Display = if is_callback { &path } else { uri };
+    tracing::debug_span!(
+        "request",
+        method = %request.method(),
+        uri = %shown,
+        version = ?request.version(),
+    )
 }
 
 async fn healthz() -> &'static str {
@@ -3360,6 +3377,81 @@ pub(crate) fn user_agent(headers: &HeaderMap) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The request spans the public router opens for `uris`, as a DEBUG
+    /// subscriber prints them when they open.
+    async fn request_spans(uris: &[&str]) -> String {
+        use std::io::Write;
+        use std::sync::Mutex;
+        use tower::ServiceExt;
+        use tracing::instrument::WithSubscriber;
+
+        #[derive(Clone, Default)]
+        struct Capture(Arc<Mutex<Vec<u8>>>);
+        impl Write for Capture {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://unused:unused@localhost/unused")
+            .unwrap();
+        pool.close().await;
+        let (public, _internal) = routers(
+            Arc::new(crate::config::test_config("https://proxy.chan.app")),
+            PostgresStore::new(pool.clone()),
+            ApiTokenService::new(pool),
+            TokenThrottle::new(),
+        );
+        let capture = Capture::default();
+        let writer = capture.clone();
+        let dispatch = tracing::Dispatch::new(
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::DEBUG)
+                .with_span_events(tracing_subscriber::fmt::format::FmtSpan::NEW)
+                .without_time()
+                .with_ansi(false)
+                .with_writer(move || writer.clone())
+                .finish(),
+        );
+        for uri in uris {
+            let request = axum::http::Request::get(*uri)
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let _ = public
+                .clone()
+                .oneshot(request)
+                .with_subscriber(dispatch.clone())
+                .await;
+        }
+        let bytes = capture.0.lock().unwrap().clone();
+        String::from_utf8(bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_callback_request_span_keeps_the_code_and_state_out() {
+        let spans = request_spans(&[
+            "/auth/github/callback?code=CODE-SENTINEL&state=STATE-SENTINEL",
+            "/auth/oidc/callback?code=CODE-SENTINEL&state=STATE-SENTINEL",
+            "/healthz?probe=QUERY-SENTINEL",
+        ])
+        .await;
+        assert!(spans.contains("uri=/auth/github/callback "), "{spans}");
+        assert!(spans.contains("uri=/auth/oidc/callback "), "{spans}");
+        assert!(!spans.contains("CODE-SENTINEL"), "{spans}");
+        assert!(!spans.contains("STATE-SENTINEL"), "{spans}");
+        // Other requests keep their query in the span, so the capture can
+        // see one.
+        assert!(
+            spans.contains("uri=/healthz?probe=QUERY-SENTINEL"),
+            "{spans}"
+        );
+    }
 
     #[test]
     fn token_expiry_checks_duration_and_instant_bounds() {
