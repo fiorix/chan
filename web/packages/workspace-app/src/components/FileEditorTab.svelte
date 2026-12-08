@@ -495,14 +495,15 @@
     // the saved text already holds, so a stale entry can't outlive the
     // edit. Another load's entry that differs from the saved text stays:
     // it is that window's live work or a recovery copy still on offer.
-    // A tab whose draft is gone holds the only copy of the text it holds,
-    // read saved or not, and a tab whose file went may, so its copy is
-    // persisted as a dirty editor's is.
+    // Text that may be its only copy is persisted as a dirty editor's is,
+    // read saved or not (`holdsOnlyCopyText`): a gone draft's, a missing
+    // file's, and a file's a check has not answered for, from the moment the
+    // check is asked, since a page reload while it waits would otherwise
+    // lose it where the file went.
     const content = tab.content;
     const saved = tab.saved;
     if (saved === undefined || tab.loading) return;
-    const dirty = isDirty(tab) || tab.doc?.firstAttachChoice === true || holdsGoneDraftText(tab) ||
-      holdsMissingFileText(tab);
+    const dirty = holdsOnlyCopyText(tab) || tab.doc?.firstAttachChoice === true;
     setBufferOwnerContent(tab.path, bufferOwner, dirty ? content : null);
     if (!dirty) {
       cancelPendingBufferWrite(tab.path, bufferOwner);

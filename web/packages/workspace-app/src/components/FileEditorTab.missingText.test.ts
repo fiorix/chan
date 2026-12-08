@@ -25,10 +25,14 @@ import { confirmState, resolveConfirm } from "../state/confirm.svelte";
 import { flushPendingBufferWrites, readEditorBuffer, SESSION_ID } from "../state/editorBuffer";
 import { dismissStatus, refreshWorkspace } from "../state/store.svelte";
 import {
+  cancelMissingFileCheck,
   closeTab,
   closeTabsInPane,
+  holdsOnlyCopyText,
+  isDocAttached,
   layout,
   markTabFileMissing,
+  scheduleMissingFileCheck,
   type FileTab,
   type LeafNode,
 } from "../state/tabs.svelte";
@@ -271,6 +275,49 @@ describe("the recovery record of a tab whose file went", () => {
     await host(goneTab(""));
 
     expect(stored(GONE)).toBeNull();
+  });
+});
+
+// The watcher's word that a file was removed is checked by a read of the
+// path, or, for a tab a live session holds, waits for that session's word.
+// Until either answers, the file may be gone: the tab may hold the only copy
+// of its text, saved or not (`holdsUncheckedFileText`). A page reload then
+// must not lose it, so the tab's recovery record is kept from the moment the
+// check is asked, as a missing file's is, and through a read that says
+// nothing of the file and the wait before it is asked again. The watcher's
+// word that the file is back answers the check, and the record of a tab that
+// reads saved goes.
+describe("the recovery record of a tab whose file a check has not answered for", () => {
+  test.each([
+    ["held by its live session", true],
+    ["with no live session", false],
+  ] as const)("%s: is written as the check is asked, kept while it has no answer, and let go once the file is back", async (_what, live) => {
+    if (!live) localStorage.setItem("chan.docsync", "0");
+    const { tabs } = await host(fileTab({ id: "checked-tab", path: OTHER, content: "# Other\n", saved: "# Other\n", savedMtime: 100 }));
+    const tab = tabs[0]!;
+    vi.spyOn(api, "readStream").mockRejectedValue(new TypeError("Failed to fetch"));
+    // The mount settles first, so the check's start is all that changes.
+    await new Promise((r) => setTimeout(r, 700));
+    await settle(2);
+    const before = { record: stored(OTHER), session: isDocAttached(tab) };
+
+    scheduleMissingFileCheck(tab.id, OTHER);
+    await settle(2);
+    const asked = stored(OTHER);
+    // Past the check's debounce: a read that fails says nothing of the file,
+    // and the check waits to ask again.
+    await new Promise((r) => setTimeout(r, 300));
+    await settle(2);
+    const unanswered = { record: stored(OTHER), onlyCopy: holdsOnlyCopyText(tab), loading: tab.loading, content: tab.content };
+    cancelMissingFileCheck(tab.id);
+    await settle(2);
+
+    expect({ before, asked, unanswered, answered: stored(OTHER) }).toEqual({
+      before: { record: null, session: live },
+      asked: "# Other\n",
+      unanswered: { record: "# Other\n", onlyCopy: true, loading: false, content: "# Other\n" },
+      answered: null,
+    });
   });
 });
 

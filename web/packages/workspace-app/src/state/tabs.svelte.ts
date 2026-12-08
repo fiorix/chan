@@ -5,6 +5,7 @@
 // nested arbitrarily.
 
 import { flushSync, untrack } from "svelte";
+import { SvelteMap, SvelteSet } from "svelte/reactivity";
 import { privacy } from "@chan/web-shared/privacy";
 import { programSummary, programVisual, type ProgramStatus } from "./programStatus";
 import type { TmuxConsent } from "./tmuxConsent";
@@ -10966,8 +10967,10 @@ const FILE_CHECK_RETRY_MAX_MS = 30_000;
 /// of the file and the wait before it is asked again (`fileCheckRetries`),
 /// until a read answers, the watcher says the file is back, or the tab left
 /// the path (`fileCheckAnswered`). The file may be gone meanwhile, so the
-/// tab may hold the only copy of its text (`holdsUncheckedFileText`).
-const fileChecksUnanswered = new Set<string>();
+/// tab may hold the only copy of its text (`holdsUncheckedFileText`). It is
+/// reactive, as `removalsHeard` is: a tab's host keeps its recovery record
+/// while that holds, from the moment the check is asked.
+const fileChecksUnanswered = new SvelteSet<string>();
 
 function askFileCheckAgain(tabId: string, check: () => void): void {
   fileChecksUnanswered.add(tabId);
@@ -10994,7 +10997,7 @@ function fileCheckAnswered(tabId: string): void {
 /// can hear it, so the check waits. It is not dropped: a session that ends
 /// or loses its channel with no word of the file leaves nobody else to say
 /// the file is gone, and the tab would read saved over no file.
-const removalsHeard = new Map<string, string>();
+const removalsHeard = new SvelteMap<string, string>();
 
 /// A tab's session changed state with a removal heard for the tab. One the
 /// server has answered since speaks for the path (its `removed`, its disk

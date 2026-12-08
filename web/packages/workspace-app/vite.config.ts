@@ -24,6 +24,10 @@ import { defineConfig } from "vitest/config";
 // svelte's exports map does not expose ./src, so reach it via the package dir.
 const require = createRequire(import.meta.url);
 const svelteClient = join(dirname(require.resolve("svelte/package.json")), "src/index-client.js");
+// The same for its reactive collections, whose entry without the browser
+// condition is the server's plain Set and Map: tests reading one from an
+// effect would see none of its changes.
+const svelteReactivityClient = join(dirname(require.resolve("svelte/package.json")), "src/reactivity/index-client.js");
 // xterm.js ships its TypeScript source, whose modules import each other as
 // `common/...` and `vs/...`. The keyboard parity tests load its key evaluator
 // and its parser from there to compare chan's ports with the originals
@@ -267,6 +271,7 @@ export default defineConfig({
     setupFiles: ["./vitest.setup.ts"],
     alias: [
       { find: /^svelte$/, replacement: svelteClient },
+      { find: /^svelte\/reactivity$/, replacement: svelteReactivityClient },
       { find: /^(common|vs)\/(.*)$/, replacement: `${xtermSrc}/$1/$2` },
     ],
     testTimeout: 30_000,
