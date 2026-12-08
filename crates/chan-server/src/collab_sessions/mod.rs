@@ -166,6 +166,27 @@ pub(crate) struct SessionConflict {
     pub(crate) pending: Option<ConflictObservation>,
 }
 
+impl SessionConflict {
+    /// The name of the disk side this conflict holds, which every answer
+    /// that names the side's time names beside it and an overwrite names
+    /// back: 16 hexadecimal digits of a hash of the hash the conflict holds
+    /// of the side's bytes (`disk_version`) and of its time. It moves
+    /// whenever the bytes or the time do, so an overwrite that names the
+    /// side its page was shown names the bytes the page was shown, which a
+    /// time alone does not once another program kept the file's time over
+    /// other bytes. It is derived from the side each time it is named,
+    /// never kept, so no path that changes the side can leave it behind.
+    pub(crate) fn disk_side(&self) -> String {
+        let time = self
+            .disk_mtime_ns
+            .map_or_else(|| "gone".to_string(), |ns| ns.to_string());
+        format!(
+            "{:016x}",
+            content_hash(&format!("{:016x}:{time}", self.disk_version))
+        )
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct ConflictObservation {
     pub(crate) hash: u64,
@@ -441,9 +462,11 @@ pub(crate) enum Resolution {
 /// A resolution takes its side only while the session holds that version of
 /// that object, so it never discards or writes over text that reached the
 /// session after the choice. An overwrite also takes it only while the file
-/// is the disk side its conflict holds, by time and content, and is at the
-/// time the request names, so it never writes over another program's change
-/// to the file made since. A field the request leaves out is not compared.
+/// is the disk side its conflict holds, by time and content, is at the time
+/// the request names, and is the side the request names, so it never writes
+/// over another program's change to the file made since, one the conflict
+/// took in after the page was shown its side included. A field the request
+/// leaves out is not compared.
 #[derive(Clone, Debug)]
 pub(crate) struct ChosenOver {
     pub(crate) version: Option<u64>,
@@ -451,6 +474,9 @@ pub(crate) struct ChosenOver {
     /// The disk side of the conflict the person was shown: the file's time
     /// as the conflict named it, or `Some(None)` for a file that was gone.
     pub(crate) disk_mtime_ns: Option<Option<i64>>,
+    /// The name of the disk side the person was shown
+    /// ([`SessionConflict::disk_side`]).
+    pub(crate) disk_side: Option<String>,
 }
 
 impl ChosenOver {
@@ -461,6 +487,7 @@ impl ChosenOver {
         version: None,
         epoch: None,
         disk_mtime_ns: None,
+        disk_side: None,
     };
 
     /// Whether a session at `version`, of the object `epoch` where it names
@@ -479,10 +506,14 @@ impl ChosenOver {
     /// session holds a conflict (`held`), the file must be the disk side it
     /// holds, by its time and its content: another program's write, removal
     /// or creation of the file since makes it another, a write that put the
-    /// file's time back included. Where the choice names a disk side, the
-    /// file must also be at the time it names, or gone where it names a gone
-    /// file. A disk that cannot be looked at is never the one, unless the
-    /// session holds no conflict and the choice names no disk side.
+    /// file's time back included. Where the choice names a disk side's time,
+    /// the file must also be at the time it names, or gone where it names a
+    /// gone file. Where it names a side's name, the session must hold a
+    /// conflict over the side of that name: a conflict that took in another
+    /// side since the page was shown one, at the same time included, is not
+    /// the one the person chose over. A disk that cannot be looked at is
+    /// never the one, unless the session holds no conflict and the choice
+    /// names no disk side's time.
     ///
     /// The caller looks under the session's io lock, which every reconcile
     /// takes, so the conflict takes no other side meanwhile. The write that
@@ -498,7 +529,11 @@ impl ChosenOver {
                 found.mtime_ns == conflict.disk_mtime_ns && found.hash == conflict.disk_version
             })
         });
-        at_the_named_time && the_held_side
+        let the_named_side = self
+            .disk_side
+            .as_deref()
+            .is_none_or(|named| held.is_some_and(|conflict| conflict.disk_side() == named));
+        at_the_named_time && the_held_side && the_named_side
     }
 }
 
@@ -523,9 +558,7 @@ pub(crate) enum HttpReplaceOutcome {
     /// The session holds the write's text, at `version`: the version the
     /// write's own change produced, or the session's when the text was
     /// already equal.
-    Applied {
-        version: u64,
-    },
+    Applied { version: u64 },
     PreconditionRequired {
         current_version: u64,
         disk_mtime_ns: Option<i64>,
@@ -534,8 +567,12 @@ pub(crate) enum HttpReplaceOutcome {
         current_version: u64,
         disk_mtime_ns: Option<i64>,
     },
+    /// The session holds a conflict with the disk, over the side whose time
+    /// is `disk_mtime_ns` and whose name is `disk_side`
+    /// ([`SessionConflict::disk_side`]). Nothing was applied.
     Conflicted {
         disk_mtime_ns: Option<i64>,
+        disk_side: String,
     },
     /// The write names no file token, the session holding no file time, and
     /// the write's route found a file at the path, which the session has not
@@ -567,6 +604,9 @@ pub(crate) struct HttpWriteView {
     /// document session names its object; a drawing session answers none.
     pub(crate) epoch: Option<String>,
     pub(crate) conflict_mtime_ns: Option<Option<i64>>,
+    /// The name of that disk side ([`SessionConflict::disk_side`]), taken
+    /// with it: `Some` exactly where `conflict_mtime_ns` is.
+    pub(crate) conflict_disk_side: Option<String>,
     pub(crate) write_budget: u64,
 }
 
@@ -591,6 +631,8 @@ pub(crate) struct HttpReadView {
     /// The disk side of the conflict the session holds, as
     /// [`HttpWriteView::conflict_mtime_ns`]: `None` while it holds none.
     pub(crate) conflict_mtime_ns: Option<Option<i64>>,
+    /// As [`HttpWriteView::conflict_disk_side`].
+    pub(crate) conflict_disk_side: Option<String>,
 }
 
 impl SessionState {
@@ -764,6 +806,15 @@ impl SessionState {
     pub(crate) fn conflict_disk_mtime_ns(&self) -> Option<Option<i64>> {
         match self {
             Self::Conflicted(conflict) => Some(conflict.disk_mtime_ns),
+            _ => None,
+        }
+    }
+
+    /// The name of the disk side of the conflict held
+    /// ([`SessionConflict::disk_side`]), `None` while none is held.
+    pub(crate) fn conflict_disk_side(&self) -> Option<String> {
+        match self {
+            Self::Conflicted(conflict) => Some(conflict.disk_side()),
             _ => None,
         }
     }

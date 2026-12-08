@@ -170,6 +170,12 @@ pub(crate) enum ServerFrame {
         /// same name; an overwrite names it back as `disk_mtime_ns`.
         #[serde(skip_serializing_if = "Option::is_none")]
         conflict_disk_mtime_ns: Option<Option<String>>,
+        /// While `conflicted`, the name of that disk side: an opaque string
+        /// that moves whenever the side's bytes or its time do. Absent
+        /// otherwise. As a read's field of the same name; an overwrite names
+        /// it back as `disk_side`.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        conflict_disk_side: Option<String>,
         mtime_ns: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         size: Option<u64>,
@@ -234,12 +240,17 @@ pub(crate) enum ServerFrame {
     /// disk moved again mid-conflict, its bytes or its time alone)
     /// re-announces with `active: true`. `disk_mtime_ns` is the retained
     /// disk token, same encoding as `mtime_ns` elsewhere: the time an
-    /// overwrite names.
+    /// overwrite names. `disk_side`, on an `active: true` frame alone, is
+    /// the retained side's name, which an overwrite names back: an opaque
+    /// string that moves whenever the side's bytes or its time do, so it
+    /// tells apart two sides at one time.
     #[serde(rename = "conflict")]
     Conflict {
         active: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         disk_mtime_ns: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        disk_side: Option<String>,
     },
     /// The file vanished on disk. The client routes into its
     /// missing-file machinery; the server keeps the session but stops
@@ -1093,6 +1104,7 @@ mod tests {
             dirty: false,
             conflicted: false,
             conflict_disk_mtime_ns: None,
+            conflict_disk_side: None,
             mtime_ns: Some("1751234567890123456".into()),
             size: None,
             cursors: vec![PeerCursor {
@@ -1117,6 +1129,7 @@ mod tests {
             dirty: true,
             conflicted: true,
             conflict_disk_mtime_ns: None,
+            conflict_disk_side: None,
             mtime_ns: None,
             size: None,
             cursors: vec![],
@@ -1126,7 +1139,7 @@ mod tests {
             r#"{"type":"snapshot","path":"a","version":0,"epoch":"e","doc":"","dirty":true,"conflicted":true,"mtime_ns":null,"cursors":[]}"#
         );
         // A conflicted session names its conflict's disk side: a file time,
-        // or null for a gone file.
+        // or null for a gone file, and the side's name.
         for (side, named) in [
             (
                 Some("1751234567890123999".to_string()),
@@ -1142,6 +1155,7 @@ mod tests {
                 dirty: true,
                 conflicted: true,
                 conflict_disk_mtime_ns: Some(side),
+                conflict_disk_side: Some("0123456789abcdef".into()),
                 mtime_ns: Some("1751234567890123456".into()),
                 size: Some(4),
                 cursors: vec![],
@@ -1149,7 +1163,7 @@ mod tests {
             assert_eq!(
                 enc(&conflicted),
                 format!(
-                    r#"{{"type":"snapshot","path":"a","version":1,"epoch":"e","doc":"mine","dirty":true,"conflicted":true,"conflict_disk_mtime_ns":{named},"mtime_ns":"1751234567890123456","size":4,"cursors":[]}}"#
+                    r#"{{"type":"snapshot","path":"a","version":1,"epoch":"e","doc":"mine","dirty":true,"conflicted":true,"conflict_disk_mtime_ns":{named},"conflict_disk_side":"0123456789abcdef","mtime_ns":"1751234567890123456","size":4,"cursors":[]}}"#
                 )
             );
         }
@@ -1160,15 +1174,27 @@ mod tests {
         let active = ServerFrame::Conflict {
             active: true,
             disk_mtime_ns: Some("1751234567890123456".into()),
+            disk_side: Some("0123456789abcdef".into()),
         };
         assert_eq!(
             enc(&active),
-            r#"{"type":"conflict","active":true,"disk_mtime_ns":"1751234567890123456"}"#
+            r#"{"type":"conflict","active":true,"disk_mtime_ns":"1751234567890123456","disk_side":"0123456789abcdef"}"#
         );
-        // A conflict against a vanished/unknown disk side omits the token.
+        // A conflict over a gone file names the side's name and no time.
+        let gone = ServerFrame::Conflict {
+            active: true,
+            disk_mtime_ns: None,
+            disk_side: Some("0123456789abcdef".into()),
+        };
+        assert_eq!(
+            enc(&gone),
+            r#"{"type":"conflict","active":true,"disk_side":"0123456789abcdef"}"#
+        );
+        // A conflict's end names no side.
         let inactive = ServerFrame::Conflict {
             active: false,
             disk_mtime_ns: None,
+            disk_side: None,
         };
         assert_eq!(enc(&inactive), r#"{"type":"conflict","active":false}"#);
     }

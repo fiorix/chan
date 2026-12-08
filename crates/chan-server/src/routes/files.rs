@@ -315,6 +315,12 @@ pub(crate) struct FileResponse {
     /// `disk_mtime_ns`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) conflict_disk_mtime_ns: Option<Option<String>>,
+    /// While `disk_conflicted`, the name of that disk side: an opaque string
+    /// that moves whenever the side's bytes or its time do, so it tells
+    /// apart two sides at one time. Absent otherwise. An overwrite names it
+    /// back as `disk_side`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) conflict_disk_side: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) path_class: Option<chan_workspace::PathClass>,
     /// Filesystem-level writability. False when the path lacks the
@@ -347,6 +353,9 @@ pub(crate) enum FileStreamEvent<'a> {
         /// As [`FileResponse::conflict_disk_mtime_ns`].
         #[serde(skip_serializing_if = "Option::is_none")]
         conflict_disk_mtime_ns: Option<Option<String>>,
+        /// As [`FileResponse::conflict_disk_side`].
+        #[serde(skip_serializing_if = "Option::is_none")]
+        conflict_disk_side: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         path_class: Option<chan_workspace::PathClass>,
         writable: bool,
@@ -502,6 +511,7 @@ where
                     authority_epoch: None,
                     disk_conflicted: false,
                     conflict_disk_mtime_ns: None,
+                    conflict_disk_side: None,
                     path_class: path_class_for_wire(workspace, path),
                     writable: workspace_path_writable(workspace, path),
                     max_editable_bytes: chan_workspace::TEXT_WRITE_LIMIT,
@@ -556,6 +566,7 @@ where
                     authority_epoch: None,
                     disk_conflicted: false,
                     conflict_disk_mtime_ns: None,
+                    conflict_disk_side: None,
                     path_class: None,
                     writable: files.ensure_writable(path, pin.id()).is_ok(),
                     max_editable_bytes: chan_workspace::TEXT_WRITE_LIMIT,
@@ -1685,6 +1696,7 @@ async fn disk_read_response(
             authority_epoch: None,
             disk_conflicted: false,
             conflict_disk_mtime_ns: None,
+            conflict_disk_side: None,
             writable,
             max_editable_bytes: chan_workspace::TEXT_WRITE_LIMIT,
         })
@@ -1780,6 +1792,7 @@ async fn read_draft_file(
                 authority_epoch: None,
                 disk_conflicted: false,
                 conflict_disk_mtime_ns: None,
+                conflict_disk_side: None,
                 writable,
                 max_editable_bytes: chan_workspace::TEXT_WRITE_LIMIT,
             })
@@ -1870,6 +1883,15 @@ pub struct ConflictResolutionBody {
     /// back included. A reload does not read it.
     #[serde(default, deserialize_with = "absent_null_or_value")]
     disk_mtime_ns: Option<Option<String>>,
+    /// The name of the disk side the person was shown, for an overwrite, as
+    /// an answer that told the page of the conflict named it: an overwrite
+    /// over a conflict that holds a side of another name takes nothing,
+    /// whatever time the body names, so one chosen before the conflict took
+    /// in another side, at the same time included, writes nothing over it.
+    /// Compared as given; absent or null names no side. A reload does not
+    /// read it.
+    #[serde(default)]
+    disk_side: Option<String>,
 }
 
 /// A body field that is absent (`None`, by `serde(default)`), null
@@ -1893,8 +1915,9 @@ where
 /// choice. An overwrite is refused alike, writing nothing, where the file is
 /// not the disk side its conflict holds, by time and content (another
 /// program wrote, removed or created it since, one that put the file's time
-/// back included), or not at the time the body names. A field the body
-/// leaves out is not compared.
+/// back included), not at the time the body names, or not the side whose
+/// name the body names (a side the conflict took in after the page was
+/// shown another). A field the body leaves out is not compared.
 pub async fn api_resolve_session_conflict(
     State(state): State<Arc<AppState>>,
     Json(body): Json<ConflictResolutionBody>,
@@ -1916,6 +1939,7 @@ pub async fn api_resolve_session_conflict(
         version: body.authority_version,
         epoch: body.authority_epoch.clone(),
         disk_mtime_ns,
+        disk_side: body.disk_side.clone(),
     };
     // Ahead of both registries: they are keyed by a bare path, and a
     // draft's path can spell a user file's.
@@ -2088,6 +2112,7 @@ async fn read_via_session(
         epoch,
         disk_conflicted,
         conflict_mtime_ns,
+        conflict_disk_side,
     } = view;
     let mtime = token.map(|ns| ns / 1_000_000_000);
     let mtime_ns = token.map(|ns| ns.to_string());
@@ -2150,6 +2175,7 @@ async fn read_via_session(
                 authority_epoch: epoch.as_deref(),
                 disk_conflicted,
                 conflict_disk_mtime_ns: conflict_disk_mtime_ns.clone(),
+                conflict_disk_side: conflict_disk_side.clone(),
                 path_class,
                 writable,
                 max_editable_bytes: chan_workspace::TEXT_WRITE_LIMIT,
@@ -2179,6 +2205,7 @@ async fn read_via_session(
         authority_epoch: epoch,
         disk_conflicted,
         conflict_disk_mtime_ns,
+        conflict_disk_side,
         writable,
         max_editable_bytes: chan_workspace::TEXT_WRITE_LIMIT,
     })
@@ -2310,6 +2337,10 @@ struct WriteConflictBody {
     /// to an overwrite.
     #[serde(skip_serializing_if = "Option::is_none")]
     conflict_disk_mtime_ns: Option<Option<String>>,
+    /// Beside `conflict_disk_mtime_ns`, the name of that disk side, as a
+    /// read's field of the same name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    conflict_disk_side: Option<String>,
 }
 
 /// The write conflict's answer. `authority` is the live authority that
@@ -2324,13 +2355,14 @@ pub(crate) fn write_precondition_response(
 }
 
 /// [`write_precondition_response`], naming the disk side of the conflict a
-/// session holds (`conflict_disk_mtime_ns`) where the write met one.
+/// session holds where the write met one: its time
+/// (`conflict_disk_mtime_ns`) and its name (`conflict_disk_side`).
 fn write_refusal(
     status: StatusCode,
     current_mtime_ns: Option<i64>,
     authority: Option<LiveAuthority<'_>>,
     disk_conflicted: bool,
-    conflict_side: Option<Option<i64>>,
+    conflict_side: Option<(Option<i64>, Option<String>)>,
 ) -> Response {
     let message = if status == StatusCode::PRECONDITION_REQUIRED {
         "a changed write must echo the authority version it last read"
@@ -2349,7 +2381,10 @@ fn write_refusal(
                 .and_then(|authority| authority.epoch)
                 .map(str::to_string),
             disk_conflicted,
-            conflict_disk_mtime_ns: conflict_side.map(|side| side.map(|ns| ns.to_string())),
+            conflict_disk_mtime_ns: conflict_side
+                .as_ref()
+                .map(|(time, _)| time.map(|ns| ns.to_string())),
+            conflict_disk_side: conflict_side.and_then(|(_, name)| name),
         },
     )
 }
@@ -2369,11 +2404,13 @@ fn session_write_conflict_response(
 
 /// The answer to a classic write a session refused because it holds a
 /// conflict with the disk whose disk side is `side` (the file's time, `None`
-/// for a gone file): 409 `write_conflict`, `disk_conflicted` true, naming
-/// `current_mtime_ns` as before and the side as `conflict_disk_mtime_ns`.
+/// for a gone file) of the name `side_name`: 409 `write_conflict`,
+/// `disk_conflicted` true, naming `current_mtime_ns` as before and the side
+/// as `conflict_disk_mtime_ns` and `conflict_disk_side`.
 fn session_disk_conflict_response(
     current_mtime_ns: Option<i64>,
     side: Option<i64>,
+    side_name: Option<String>,
     authority: LiveAuthority<'_>,
 ) -> Response {
     write_refusal(
@@ -2381,7 +2418,7 @@ fn session_disk_conflict_response(
         current_mtime_ns,
         Some(authority),
         true,
-        Some(side),
+        Some((side, side_name)),
     )
 }
 
@@ -3587,7 +3624,12 @@ pub async fn api_write_file(
             if session.diverts_http_write() {
                 let view = session.http_write_view();
                 if let Some(side) = view.conflict_mtime_ns {
-                    return session_disk_conflict_response(side, side, view.authority());
+                    return session_disk_conflict_response(
+                        side,
+                        side,
+                        view.conflict_disk_side.clone(),
+                        view.authority(),
+                    );
                 }
                 let content = match session_write_text(
                     &state,
@@ -3651,7 +3693,12 @@ pub async fn api_write_file(
             if session.diverts_http_write() {
                 let view = session.http_write_view();
                 if let Some(side) = view.conflict_mtime_ns {
-                    return session_disk_conflict_response(side, side, view.authority());
+                    return session_disk_conflict_response(
+                        side,
+                        side,
+                        view.conflict_disk_side.clone(),
+                        view.authority(),
+                    );
                 }
                 let content = match session_write_text(
                     &state,
@@ -3734,6 +3781,7 @@ pub async fn api_write_file(
                     Some(side) => session_disk_conflict_response(
                         side.or(view.disk_mtime_ns),
                         side,
+                        view.conflict_disk_side.clone(),
                         view.authority(),
                     ),
                     None => {
@@ -3985,9 +4033,13 @@ fn session_replace_response(
             },
             false,
         )),
-        HttpReplaceOutcome::Conflicted { disk_mtime_ns } => Some(session_disk_conflict_response(
+        HttpReplaceOutcome::Conflicted {
+            disk_mtime_ns,
+            disk_side,
+        } => Some(session_disk_conflict_response(
             disk_mtime_ns,
             disk_mtime_ns,
+            Some(disk_side),
             view().authority(),
         )),
         HttpReplaceOutcome::FileAtPath {
@@ -4059,7 +4111,12 @@ fn session_write_flush_response(
     let view = view();
     if !flushed {
         if let Some(side) = view.conflict_mtime_ns {
-            return session_disk_conflict_response(side, side, view.authority());
+            return session_disk_conflict_response(
+                side,
+                side,
+                view.conflict_disk_side.clone(),
+                view.authority(),
+            );
         }
         return err_code(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -9256,6 +9313,73 @@ mod tests {
         .await;
     }
 
+    /// The two answers a session builds for a classic write it refused over
+    /// the conflict it holds, from its replace gate's refusal and from its
+    /// forced flush's, name the conflict's disk side by its time
+    /// (`conflict_disk_mtime_ns`) and its name (`conflict_disk_side`), a
+    /// gone side by a null time and its name.
+    #[tokio::test]
+    async fn a_session_write_refused_over_its_conflict_names_the_side_by_name() {
+        let body = |response: Response| async {
+            assert_eq!(response.status(), StatusCode::CONFLICT);
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let refused = serde_json::from_slice::<serde_json::Value>(&bytes).unwrap();
+            (
+                refused["disk_conflicted"].clone(),
+                refused.get("conflict_disk_mtime_ns").cloned(),
+                refused.get("conflict_disk_side").cloned(),
+            )
+        };
+        let mut outcomes = Vec::new();
+        for (time, name) in [
+            (Some(3_000_000_000), "0123456789abcdef"),
+            (None, "fedcba9876543210"),
+        ] {
+            let view = || HttpWriteView {
+                disk_mtime_ns: Some(2_000_000_000),
+                authority_version: 5,
+                epoch: None,
+                conflict_mtime_ns: Some(time),
+                conflict_disk_side: Some(name.to_string()),
+                write_budget: 1024,
+            };
+            let refused = session_replace_response(
+                HttpReplaceOutcome::Conflicted {
+                    disk_mtime_ns: time,
+                    disk_side: name.to_string(),
+                },
+                None,
+                view,
+            )
+            .expect("a refusal");
+            let unflushed = session_write_flush_response(false, 5, view, "scene");
+            outcomes.push((body(refused).await, body(unflushed).await));
+        }
+        let named = |time: serde_json::Value, name: &str| {
+            (
+                serde_json::json!(true),
+                Some(time),
+                Some(serde_json::json!(name)),
+            )
+        };
+        assert_eq!(
+            outcomes,
+            vec![
+                (
+                    named(serde_json::json!("3000000000"), "0123456789abcdef"),
+                    named(serde_json::json!("3000000000"), "0123456789abcdef"),
+                ),
+                (
+                    named(serde_json::Value::Null, "fedcba9876543210"),
+                    named(serde_json::Value::Null, "fedcba9876543210"),
+                ),
+            ],
+            "(the replace gate's refusal, the forced flush's), for a present side and a gone one"
+        );
+    }
+
     /// Each place that answers a session's refusal or acceptance of a write
     /// names the session object beside the version: the replace gate's three
     /// refusals, the conflict that arrives between replace and flush, and
@@ -9268,6 +9392,7 @@ mod tests {
             authority_version: 5,
             epoch: epoch.map(str::to_string),
             conflict_mtime_ns: conflict,
+            conflict_disk_side: conflict.map(|_| "0123456789abcdef".to_string()),
             write_budget: 1024,
         };
         let body = |response: Response| async {
@@ -9297,6 +9422,7 @@ mod tests {
                 (
                     HttpReplaceOutcome::Conflicted {
                         disk_mtime_ns: Some(3_000_000_000),
+                        disk_side: "0123456789abcdef".into(),
                     },
                     StatusCode::CONFLICT,
                 ),
@@ -9403,6 +9529,7 @@ mod tests {
             authority_epoch: None,
             disk_conflicted: false,
             conflict_disk_mtime_ns: None,
+            conflict_disk_side: None,
             path_class: Some(chan_workspace::PathClass {
                 kind: chan_workspace::PathKind::RegularFile,
                 permission: chan_workspace::PathPermission::ReadWrite,
@@ -13413,6 +13540,7 @@ mod scene_divert_tests {
 
         let told = heard(&mut frames);
         let held = doc.session().http_write_view().conflict_mtime_ns;
+        let held_side = doc.session().http_write_view().conflict_disk_side;
         let read = read_names_conflict_disk(&state, "n.md").await;
         // The page names the disk side its last `conflict` frame named.
         let named = told
@@ -13439,6 +13567,7 @@ mod scene_divert_tests {
                     "type": "conflict",
                     "active": true,
                     "disk_mtime_ns": LATER.to_string(),
+                    "disk_side": held_side,
                 })],
                 Some(Some(LATER)),
                 Some(json!(LATER.to_string())),
@@ -13512,6 +13641,7 @@ mod scene_divert_tests {
             watcher_reports(&state, &["b.excalidraw"]).await;
             let told = heard(&mut frames);
             let held = canvas.session().http_write_view().conflict_mtime_ns;
+            let held_side = canvas.session().http_write_view().conflict_disk_side;
             let read = read_names_conflict_disk(&state, "b.excalidraw").await;
             let version = canvas.session().http_read_view().authority_version;
             let reload = resolve_over(&state, "b.excalidraw", "reload", version, None)
@@ -13535,10 +13665,13 @@ mod scene_divert_tests {
             let gone = change == "removed";
             let now = if gone { None } else { Some(LATER) };
             let frame = match now {
-                Some(ns) => {
-                    json!({"type": "conflict", "active": true, "disk_mtime_ns": ns.to_string()})
-                }
-                None => json!({"type": "conflict", "active": true}),
+                Some(ns) => json!({
+                    "type": "conflict",
+                    "active": true,
+                    "disk_mtime_ns": ns.to_string(),
+                    "disk_side": held_side,
+                }),
+                None => json!({"type": "conflict", "active": true, "disk_side": held_side}),
             };
             // A change of content or presence is taken in once it holds; a
             // later time over the same bytes, at once.
@@ -13673,6 +13806,10 @@ mod scene_divert_tests {
 
         watcher_reports(&state, &["n.md", "b.excalidraw"]).await;
         let told = (heard(&mut doc_frames), heard(&mut board_frames));
+        let sides = (
+            doc.session().http_write_view().conflict_disk_side,
+            canvas.session().http_write_view().conflict_disk_side,
+        );
         let again = (
             overwrite("n.md", doc_version, doc_shown).await.0,
             overwrite("b.excalidraw", board_version, board_shown)
@@ -13690,8 +13827,13 @@ mod scene_divert_tests {
                 }),
             )
         };
-        let taken_in = |ns: i64| {
-            vec![json!({"type": "conflict", "active": true, "disk_mtime_ns": ns.to_string()})]
+        let taken_in = |ns: i64, side: &Option<String>| {
+            vec![json!({
+                "type": "conflict",
+                "active": true,
+                "disk_mtime_ns": ns.to_string(),
+                "disk_side": side,
+            })]
         };
         assert_eq!(
             (first_unnamed, first, after_first, told, again, files()),
@@ -13705,7 +13847,10 @@ mod scene_divert_tests {
                     true,
                     true,
                 ),
-                (taken_in(doc_shown), taken_in(board_shown)),
+                (
+                    taken_in(doc_shown, &sides.0),
+                    taken_in(board_shown, &sides.1)
+                ),
                 (StatusCode::OK, StatusCode::OK),
                 ("mine\n".to_string(), vec![("x".to_string(), 2)]),
             ),
@@ -14050,8 +14195,14 @@ mod scene_divert_tests {
         canvas
             .session()
             .test_force_conflict(board_disk, &workspace.stat("b.excalidraw").unwrap());
-        let taken_in =
-            vec![json!({"type": "conflict", "active": true, "disk_mtime_ns": LATER.to_string()})];
+        let taken_in = |side: Option<String>| {
+            vec![json!({
+                "type": "conflict",
+                "active": true,
+                "disk_mtime_ns": LATER.to_string(),
+                "disk_side": side,
+            })]
+        };
         assert_eq!(
             (
                 heard(&mut doc_frames),
@@ -14060,12 +14211,501 @@ mod scene_divert_tests {
                 canvas.session().http_write_view().conflict_mtime_ns,
             ),
             (
-                taken_in.clone(),
-                taken_in,
+                taken_in(doc.session().http_write_view().conflict_disk_side),
+                taken_in(canvas.session().http_write_view().conflict_disk_side),
                 Some(Some(LATER)),
                 Some(Some(LATER)),
             ),
             "(what the document's page heard, the drawing's, each conflict's disk side)"
+        );
+    }
+
+    /// What a read of `path` names of its session's conflict's disk side: its
+    /// time (`conflict_disk_mtime_ns`) and its name (`conflict_disk_side`),
+    /// each `None` where the read leaves it out.
+    async fn read_names_disk_side(
+        state: &std::sync::Arc<crate::state::AppState>,
+        path: &str,
+    ) -> (Option<Value>, Option<Value>) {
+        let (status, read) = http(state, "GET", &format!("/api/fs/{path}"), "").await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "fixture: the read of {path}: {read}"
+        );
+        (
+            read.get("conflict_disk_mtime_ns").cloned(),
+            read.get("conflict_disk_side").cloned(),
+        )
+    }
+
+    /// An Overwrite that names the session's version the person was shown and
+    /// the disk side the page was shown, by its time and its name, as a read
+    /// named them (`shown`).
+    fn overwrite_over_side(
+        path: &str,
+        version: u64,
+        shown: &(Option<Value>, Option<Value>),
+    ) -> Value {
+        let mut body = overwrite_over(path, version, shown.0.clone().unwrap_or(Value::Null));
+        body["disk_side"] = shown.1.clone().unwrap_or(Value::Null);
+        body
+    }
+
+    /// A conflict's disk side is named by its bytes as well as its time.
+    /// Another program writes the file of a conflicted document and of a
+    /// conflicted drawing and puts the file's time back as it was; once the
+    /// change holds, each conflict takes it in at that same time, and its
+    /// pages hear a `conflict` frame naming that time and a new `disk_side`,
+    /// which a read names too. An Overwrite chosen before that frame reached
+    /// its page names the side the page was shown, at the time it still
+    /// names: it is refused with 409 `stale_resolution` and writes nothing,
+    /// the file keeping the other program's bytes and the session its text,
+    /// in conflict. One naming the side the frame named lands.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_overwrite_chosen_before_a_write_that_kept_the_time_was_taken_in_takes_nothing() {
+        let theirs_board = scene_body(json!([elem("z", 1, 1, "a1")]));
+        let (_cfg, root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        let (doc, canvas) = conflicted_note_and_board(&state).await;
+        let mut doc_page = state
+            .doc_sessions
+            .attach(&workspace, "n.md", "win-2", None)
+            .await
+            .unwrap();
+        let mut board_page = state
+            .scene_sessions
+            .attach(&workspace, "b.excalidraw", "win-2")
+            .await
+            .unwrap();
+        let mut doc_frames = doc_page.take_frames();
+        let mut board_frames = board_page.take_frames();
+        let _ = (heard(&mut doc_frames), heard(&mut board_frames));
+        let (Some(Some(doc_time)), Some(Some(board_time))) = (
+            doc.session().http_write_view().conflict_mtime_ns,
+            canvas.session().http_write_view().conflict_mtime_ns,
+        ) else {
+            panic!("fixture: both sessions are in conflict over a present file");
+        };
+        // What each page was shown when the person chose.
+        let doc_shown = read_names_disk_side(&state, "n.md").await;
+        let board_shown = read_names_disk_side(&state, "b.excalidraw").await;
+
+        workspace.write_text("n.md", "later\n").unwrap();
+        workspace.write_text("b.excalidraw", &theirs_board).unwrap();
+        set_file_time(&state, root.path(), "n.md", doc_time);
+        set_file_time(&state, root.path(), "b.excalidraw", board_time);
+        watcher_reports(&state, &["n.md", "b.excalidraw"]).await;
+        let told = (heard(&mut doc_frames), heard(&mut board_frames));
+
+        let doc_version = doc.session().http_read_view().authority_version;
+        let board_version = canvas.session().http_read_view().authority_version;
+        let overwrite = |body: Value| {
+            let state = state.clone();
+            async move {
+                let response = resolve_with(&state, body).await;
+                (response.status(), body_json(response).await)
+            }
+        };
+        let chosen_before = (
+            overwrite(overwrite_over_side("n.md", doc_version, &doc_shown)).await,
+            overwrite(overwrite_over_side(
+                "b.excalidraw",
+                board_version,
+                &board_shown,
+            ))
+            .await,
+        );
+        let files = || {
+            (
+                std::fs::read_to_string(root.path().join("n.md")).unwrap(),
+                board_elements(&std::fs::read_to_string(root.path().join("b.excalidraw")).unwrap()),
+            )
+        };
+        let after_refusal = (
+            files(),
+            doc.session().authority_view().0,
+            scene_ids(&canvas),
+            doc.session().http_read_view().disk_conflicted,
+            canvas.session().http_read_view().disk_conflicted,
+        );
+        let doc_now = read_names_disk_side(&state, "n.md").await;
+        let board_now = read_names_disk_side(&state, "b.excalidraw").await;
+        let chosen_after = (
+            overwrite(overwrite_over_side("n.md", doc_version, &doc_now))
+                .await
+                .0,
+            overwrite(overwrite_over_side(
+                "b.excalidraw",
+                board_version,
+                &board_now,
+            ))
+            .await
+            .0,
+        );
+        // Once both conflicts are resolved, an Overwrite naming a side, at
+        // the version each session holds now, finds no conflict of that name.
+        let by_name_alone = |path: &str, version: u64, side: &(Option<Value>, Option<Value>)| {
+            json!({
+                "path": path,
+                "action": "overwrite",
+                "authority_version": version,
+                "disk_side": side.1.clone().unwrap_or(Value::Null),
+            })
+        };
+        let after_resolved = (
+            overwrite(by_name_alone(
+                "n.md",
+                doc.session().http_read_view().authority_version,
+                &doc_now,
+            ))
+            .await,
+            overwrite(by_name_alone(
+                "b.excalidraw",
+                canvas.session().http_read_view().authority_version,
+                &board_now,
+            ))
+            .await,
+        );
+        let name = |side: &(Option<Value>, Option<Value>)| {
+            side.1.as_ref().and_then(Value::as_str).map(str::to_string)
+        };
+        let refused = |kind: &str| {
+            (
+                StatusCode::CONFLICT,
+                json!({
+                    "error": format!(
+                        "the {kind} changed since this choice was asked; nothing was resolved"
+                    ),
+                    "code": "stale_resolution",
+                }),
+            )
+        };
+        let taken_in = |ns: i64, now: &(Option<Value>, Option<Value>)| {
+            vec![json!({
+                "type": "conflict",
+                "active": true,
+                "disk_mtime_ns": ns.to_string(),
+                "disk_side": now.1.clone().unwrap_or(Value::Null),
+            })]
+        };
+        assert_eq!(
+            (
+                chosen_before,
+                after_refusal,
+                told,
+                (doc_now.0.clone(), board_now.0.clone()),
+                [&doc_shown, &doc_now, &board_shown, &board_now].map(|side| name(side).is_some()),
+                (
+                    name(&doc_shown) != name(&doc_now),
+                    name(&board_shown) != name(&board_now)
+                ),
+                chosen_after,
+                after_resolved,
+                files(),
+            ),
+            (
+                (refused("document"), refused("drawing")),
+                (
+                    ("later\n".to_string(), vec![("z".to_string(), 1)]),
+                    "mine\n".to_string(),
+                    vec!["x".to_string()],
+                    true,
+                    true,
+                ),
+                (
+                    taken_in(doc_time, &doc_now),
+                    taken_in(board_time, &board_now)
+                ),
+                (
+                    Some(json!(doc_time.to_string())),
+                    Some(json!(board_time.to_string()))
+                ),
+                [true; 4],
+                (true, true),
+                (StatusCode::OK, StatusCode::OK),
+                (refused("document"), refused("drawing")),
+                ("mine\n".to_string(), vec![("x".to_string(), 2)]),
+            ),
+            "(the document's and the drawing's Overwrite naming the side each page was shown, \
+             (the files, the document's text, the drawing's elements, both conflicts), what \
+             each page heard once the change held, the time a read names now, whether the read \
+             named a side (document before and now, drawing before and now), whether the side \
+             named now is another, each Overwrite naming the side named now, each Overwrite \
+             naming that side by its name alone once resolved, the files after)"
+        );
+    }
+
+    /// A page learns a conflict's disk side by its name as well as its time,
+    /// from every answer that tells it of the conflict, and the name moves
+    /// whenever the side's bytes or its time do. Over a present file and over
+    /// a gone one, for a document and a drawing, a read names the side as
+    /// `conflict_disk_side`, a string, beside `conflict_disk_mtime_ns`, and so
+    /// do the snapshot a page gets at its attach, the meta of a streamed read
+    /// and the 409 a classic write meets; a document page's resume restates
+    /// the conflict in a `conflict` frame naming it as `disk_side`. Another
+    /// program then touches each present file, which keeps its bytes at a
+    /// later time: each page hears a `conflict` frame naming the later time
+    /// and another `disk_side`, the one a read names. A session in no
+    /// conflict names no side.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn every_answer_that_tells_a_page_of_a_conflict_names_its_disk_side_by_name() {
+        const LATER: i64 = 1_700_000_000_000_000_555;
+        type Named = (Option<Value>, Option<Value>);
+        let names = |answer: &Value, time: &str, side: &str| -> Named {
+            (answer.get(time).cloned(), answer.get(side).cloned())
+        };
+        let mut outcomes = Vec::new();
+        let mut expected = Vec::new();
+        for gone in [false, true] {
+            let (_cfg, root, state) = divert_app();
+            let workspace = state.try_workspace().unwrap();
+            let (doc, canvas) = if gone {
+                conflicted_over_removal(&state, root.path()).await
+            } else {
+                conflicted_note_and_board(&state).await
+            };
+            let doc_read = read_names_disk_side(&state, "n.md").await;
+            let board_read = read_names_disk_side(&state, "b.excalidraw").await;
+            let mut doc_page = state
+                .doc_sessions
+                .attach(&workspace, "n.md", "win-2", None)
+                .await
+                .unwrap();
+            let mut board_page = state
+                .scene_sessions
+                .attach(&workspace, "b.excalidraw", "win-2")
+                .await
+                .unwrap();
+            let mut doc_frames = doc_page.take_frames();
+            let mut board_frames = board_page.take_frames();
+            let snapshot = |frames: Vec<Value>| {
+                frames
+                    .into_iter()
+                    .find(|frame| frame["type"] == "snapshot")
+                    .map(|frame| names(&frame, "conflict_disk_mtime_ns", "conflict_disk_side"))
+            };
+            let snapshots = (
+                snapshot(heard(&mut doc_frames)),
+                snapshot(heard(&mut board_frames)),
+            );
+            let streamed = |path: &'static str| {
+                let state = state.clone();
+                async move {
+                    let (status, meta) =
+                        http(&state, "GET", &format!("/api/fs/{path}?stream=1"), "").await;
+                    assert_eq!(
+                        (status, meta["type"].clone()),
+                        (StatusCode::OK, json!("meta")),
+                        "fixture: the streamed read of {path} opens with its meta: {meta}"
+                    );
+                    names(&meta, "conflict_disk_mtime_ns", "conflict_disk_side")
+                }
+            };
+            let streams = (streamed("n.md").await, streamed("b.excalidraw").await);
+            let doc_put = raw_put(
+                State(state.clone()),
+                AxumPath("n.md".into()),
+                "page\n".into(),
+                None,
+                None,
+                Some(doc.session().http_write_view().authority_version),
+            )
+            .await;
+            let board_put = raw_put(
+                State(state.clone()),
+                AxumPath("b.excalidraw".into()),
+                scene_body(json!([])),
+                None,
+                None,
+                Some(canvas.session().http_write_view().authority_version),
+            )
+            .await;
+            let refusal = |response: axum::response::Response| async move {
+                assert_eq!(response.status(), StatusCode::CONFLICT, "fixture: refused");
+                let body = body_json(response).await;
+                names(&body, "conflict_disk_mtime_ns", "conflict_disk_side")
+            };
+            let refusals = (refusal(doc_put).await, refusal(board_put).await);
+            let epoch = doc.session().epoch().to_string();
+            let mut resumed = state
+                .doc_sessions
+                .attach(
+                    &workspace,
+                    "n.md",
+                    "win-3",
+                    Some(crate::doc_sessions::Resume {
+                        version: doc.session().http_read_view().authority_version,
+                        epoch: Some(&epoch),
+                    }),
+                )
+                .await
+                .unwrap();
+            let restated = heard(&mut resumed.take_frames())
+                .into_iter()
+                .find(|frame| frame["type"] == "conflict")
+                .map(|frame| names(&frame, "disk_mtime_ns", "disk_side"));
+            let touched = if gone {
+                None
+            } else {
+                let _ = (heard(&mut doc_frames), heard(&mut board_frames));
+                set_file_time(&state, root.path(), "n.md", LATER);
+                set_file_time(&state, root.path(), "b.excalidraw", LATER);
+                watcher_saw(&state, &["n.md", "b.excalidraw"]).await;
+                let told = (heard(&mut doc_frames), heard(&mut board_frames));
+                let now = (
+                    read_names_disk_side(&state, "n.md").await,
+                    read_names_disk_side(&state, "b.excalidraw").await,
+                );
+                Some((
+                    told,
+                    (now.0 .0.clone(), now.1 .0.clone()),
+                    (now.0 .1 != doc_read.1, now.1 .1 != board_read.1),
+                    now,
+                ))
+            };
+            let is_named = |side: &Named| side.1.as_ref().is_some_and(Value::is_string);
+            let touched_expected = touched.as_ref().map(|(_, _, _, now)| {
+                let frame = |side: &Named| {
+                    vec![json!({
+                        "type": "conflict",
+                        "active": true,
+                        "disk_mtime_ns": LATER.to_string(),
+                        "disk_side": side.1.clone().unwrap_or(Value::Null),
+                    })]
+                };
+                (
+                    (frame(&now.0), frame(&now.1)),
+                    (
+                        Some(json!(LATER.to_string())),
+                        Some(json!(LATER.to_string())),
+                    ),
+                    (true, true),
+                    now.clone(),
+                )
+            });
+            outcomes.push((
+                gone,
+                (is_named(&doc_read), is_named(&board_read)),
+                snapshots,
+                streams,
+                refusals,
+                restated,
+                touched,
+            ));
+            expected.push((
+                gone,
+                (true, true),
+                (Some(doc_read.clone()), Some(board_read.clone())),
+                (doc_read.clone(), board_read.clone()),
+                (doc_read.clone(), board_read.clone()),
+                // A gone side's frame leaves its time out.
+                Some((
+                    doc_read.0.clone().filter(|time| !time.is_null()),
+                    doc_read.1.clone(),
+                )),
+                touched_expected,
+            ));
+        }
+        let (_cfg, _root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("c.md", "clean\n").unwrap();
+        let mut clean = state
+            .doc_sessions
+            .attach(&workspace, "c.md", "win-1", None)
+            .await
+            .unwrap();
+        let clean_snapshot = heard(&mut clean.take_frames())
+            .into_iter()
+            .find(|frame| frame["type"] == "snapshot")
+            .map(|frame| names(&frame, "conflict_disk_mtime_ns", "conflict_disk_side"));
+        let clean_read = read_names_disk_side(&state, "c.md").await;
+        assert_eq!(
+            (outcomes, clean_snapshot, clean_read),
+            (expected, Some((None, None)), (None, None)),
+            "((the disk side was a gone file, whether a read of the document and of the \
+             drawing names a side, what a page's snapshot of each names (time, side), the \
+             streamed read's meta, the classic write's 409, the document's resume's conflict \
+             frame, (what the pages heard once the files were touched, the time a read names, \
+             whether its side is another, the read)), what a clean session's snapshot names, \
+             its read)"
+        );
+    }
+
+    /// A document's Overwrite whose write fails tells its pages the conflict
+    /// it holds again by the disk side's name as well as its time. Another
+    /// program writes the file between the overwrite's look and its write
+    /// and puts the file's time back: the write takes nothing, the overwrite
+    /// answers 409, and the page hears the conflict end and then start again
+    /// over the side it held, named as a read named it before the overwrite
+    /// and names it still.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_documents_overwrite_that_fails_names_the_side_its_conflict_holds_again() {
+        let (_cfg, root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        let (doc, _canvas) = conflicted_note_and_board(&state).await;
+        let mut page = state
+            .doc_sessions
+            .attach(&workspace, "n.md", "win-2", None)
+            .await
+            .unwrap();
+        let mut frames = page.take_frames();
+        let _ = heard(&mut frames);
+        let shown = read_names_disk_side(&state, "n.md").await;
+        let view = doc.session().http_write_view();
+        let Some(Some(time)) = view.conflict_mtime_ns else {
+            panic!("fixture: n.md is in conflict over a present file");
+        };
+        let (entered_tx, entered) = tokio::sync::oneshot::channel();
+        let (release, release_rx) = tokio::sync::oneshot::channel();
+        doc.session()
+            .test_hold_next_write(crate::doc_sessions::RecordGate {
+                entered: entered_tx,
+                release: release_rx,
+            });
+        let resolving = tokio::spawn({
+            let state = state.clone();
+            let body = overwrite_over_side("n.md", view.authority_version, &shown);
+            async move { resolve_with(&state, body).await }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(10), entered)
+            .await
+            .expect("the overwrite's write reaches its gate")
+            .expect("the gate says so");
+        workspace.write_text("n.md", "later\n").unwrap();
+        set_file_time(&state, root.path(), "n.md", time);
+        release.send(()).unwrap();
+        let answer = tokio::time::timeout(std::time::Duration::from_secs(10), resolving)
+            .await
+            .expect("the overwrite answers")
+            .unwrap();
+        let conflict_frames: Vec<Value> = heard(&mut frames)
+            .into_iter()
+            .filter(|frame| frame["type"] == "conflict")
+            .collect();
+        assert_eq!(
+            (
+                answer.status(),
+                conflict_frames,
+                read_names_disk_side(&state, "n.md").await,
+                shown.1.as_ref().is_some_and(Value::is_string),
+            ),
+            (
+                StatusCode::CONFLICT,
+                vec![
+                    json!({"type": "conflict", "active": false, "disk_mtime_ns": time.to_string()}),
+                    json!({
+                        "type": "conflict",
+                        "active": true,
+                        "disk_mtime_ns": time.to_string(),
+                        "disk_side": shown.1.clone().unwrap_or(Value::Null),
+                    }),
+                ],
+                shown.clone(),
+                true,
+            ),
+            "(the overwrite's answer, the conflict frames the page heard, what a read names \
+             now, whether the read named a side before)"
         );
     }
 

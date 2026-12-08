@@ -877,6 +877,7 @@ fn snapshot_frame(session: &DocSession, st: &DocState) -> String {
             .session_state
             .conflict_disk_mtime_ns()
             .map(|side| side.map(|ns| ns.to_string())),
+        conflict_disk_side: st.session_state.conflict_disk_side(),
         mtime_ns: st.flushed_mtime_ns.map(|n| n.to_string()),
         size: st.flushed_size,
         cursors,
@@ -892,10 +893,23 @@ fn flush_frame(st: &DocState) -> String {
     })
 }
 
-fn conflict_frame(active: bool, disk_mtime_ns: Option<i64>) -> String {
+/// The `conflict` frame that tells pages the session holds `conflict`, by
+/// its disk side's time and name: the time and the name an overwrite names.
+fn held_conflict_frame(conflict: &SessionConflict) -> String {
     serialize(&ServerFrame::Conflict {
-        active,
+        active: true,
+        disk_mtime_ns: conflict.disk_mtime_ns.map(|n| n.to_string()),
+        disk_side: Some(conflict.disk_side()),
+    })
+}
+
+/// The `conflict` frame that tells pages the session's conflict ended, with
+/// the file's time where it names one.
+fn ended_conflict_frame(disk_mtime_ns: Option<i64>) -> String {
+    serialize(&ServerFrame::Conflict {
+        active: false,
         disk_mtime_ns: disk_mtime_ns.map(|n| n.to_string()),
+        disk_side: None,
     })
 }
 
@@ -1671,6 +1685,7 @@ impl DocSession {
             epoch: Some(self.epoch.clone()),
             disk_conflicted: st.session_state.conflict_disk_mtime_ns().is_some(),
             conflict_mtime_ns: st.session_state.conflict_disk_mtime_ns(),
+            conflict_disk_side: st.session_state.conflict_disk_side(),
         }
     }
 
@@ -1683,6 +1698,7 @@ impl DocSession {
             authority_version: st.version,
             epoch: Some(self.epoch.clone()),
             conflict_mtime_ns: st.session_state.conflict_disk_mtime_ns(),
+            conflict_disk_side: st.session_state.conflict_disk_side(),
             write_budget: st.write_budget,
         }
     }
@@ -1869,8 +1885,11 @@ impl DocSession {
         if matches!(st.session_state, SessionState::Removed) {
             return Ok(Some(HttpReplaceOutcome::Removed));
         }
-        if let Some(disk_mtime_ns) = st.session_state.conflict_disk_mtime_ns() {
-            return Ok(Some(HttpReplaceOutcome::Conflicted { disk_mtime_ns }));
+        if let SessionState::Conflicted(conflict) = &st.session_state {
+            return Ok(Some(HttpReplaceOutcome::Conflicted {
+                disk_mtime_ns: conflict.disk_mtime_ns,
+                disk_side: conflict.disk_side(),
+            }));
         }
         let content_equal = new_text == st.text;
         let fenced = st
@@ -2166,21 +2185,21 @@ impl DocSession {
             SessionState::Conflicted(conflict) if reentered => conflict.id.clone(),
             _ => format!("doc-{}", NEXT_CONFLICT_ID.fetch_add(1, Ordering::Relaxed)),
         };
-        let authority_version = st.version;
-        st.set_session_state(SessionState::Conflicted(SessionConflict {
+        let conflict = SessionConflict {
             id,
             baseline_version,
             disk_version,
-            authority_version,
+            authority_version: st.version,
             disk_mtime_ns,
             pending: None,
-        }));
-        st.flush_now = false;
+        };
         // Announce entry, and every change of the retained side, its bytes
-        // or its time, to every attachment: an overwrite names the time its
+        // or its time, to every attachment: an overwrite names the side its
         // page was told. An identical re-entry has nothing new to say.
-        if held_time != Some(disk_mtime_ns) {
-            let frame = conflict_frame(true, disk_mtime_ns);
+        let frame = (held_time != Some(disk_mtime_ns)).then(|| held_conflict_frame(&conflict));
+        st.set_session_state(SessionState::Conflicted(conflict));
+        st.flush_now = false;
+        if let Some(frame) = frame {
             st.fan(&frame);
         }
     }
@@ -2440,7 +2459,7 @@ impl DocSession {
                 st.flush_now = false;
                 st.clear_flush_failures();
                 if was_conflicted {
-                    let frame = conflict_frame(false, None);
+                    let frame = ended_conflict_frame(None);
                     st.fan(&frame);
                 }
                 st.fan(&serialize(&ServerFrame::Removed));
@@ -2535,7 +2554,7 @@ impl DocSession {
         st.flush_now = false;
         st.clear_flush_failures();
         if was_conflicted {
-            let frame = conflict_frame(false, disk_stat.mtime_ns);
+            let frame = ended_conflict_frame(disk_stat.mtime_ns);
             st.fan(&frame);
         }
         if changed {
@@ -2610,7 +2629,7 @@ impl DocSession {
             st.baseline.verbatim = false;
             st.overwrite_over = found.and_then(|found| found.text);
             st.flush_now = true;
-            let frame = conflict_frame(false, conflict.disk_mtime_ns);
+            let frame = ended_conflict_frame(conflict.disk_mtime_ns);
             st.fan(&frame);
             (conflict, kept.0, kept.1, kept.2)
         };
@@ -2628,7 +2647,7 @@ impl DocSession {
                         ..
                     }
             ) {
-                let frame = conflict_frame(true, conflict.disk_mtime_ns);
+                let frame = held_conflict_frame(&conflict);
                 st.flushed_mtime_ns = flushed_mtime_ns;
                 st.flushed_size = flushed_size;
                 st.baseline.verbatim = verbatim;
@@ -3569,10 +3588,10 @@ impl DocRegistry {
                 // reconnect across a transition re-arms the silent
                 // black hole (missed entry) or wedges the banner on
                 // (missed exit).
-                let _ = tx.send(conflict_frame(
-                    matches!(st.session_state, SessionState::Conflicted(_)),
-                    st.session_state.conflict_disk_mtime_ns().flatten(),
-                ));
+                let _ = tx.send(match &st.session_state {
+                    SessionState::Conflicted(conflict) => held_conflict_frame(conflict),
+                    _ => ended_conflict_frame(None),
+                });
                 let _ = tx.send(flush_frame(&st));
             }
             None => {
@@ -4756,7 +4775,7 @@ fn reconcile_conflicted_locked(
         conflict.pending = None;
         if conflict.disk_mtime_ns != disk_stat.mtime_ns {
             conflict.disk_mtime_ns = disk_stat.mtime_ns;
-            let frame = conflict_frame(true, disk_stat.mtime_ns);
+            let frame = held_conflict_frame(conflict);
             st.fan(&frame);
         }
         return;
@@ -4797,7 +4816,7 @@ fn reconcile_conflicted_locked(
         st.write_budget = semantic_write_budget(Some(disk_stat.size));
         st.set_session_state(SessionState::Clean);
         st.clear_flush_failures();
-        let frame = conflict_frame(false, disk_stat.mtime_ns);
+        let frame = ended_conflict_frame(disk_stat.mtime_ns);
         st.fan(&frame);
         let frame = flush_frame(st);
         st.fan(&frame);
@@ -4815,7 +4834,7 @@ fn reconcile_conflicted_locked(
         });
         st.flush_now = true;
         st.clear_flush_failures();
-        let frame = conflict_frame(false, disk_stat.mtime_ns);
+        let frame = ended_conflict_frame(disk_stat.mtime_ns);
         st.fan(&frame);
         return;
     }
@@ -5052,7 +5071,7 @@ pub(crate) async fn characterization_http_trace(
                 current_version,
                 token_matches: disk_mtime_ns == expected_token,
             },
-            HttpReplaceOutcome::Conflicted { disk_mtime_ns } => HttpOutcomeTrace::Conflicted {
+            HttpReplaceOutcome::Conflicted { disk_mtime_ns, .. } => HttpOutcomeTrace::Conflicted {
                 token_matches: disk_mtime_ns == expected_token,
             },
         }

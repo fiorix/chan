@@ -443,6 +443,7 @@ fn snapshot_frame(path: &str, st: &SceneState) -> String {
             .session_state
             .conflict_disk_mtime_ns()
             .map(|side| side.map(|ns| ns.to_string())),
+        conflict_disk_side: st.session_state.conflict_disk_side(),
         mtime_ns: st.flushed_mtime_ns.map(|n| n.to_string()),
         size: st.flushed_size,
         cursors,
@@ -468,12 +469,14 @@ enum ReloadDisk {
     Unusable,
 }
 
-/// The frame that tells a drawing's pages the disk side its conflict holds
-/// now, by the file's time (none for a gone file).
-fn conflict_frame(disk_mtime_ns: Option<i64>) -> String {
+/// The frame that tells a drawing's pages the disk side `conflict` holds
+/// now, by the file's time (none for a gone file) and the side's name: the
+/// time and the name an overwrite names.
+fn conflict_frame(conflict: &SessionConflict) -> String {
     serialize(&ServerFrame::Conflict {
         active: true,
-        disk_mtime_ns: disk_mtime_ns.map(|n| n.to_string()),
+        disk_mtime_ns: conflict.disk_mtime_ns.map(|n| n.to_string()),
+        disk_side: conflict.disk_side(),
     })
 }
 
@@ -1196,6 +1199,7 @@ impl SceneSession {
             epoch: None,
             disk_conflicted: st.session_state.conflict_disk_mtime_ns().is_some(),
             conflict_mtime_ns: st.session_state.conflict_disk_mtime_ns(),
+            conflict_disk_side: st.session_state.conflict_disk_side(),
         }
     }
 
@@ -1208,6 +1212,7 @@ impl SceneSession {
             authority_version: st.version,
             epoch: None,
             conflict_mtime_ns: st.session_state.conflict_disk_mtime_ns(),
+            conflict_disk_side: st.session_state.conflict_disk_side(),
             write_budget: st.write_budget,
         }
     }
@@ -1270,8 +1275,11 @@ impl SceneSession {
         if matches!(st.session_state, SessionState::Removed) {
             return Ok(HttpReplaceOutcome::Removed);
         }
-        if let Some(disk_mtime_ns) = st.session_state.conflict_disk_mtime_ns() {
-            return Ok(HttpReplaceOutcome::Conflicted { disk_mtime_ns });
+        if let SessionState::Conflicted(conflict) = &st.session_state {
+            return Ok(HttpReplaceOutcome::Conflicted {
+                disk_mtime_ns: conflict.disk_mtime_ns,
+                disk_side: conflict.disk_side(),
+            });
         }
         let incoming = incoming?;
         let content_equal = incoming.file_content_eq(&st.scene);
@@ -1426,18 +1434,18 @@ impl SceneSession {
                 matches!(held, SessionState::Conflicted(_)),
             ),
         };
-        let authority_version = st.version;
-        st.set_session_state(SessionState::Conflicted(SessionConflict {
+        let conflict = SessionConflict {
             id,
             baseline_version,
             disk_version,
-            authority_version,
+            authority_version: st.version,
             disk_mtime_ns,
             pending: None,
-        }));
+        };
+        let frame = tells_pages.then(|| conflict_frame(&conflict));
+        st.set_session_state(SessionState::Conflicted(conflict));
         st.flush_now = false;
-        if tells_pages {
-            let frame = conflict_frame(disk_mtime_ns);
+        if let Some(frame) = frame {
             st.fan(&frame);
         }
     }
@@ -3416,7 +3424,7 @@ fn reconcile_conflicted_locked(st: &mut SceneState, disk_stat: &FileStat, hash: 
         conflict.pending = None;
         if conflict.disk_mtime_ns != disk_stat.mtime_ns {
             conflict.disk_mtime_ns = disk_stat.mtime_ns;
-            let frame = conflict_frame(disk_stat.mtime_ns);
+            let frame = conflict_frame(conflict);
             st.fan(&frame);
         }
         return;
@@ -3611,7 +3619,7 @@ pub(crate) async fn characterization_http_trace(
                 current_version,
                 token_matches: disk_mtime_ns == expected_token,
             },
-            HttpReplaceOutcome::Conflicted { disk_mtime_ns } => HttpOutcomeTrace::Conflicted {
+            HttpReplaceOutcome::Conflicted { disk_mtime_ns, .. } => HttpOutcomeTrace::Conflicted {
                 token_matches: disk_mtime_ns == expected_token,
             },
         }

@@ -453,6 +453,7 @@ pub(crate) async fn standalone_read_file(
             authority_epoch: None,
             disk_conflicted: false,
             conflict_disk_mtime_ns: None,
+            conflict_disk_side: None,
             writable,
             max_editable_bytes: chan_workspace::TEXT_WRITE_LIMIT,
         })
@@ -502,6 +503,7 @@ where
                     authority_epoch: None,
                     disk_conflicted: false,
                     conflict_disk_mtime_ns: None,
+                    conflict_disk_side: None,
                     path_class: standalone_path_class(fs, path),
                     writable: fs.ensure_writable(path).is_ok(),
                     max_editable_bytes: chan_workspace::TEXT_WRITE_LIMIT,
