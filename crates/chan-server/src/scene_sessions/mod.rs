@@ -231,6 +231,11 @@ struct SceneState {
     /// from) disk. A reconcile read matching the ring is our own bytes
     /// under a re-stamped mtime, never an external edit.
     disk_echo: DiskEchoRing,
+    /// While a move of the file holds the session, from the move's write to
+    /// its settle: the state the move's removed mark replaced, as the
+    /// document session's `move_mark` is. A push meanwhile is refused
+    /// `moving`.
+    move_mark: Option<SessionState>,
 }
 
 /// A registered attachment. Dropping it detaches: the outbox and
@@ -382,6 +387,10 @@ pub enum PushError {
     /// back at the path (see the document registry's).
     #[error("the file is gone; the edit was not applied, and none is until the file is back")]
     Removed,
+    /// A move of the file holds the session, from the move's write to its
+    /// settle, and it takes no edit then (see the document registry's).
+    #[error("the file is being moved; the edit was not applied and is sent again later")]
+    Moving,
 }
 
 fn now_unix_millis() -> i64 {
@@ -524,6 +533,7 @@ impl SceneSession {
                 flush_now: false,
                 recovery_pending: false,
                 told_closed: false,
+                move_mark: None,
                 flushed_mtime_ns: stat.mtime_ns,
                 flushed_size: stat.mtime_ns.map(|_| stat.size),
                 flush_epoch_version: 0,
@@ -821,6 +831,7 @@ impl SceneSession {
                 flush_now: false,
                 recovery_pending: false,
                 told_closed: false,
+                move_mark: None,
                 flushed_mtime_ns: disk_mtime_ns,
                 flushed_size: disk_mtime_ns.and(disk_size),
                 flush_epoch_version: version,
@@ -1867,7 +1878,8 @@ impl SceneAttachHandle {
     /// that the push changed nothing. An Err means the
     /// route should answer an `error` frame and drop this attachment;
     /// the authority scene is untouched (the push is all-or-nothing). A
-    /// session in the removed state takes none ([`PushError::Removed`]).
+    /// session in the removed state takes none ([`PushError::Removed`]), nor
+    /// does one a move holds ([`PushError::Moving`]).
     pub fn push(
         &self,
         elements: Vec<serde_json::Value>,
@@ -1880,6 +1892,11 @@ impl SceneAttachHandle {
         }
         if self.registry.freezes.held() {
             return Err(PushError::Resetting);
+        }
+        // A move holds the session: the canvas dials again, as a document's
+        // page does.
+        if st.move_mark.is_some() {
+            return Err(PushError::Moving);
         }
         // A removed session takes no elements: they would be a scene its
         // file lacks, which a flush would write as the file again.
@@ -2573,7 +2590,7 @@ impl SceneRegistry {
     /// Write the live session at `path` for a move of its file and mark it
     /// removed, as the document registry's
     /// [`write_for_move`](crate::doc_sessions::DocRegistry::write_for_move)
-    /// does: a canvas's push read after the mark is refused `removed`, one
+    /// does: a canvas's push read after the mark is refused `moving`, one
     /// read before it is in the file the move takes, and the answer's
     /// [`Leaving`] keeps the session's io lock until the move settles it.
     pub(crate) async fn write_for_move(
@@ -2603,9 +2620,9 @@ impl SceneRegistry {
             }
             if durable && !st.session_state.is_dirty() {
                 let left = st.set_session_state(SessionState::Removed);
+                st.move_mark = Some(left);
                 break MoveWrite::Leaving(Leaving {
                     session: Arc::clone(&session),
-                    left: Some(left),
                     _io: io,
                 });
             }
@@ -2828,8 +2845,6 @@ pub(crate) enum MoveWrite {
 /// takes its mark back.
 pub(crate) struct Leaving {
     session: Arc<SceneSession>,
-    /// The state the mark replaced, until the move settles.
-    left: Option<SessionState>,
     _io: IoGuard,
 }
 
@@ -2843,9 +2858,9 @@ impl Leaving {
     /// session's path any more: the session stays removed, with no conflict
     /// and no record, and tells its canvases so. Otherwise the session is as
     /// it was before the mark, its canvases told nothing.
-    pub(crate) fn settle(mut self, gone: bool) {
-        if let Some(left) = self.left.take() {
-            let mut st = self.session.lock_state();
+    pub(crate) fn settle(self, gone: bool) {
+        let mut st = self.session.lock_state();
+        if let Some(left) = st.move_mark.take() {
             st.set_session_state(left);
             if gone {
                 SceneSession::removed_locked(&mut st);
@@ -2856,8 +2871,9 @@ impl Leaving {
 
 impl Drop for Leaving {
     fn drop(&mut self) {
-        if let Some(left) = self.left.take() {
-            self.session.lock_state().set_session_state(left);
+        let mut st = self.session.lock_state();
+        if let Some(left) = st.move_mark.take() {
+            st.set_session_state(left);
         }
     }
 }

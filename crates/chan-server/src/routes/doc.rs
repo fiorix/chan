@@ -242,10 +242,10 @@ pub(crate) enum ServerFrame {
     Removed,
     /// Protocol error (malformed frame, bad changeset, oversized doc, a
     /// push that names another session object, a push into a session whose
-    /// file is gone), followed by the server closing this attachment: a
-    /// garbled frame means a desynced peer, so this route errors loudly,
-    /// unlike `/ws`'s silent drop. A push the session refuses with one of
-    /// these is applied in no part.
+    /// file is gone or that a move of its file holds), followed by the server
+    /// closing this attachment: a garbled frame means a desynced peer, so
+    /// this route errors loudly, unlike `/ws`'s silent drop. A push the
+    /// session refuses with one of these is applied in no part.
     #[serde(rename = "error")]
     Error {
         message: String,
@@ -475,6 +475,7 @@ fn push_error_reason(e: &PushError) -> &'static str {
         PushError::WrongEpoch => "wrong-epoch",
         PushError::Resetting => "resetting",
         PushError::Removed => "removed",
+        PushError::Moving => "moving",
     }
 }
 
@@ -1051,6 +1052,7 @@ mod tests {
         assert_eq!(push_error_reason(&PushError::WrongEpoch), "wrong-epoch");
         assert_eq!(push_error_reason(&PushError::Resetting), "resetting");
         assert_eq!(push_error_reason(&PushError::Removed), "removed");
+        assert_eq!(push_error_reason(&PushError::Moving), "moving");
     }
 
     #[test]
@@ -2229,6 +2231,157 @@ mod tests {
             "(a stale base, what the page heard before the answer, the answer, its reason, \
              the close, what the other page heard, and after a flush (removed, text, \
              version, file time, a file at the path))"
+        );
+    }
+
+    // ---- a push while a move holds the file, over a real route ------------
+
+    /// A move of `from` to `to` through the tenant's router: its status.
+    async fn post_move(state: Arc<AppState>, from: &str, to: &str) -> axum::http::StatusCode {
+        use tower::ServiceExt;
+        let body = serde_json::json!({ "from": from, "to": to }).to_string();
+        crate::router(state)
+            .oneshot(
+                axum::http::Request::post("/api/move")
+                    .header(axum::http::header::CONTENT_TYPE, "application/json")
+                    .body(axum::body::Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .status()
+    }
+
+    /// Whether `count` holders reach the lock of `path` within ten seconds:
+    /// a dial that waits for a move counts beside the move.
+    async fn path_lock_users_reach(state: &AppState, path: &str, count: usize) -> bool {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while state.doc_sessions.path_locks().users(path) < count {
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        true
+    }
+
+    /// A page with no move of its own pushes while another page's move holds
+    /// the file, between the move's write and its settle: the push is
+    /// refused `moving`, a reason the page dials again on, and none of it is
+    /// taken. The page's dial waits for the move and meets the session as
+    /// the move left it. Where the rename failed (another file has the name),
+    /// that is the session at the path as it was, which takes the page's
+    /// edit once; where it went through, a removed session, which refuses it
+    /// `removed`, and the moved file lacks it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_push_while_a_move_holds_the_file_is_refused_moving_and_the_redial_meets_the_moves_end(
+    ) {
+        let mut outcomes = Vec::new();
+        for rename_fails in [true, false] {
+            let (_cfg, root, state) = note_state();
+            let workspace = state.try_workspace().unwrap();
+            if rename_fails {
+                workspace.write_text("b.md", "taken\n").unwrap();
+            }
+            let (address, server) = serve(state.clone()).await;
+            let (mut page, snapshot) = attach_note(address).await;
+            let epoch = epoch_of(&snapshot);
+            let push =
+                format!(r#"{{"type":"push","version":0,"epoch":"{epoch}","updates":{APPEND_X}}}"#);
+
+            let held = crate::routes::files::move_rename_hold::hold(workspace.root(), "a.md");
+            let moving = tokio::spawn(post_move(state.clone(), "a.md", "b.md"));
+            assert!(held.entered(), "fixture: the move reaches its seam");
+            send_text(&mut page, push.clone()).await;
+            let (_, refusal, refusal_close) = answer_to_push(&mut page).await;
+            let mut redial = dial_query(
+                address,
+                &format!("path=a.md&w=win-1&version=0&epoch={epoch}"),
+            )
+            .await;
+            assert_eq!(next_texts(&mut redial, 1).await, [HELLO]);
+            let waited = path_lock_users_reach(&state, "a.md", 2).await;
+            let answered_while_held =
+                text_within(&mut redial, std::time::Duration::from_millis(200)).await;
+            assert!(held.release_and_end(), "fixture: the move lets go");
+            let moved = tokio::time::timeout(std::time::Duration::from_secs(10), moving)
+                .await
+                .expect("the move is answered once its seam lets go")
+                .unwrap();
+            let opening = frames_until_quiet(&mut redial).await;
+            send_text(&mut redial, push).await;
+            let (_, answer, answer_close) = answer_to_push(&mut redial).await;
+            let session = state.doc_sessions.get("a.md").expect("the session lives");
+            flush_session(&session, &workspace, &SelfWrites::new()).await;
+            let read = |path: &str| std::fs::read_to_string(root.path().join(path)).ok();
+            outcomes.push((
+                rename_fails,
+                refusal,
+                refusal_close,
+                waited,
+                answered_while_held,
+                moved,
+                types(&opening)
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect::<Vec<_>>(),
+                answer["type"].as_str().map(str::to_string),
+                answer["reason"].as_str().map(str::to_string),
+                answer_close,
+                read("a.md"),
+                read("b.md"),
+            ));
+            server.abort();
+        }
+        let refusal = serde_json::json!({
+            "type": "error",
+            "message": "the file is being moved; the edit was not applied and is sent again later",
+            "reason": "moving",
+        });
+        let moving_close = Some((1008, "moving".to_string()));
+        let opening = |removed: bool| {
+            let mut types = vec!["updates", "conflict", "flush"];
+            if removed {
+                types.push("removed");
+            }
+            types.into_iter().map(str::to_string).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            outcomes,
+            [
+                (
+                    true,
+                    refusal.clone(),
+                    moving_close.clone(),
+                    true,
+                    None,
+                    axum::http::StatusCode::CONFLICT,
+                    opening(false),
+                    Some("push-ok".to_string()),
+                    None,
+                    None,
+                    Some("one note\nx".to_string()),
+                    Some("taken\n".to_string()),
+                ),
+                (
+                    false,
+                    refusal,
+                    moving_close,
+                    true,
+                    None,
+                    axum::http::StatusCode::OK,
+                    opening(true),
+                    Some("error".to_string()),
+                    Some("removed".to_string()),
+                    Some((1008, "removed".to_string())),
+                    None,
+                    Some("one note\n".to_string()),
+                ),
+            ],
+            "(the rename fails, the answer to the push during the move, its close, the \
+             redial waited on the path's lock, a frame it heard while the move held, the \
+             move, the redial's opening, the answer to its push, its reason, its close, \
+             a.md and b.md after a flush)"
         );
     }
 

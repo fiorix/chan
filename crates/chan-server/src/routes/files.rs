@@ -3100,6 +3100,21 @@ pub(super) mod move_rename_hold {
             .insert(super::hold_key(root, rel), step);
     }
 
+    /// Hold the next move of `rel` under `root` at the seam: the answer says
+    /// when the move is there and lets it go.
+    pub(crate) fn hold(root: &Path, rel: &str) -> crate::doc_sessions::HeldWrite {
+        let (held, gate) = crate::doc_sessions::HeldWrite::new();
+        set(
+            root,
+            rel,
+            Box::new(move || {
+                gate.hold();
+                gate.landed();
+            }),
+        );
+        held
+    }
+
     pub(super) fn run(root: &Path, rel: &str) {
         let step = STEPS
             .lock()
@@ -8658,9 +8673,10 @@ impl MoveHold {
 /// A push takes no path lock. So once every session is written, each is
 /// written again under its io lock until it holds no text its file lacks
 /// and is marked removed in the same look at its state: a push read after
-/// that is refused `removed` and stays unsent in its page, one read before
-/// it is in the moved file, and no session at a path the file left keeps an
-/// edit there. A refusal marks no session, or takes its marks back.
+/// that is refused `moving` and stays unsent in its page, which dials again
+/// and meets the session once the move settles it, one read before it is in
+/// the moved file, and no session at a path the file left keeps an edit
+/// there. A refusal marks no session, or takes its marks back.
 async fn write_sessions_a_move_takes(
     state: &AppState,
     workspace: &Arc<chan_workspace::Workspace>,
@@ -14359,15 +14375,15 @@ mod text_safety_tests {
         state.scene_sessions.reconcile_pending(&workspace).await;
     }
 
-    /// A move marks each document session it writes gone before it lets go
-    /// of their paths: a push that reaches the session at the old path after
-    /// the move's write, before the rename or after it while the watcher
-    /// corroborates the file's absence, is refused `removed`, and nothing of
-    /// it stays there. The moved file holds the edit the page was told was
-    /// taken, the old path's session is removed with no conflict and no
-    /// recovery record, and another page of the file hears `removed`.
+    /// A move marks each document session it writes before it lets go of
+    /// their paths: a push that reaches the session at the old path after the
+    /// move's write is refused, `moving` before the rename and `removed`
+    /// after it while the watcher corroborates the file's absence, and
+    /// nothing of it stays there. The moved file holds the edit the page was
+    /// told was taken, the old path's session is removed with no conflict
+    /// and no recovery record, and another page of the file hears `removed`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_push_after_a_moves_write_is_refused_removed_and_nothing_stays_at_the_old_path() {
+    async fn a_push_after_a_moves_write_is_refused_and_nothing_stays_at_the_old_path() {
         use crate::doc_sessions::recovery::{self, RecoveryKind};
         let mut answers = Vec::new();
         let mut expected = Vec::new();
@@ -14415,10 +14431,15 @@ mod text_safety_tests {
                     .iter()
                     .any(|frame| frame["type"] == "removed"),
             ));
+            let refused = if window == "before the rename" {
+                "Err(Moving)"
+            } else {
+                "Err(Removed)"
+            };
             expected.push((
                 window,
                 StatusCode::OK,
-                "Err(Removed)".to_string(),
+                refused.to_string(),
                 Some("helloY".to_string()),
                 true,
                 None,
@@ -14433,15 +14454,14 @@ mod text_safety_tests {
         );
     }
 
-    /// The same for a drawing: a canvas's push after the move's write,
-    /// before the rename or after it while the watcher corroborates the
-    /// file's absence, is refused `removed`. The moved file holds the
+    /// The same for a drawing: a canvas's push after the move's write is
+    /// refused, `moving` before the rename and `removed` after it while the
+    /// watcher corroborates the file's absence. The moved file holds the
     /// elements the canvas was told were taken and not the refused one, and
     /// the old path's session is removed with no conflict and no recovery
     /// record, which another canvas of the drawing hears.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_drawings_push_after_a_moves_write_is_refused_removed_and_nothing_stays_at_the_old_path(
-    ) {
+    async fn a_drawings_push_after_a_moves_write_is_refused_and_nothing_stays_at_the_old_path() {
         use crate::doc_sessions::recovery::{self, RecoveryKind};
         let mut answers = Vec::new();
         let mut expected = Vec::new();
@@ -14508,10 +14528,15 @@ mod text_safety_tests {
                     .iter()
                     .any(|frame| frame["type"] == "removed"),
             ));
+            let refused = if window == "before the rename" {
+                "Err(Moving)"
+            } else {
+                "Err(Removed)"
+            };
             expected.push((
                 window,
                 StatusCode::OK,
-                "Err(Removed)".to_string(),
+                refused.to_string(),
                 true,
                 false,
                 true,
@@ -14532,7 +14557,7 @@ mod text_safety_tests {
     /// rename, so nothing reads the disk into a session it marked gone
     /// meanwhile: another program's write of the file between the move's
     /// write and its rename waits, as the watcher reports it, until the
-    /// rename is done; a push then is refused `removed`; and the moved file
+    /// rename is done; a push then is refused `moving`; and the moved file
     /// holds that program's write. Documents and drawings alike.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_write_between_a_moves_write_and_its_rename_does_not_bring_the_session_back() {
@@ -14613,18 +14638,12 @@ mod text_safety_tests {
             (
                 (
                     false,
-                    "Err(Removed)".to_string(),
+                    "Err(Moving)".to_string(),
                     StatusCode::OK,
                     Some("theirs\n".to_string()),
                     true,
                 ),
-                (
-                    false,
-                    "Err(Removed)".to_string(),
-                    StatusCode::OK,
-                    true,
-                    true
-                ),
+                (false, "Err(Moving)".to_string(), StatusCode::OK, true, true),
             ),
             "per kind: (the watcher's report finished while the move held the file, the push, \
              the move, the moved file holds the other program's write, the old path's session \

@@ -583,6 +583,12 @@ struct DocState {
     /// registered. A changed classic write that arrived before that instant
     /// is refused; see `apply_http_replace`.
     snapshot_fence: Option<Instant>,
+    /// While a move of the file holds the session, from the move's write to
+    /// its settle: the state the move's removed mark replaced, which the
+    /// settle puts back where the rename failed ([`Leaving`]). A push
+    /// meanwhile is refused `moving`, not `removed`, so its page dials again
+    /// and meets the settled session rather than take its file for gone.
+    move_mark: Option<SessionState>,
 }
 
 impl DocState {
@@ -649,6 +655,14 @@ pub enum PushError {
     /// again with nobody asked. The page keeps the edit as unsaved text.
     #[error("the file is gone; the edit was not applied, and none is until the file is back")]
     Removed,
+    /// A move of the file holds the session, from the move's write to its
+    /// settle ([`DocRegistry::write_for_move`]), and it takes no edit then.
+    /// The refusal passes: the page keeps the edit and dials again, and the
+    /// dial waits for the move and meets the session as the move left it,
+    /// the same session at the path where the rename failed and a removed
+    /// one where the file went.
+    #[error("the file is being moved; the edit was not applied and is sent again later")]
+    Moving,
 }
 
 /// Where a reconnecting client asks to resume: the version it has
@@ -969,6 +983,7 @@ impl DocSession {
                 last_flush_error: None,
                 disk_echo,
                 snapshot_fence: None,
+                move_mark: None,
             }),
             attach_count: AtomicUsize::new(0),
             detached_at: AtomicI64::new(0),
@@ -1276,6 +1291,7 @@ impl DocSession {
                 last_flush_error: None,
                 disk_echo,
                 snapshot_fence: None,
+                move_mark: None,
             }),
             attach_count: AtomicUsize::new(0),
             detached_at: AtomicI64::new(0),
@@ -2803,7 +2819,8 @@ impl DocAttachHandle {
     /// `base_version` from, when it names one. Another object's id is
     /// refused before the version is read: an equal number of two objects
     /// is a coincidence, not a base. So is every push into a session in the
-    /// removed state ([`PushError::Removed`]).
+    /// removed state ([`PushError::Removed`]), and every push while a move
+    /// holds the session ([`PushError::Moving`]).
     pub fn push(
         &self,
         base_version: u64,
@@ -2828,6 +2845,11 @@ impl DocAttachHandle {
         }
         if epoch.is_some_and(|named| named != self.session.epoch) {
             return Err(PushError::WrongEpoch);
+        }
+        // A move holds the session: the page dials again, and its attach
+        // waits for the move and meets the session it left.
+        if st.move_mark.is_some() {
+            return Err(PushError::Moving);
         }
         // A removed session takes no edit, whatever version the push names:
         // a stale answer would have the page rebase and send it again into
@@ -3859,8 +3881,9 @@ impl DocRegistry {
     /// Write the live session at `path` for a move of its file, under the
     /// session's io lock, until it holds no text its file lacks, and mark it
     /// removed in the same look at its state. A push takes no lock the move
-    /// holds, so one read after the mark is refused `removed` and stays
-    /// unsent in its page, and one read before it is in the file the move
+    /// holds, so one read after the mark is refused `moving` and stays
+    /// unsent in its page, which dials again and meets the session once the
+    /// move settles it, and one read before it is in the file the move
     /// takes. The answer's [`Leaving`] keeps the io lock, so no reconcile
     /// reads the disk into the session until the move settles it. A session
     /// in a conflict is not asked to write, as [`Self::flush_path`] says.
@@ -3891,9 +3914,9 @@ impl DocRegistry {
             }
             if durable && !st.session_state.is_dirty() {
                 let left = st.set_session_state(SessionState::Removed);
+                st.move_mark = Some(left);
                 break MoveWrite::Leaving(Leaving {
                     session: Arc::clone(&session),
-                    left: Some(left),
                     _io: io,
                 });
             }
@@ -3977,17 +4000,15 @@ pub(crate) enum MoveWrite {
 }
 
 /// A session a move of its file wrote and marked removed, with its io lock,
-/// until the move settles it once its rename is done or has failed. Marked
-/// removed, it takes no push and no classic write and serves no read, and
-/// its pages are told nothing until the move settles it.
+/// until the move settles it once its rename is done or has failed. Marked,
+/// it takes no push (refused `moving`) and no classic write and serves no
+/// read, and its pages are told nothing until the move settles it.
 ///
 /// Dropped unsettled (a move's job that never ran, or panicked), it takes
 /// its mark back: the session is as it was, and the watcher's report of its
 /// path settles it as any change on disk.
 pub(crate) struct Leaving {
     session: Arc<DocSession>,
-    /// The state the mark replaced, until the move settles.
-    left: Option<SessionState>,
     _io: IoGuard,
 }
 
@@ -4002,9 +4023,9 @@ impl Leaving {
     /// and no record, and tells its pages so. Otherwise the file is still
     /// there (the rename failed), and the session is as it was before the
     /// mark, its pages told nothing.
-    pub(crate) fn settle(mut self, gone: bool) {
-        if let Some(left) = self.left.take() {
-            let mut st = self.session.lock_state();
+    pub(crate) fn settle(self, gone: bool) {
+        let mut st = self.session.lock_state();
+        if let Some(left) = st.move_mark.take() {
             st.set_session_state(left);
             if gone {
                 DocSession::removed_locked(&mut st);
@@ -4015,8 +4036,9 @@ impl Leaving {
 
 impl Drop for Leaving {
     fn drop(&mut self) {
-        if let Some(left) = self.left.take() {
-            self.session.lock_state().set_session_state(left);
+        let mut st = self.session.lock_state();
+        if let Some(left) = st.move_mark.take() {
+            st.set_session_state(left);
         }
     }
 }

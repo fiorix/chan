@@ -195,8 +195,8 @@ pub(crate) enum ServerFrame {
     #[serde(rename = "removed")]
     Removed,
     /// Protocol error (malformed frame, bad element payload, oversized
-    /// scene, a push into a session whose file is gone), followed by the
-    /// server closing this attachment.
+    /// scene, a push into a session whose file is gone or that a move of its
+    /// file holds), followed by the server closing this attachment.
     #[serde(rename = "error")]
     Error {
         message: String,
@@ -456,6 +456,7 @@ fn push_error_reason(e: &PushError) -> &'static str {
         PushError::Closed => "session-closed",
         PushError::Resetting => "resetting",
         PushError::Removed => "removed",
+        PushError::Moving => "moving",
     }
 }
 
@@ -775,6 +776,7 @@ mod tests {
         assert_eq!(push_error_reason(&PushError::Closed), "session-closed");
         assert_eq!(push_error_reason(&PushError::Resetting), "resetting");
         assert_eq!(push_error_reason(&PushError::Removed), "removed");
+        assert_eq!(push_error_reason(&PushError::Moving), "moving");
     }
 
     // ---- the socket's message limit, over a real route --------------------
@@ -1191,6 +1193,185 @@ mod tests {
             "(dials after the removal, the answer, its reason, the close, and after a flush \
              (removed, the scene as it was, the version as it was, file time, a file at the \
              path))"
+        );
+    }
+
+    // ---- a push while a move holds the file, over a real route ------------
+
+    /// A move of `from` to `to` through the tenant's router: its status.
+    async fn post_move(state: Arc<AppState>, from: &str, to: &str) -> axum::http::StatusCode {
+        use tower::ServiceExt;
+        let body = json!({ "from": from, "to": to }).to_string();
+        crate::router(state)
+            .oneshot(
+                axum::http::Request::post("/api/move")
+                    .header(axum::http::header::CONTENT_TYPE, "application/json")
+                    .body(axum::body::Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .status()
+    }
+
+    /// Whether `count` holders reach the lock of `path` within ten seconds:
+    /// a dial that waits for a move counts beside the move. Both registries
+    /// take the tenant's one set of path locks.
+    async fn path_lock_users_reach(state: &AppState, path: &str, count: usize) -> bool {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while state.doc_sessions.path_locks().users(path) < count {
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        true
+    }
+
+    /// The types of the frames a socket hears until it is silent for 300 ms.
+    async fn types_until_quiet(client: &mut Client) -> Vec<String> {
+        let mut heard = Vec::new();
+        while let Some(text) = text_within(client, std::time::Duration::from_millis(300)).await {
+            let frame: Value = serde_json::from_str(&text).expect("server frames are JSON");
+            heard.push(frame["type"].as_str().unwrap_or_default().to_string());
+        }
+        heard
+    }
+
+    /// A board with no move of its own pushes while another page's move
+    /// holds the drawing, between the move's write and its settle: the push
+    /// is refused `moving`, a reason the board dials again on, and none of
+    /// it is taken. The board's dial waits for the move and meets the
+    /// session as the move left it. Where the rename failed (another file has
+    /// the name), that is the session at the path as it was, which takes the
+    /// board's element; where it went through, a removed session, which
+    /// refuses it `removed`, and the moved file lacks it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_drawing_push_while_a_move_holds_the_file_is_refused_moving_and_the_redial_meets_the_moves_end(
+    ) {
+        use futures::SinkExt;
+        let push = json!({
+            "type": "push",
+            "elements": [{"id": "typed", "type": "rectangle", "version": 1,
+                          "versionNonce": 1, "index": "a1", "isDeleted": false}],
+        })
+        .to_string();
+        let mut outcomes = Vec::new();
+        for rename_fails in [true, false] {
+            let (_cfg, root, state) = board_state();
+            let workspace = state.try_workspace().unwrap();
+            if rename_fails {
+                workspace
+                    .write_text(
+                        "c.excalidraw",
+                        r#"{"type":"excalidraw","version":2,"source":"taken","elements":[],"appState":{},"files":{}}"#,
+                    )
+                    .unwrap();
+            }
+            let (address, server) = serve(state.clone()).await;
+            let mut board = dial(address, "b.excalidraw").await;
+            assert_eq!(next_frame(&mut board).await["type"], "hello");
+            assert_eq!(next_frame(&mut board).await["type"], "snapshot");
+
+            let held =
+                crate::routes::files::move_rename_hold::hold(workspace.root(), "b.excalidraw");
+            let moving = tokio::spawn(post_move(state.clone(), "b.excalidraw", "c.excalidraw"));
+            assert!(held.entered(), "fixture: the move reaches its seam");
+            board
+                .send(tokio_tungstenite::tungstenite::Message::text(push.clone()))
+                .await
+                .expect("send the push");
+            let (refusal, refusal_close) = answer_to_push(&mut board).await;
+            let mut redial = dial(address, "b.excalidraw").await;
+            assert_eq!(next_frame(&mut redial).await["type"], "hello");
+            let waited = path_lock_users_reach(&state, "b.excalidraw", 2).await;
+            let answered_while_held =
+                text_within(&mut redial, std::time::Duration::from_millis(200)).await;
+            assert!(held.release_and_end(), "fixture: the move lets go");
+            let moved = tokio::time::timeout(std::time::Duration::from_secs(10), moving)
+                .await
+                .expect("the move is answered once its seam lets go")
+                .unwrap();
+            let opening = types_until_quiet(&mut redial).await;
+            redial
+                .send(tokio_tungstenite::tungstenite::Message::text(push.clone()))
+                .await
+                .expect("send the push again");
+            let (answer, answer_close) = answer_to_push(&mut redial).await;
+            let session = state
+                .scene_sessions
+                .get("b.excalidraw")
+                .expect("the session lives");
+            crate::scene_sessions::flush_session(
+                &session,
+                &workspace,
+                &crate::self_writes::SelfWrites::new(),
+            )
+            .await;
+            let holds_typed = |path: &str| {
+                std::fs::read_to_string(root.path().join(path))
+                    .ok()
+                    .map(|file| file.contains("\"typed\""))
+            };
+            outcomes.push((
+                rename_fails,
+                refusal,
+                refusal_close,
+                waited,
+                answered_while_held,
+                moved,
+                opening,
+                answer["type"].as_str().map(str::to_string),
+                answer["reason"].as_str().map(str::to_string),
+                answer_close,
+                holds_typed("b.excalidraw"),
+                holds_typed("c.excalidraw"),
+            ));
+            server.abort();
+        }
+        let refusal = json!({
+            "type": "error",
+            "message": "the file is being moved; the edit was not applied and is sent again later",
+            "reason": "moving",
+        });
+        let moving_close = Some((1008, "moving".to_string()));
+        let owned = |types: &[&str]| types.iter().map(|t| t.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            outcomes,
+            [
+                (
+                    true,
+                    refusal.clone(),
+                    moving_close.clone(),
+                    true,
+                    None,
+                    axum::http::StatusCode::CONFLICT,
+                    owned(&["snapshot"]),
+                    Some("push-ok".to_string()),
+                    None,
+                    None,
+                    Some(true),
+                    Some(false),
+                ),
+                (
+                    false,
+                    refusal,
+                    moving_close,
+                    true,
+                    None,
+                    axum::http::StatusCode::OK,
+                    owned(&["snapshot", "removed"]),
+                    Some("error".to_string()),
+                    Some("removed".to_string()),
+                    Some((1008, "removed".to_string())),
+                    None,
+                    Some(false),
+                ),
+            ],
+            "(the rename fails, the answer to the push during the move, its close, the \
+             redial waited on the path's lock, a frame it heard while the move held, the \
+             move, the redial's opening, the answer to its push, its reason, its close, \
+             whether b.excalidraw and c.excalidraw hold the element after a flush)"
         );
     }
 
