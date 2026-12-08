@@ -831,7 +831,9 @@
     const wasPressed = pendingTerminalPress?.tabId === tabId;
     clearPendingTerminalPress();
     draggedTerminalPress = null;
-    if (paneMode.stale) return;
+    // No tab is dragged while Hybrid Nav is up: the strip shows the draft's
+    // placement, and a drop would move the layout's tab, not the one drawn.
+    if (paneMode.active) return;
     if (tmuxPaneHere) {
       e.preventDefault();
       return;
@@ -1668,7 +1670,7 @@
           void focusLabelWithoutSurface(e.currentTarget, t.id);
         }}
         title={tabTooltip(t)}
-        draggable={!paneMode.stale}
+        draggable={!paneMode.active}
         ondragstart={(e) => onDragStart(e, t.id, visibleSide)}
         ondragend={(e) => onDragEnd(e, t.id)}
         ondragover={(e) => onTabDragOver(e, i)}

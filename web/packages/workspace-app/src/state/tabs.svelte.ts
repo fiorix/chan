@@ -1580,6 +1580,16 @@ function leafPaneFrom(state: LayoutState, paneId: string): LeafNode | null {
   return n && n.kind === "leaf" ? n : null;
 }
 
+/// The layout's pane `id` for a gesture that names the pane it was made in,
+/// or null for a pane only Hybrid Nav's draft has: the window drew it, but
+/// it is no pane of the layout's and holds nothing there to act on. Any
+/// other id that is no pane throws, as `pane` does.
+function paneUnlessDraftOnly(id: string): LeafNode | null {
+  const draft = paneMode.active ? paneMode.draft : null;
+  if (draft && leafPaneFrom(draft, id) && !leafPaneFrom(layout, id)) return null;
+  return pane(id);
+}
+
 export function activePane(): LeafNode {
   const current = activeLayout();
   const n = current.nodes[current.activePaneId];
@@ -5207,14 +5217,18 @@ export async function closePane(
 
 /// Reorder a tab within its pane. `toIndex` is the destination index
 /// in the post-removal array (so e.g. moving tab 0 to index 2 in a
-/// list of 4 tabs lands the tab as the new index 2).
+/// list of 4 tabs lands the tab as the new index 2). `onSide` is the side
+/// reordered, the pane's visible one unless given. A pane only Hybrid Nav's
+/// draft has holds no tab of the layout's, so nothing is reordered there.
 export function reorderTab(
   paneId: string,
   tabId: string,
   toIndex: number,
-  side: PaneSide = paneSide(pane(paneId)),
+  onSide?: PaneSide,
 ): void {
-  const p = pane(paneId);
+  const p = paneUnlessDraftOnly(paneId);
+  if (!p) return;
+  const side = onSide ?? paneSide(p);
   const tabs = mutablePaneTabs(p, side);
   const from = tabs.findIndex((t) => t.id === tabId);
   if (from < 0) return;
@@ -6291,7 +6305,9 @@ export function paneModeStagedTabIds(): Set<string> {
 }
 
 /// Move a tab from one pane to another. If `toIndex` is omitted the tab
-/// is appended. Source pane collapses if it becomes empty.
+/// is appended. Source pane collapses if it becomes empty. A pane only
+/// Hybrid Nav's draft has is no pane of the layout's, so a move from or to
+/// one moves nothing.
 export type MoveTabOptions = {
   fromSide?: PaneSide;
   toSide?: PaneSide;
@@ -6303,8 +6319,9 @@ export function moveTab(
   toIndex?: number,
   opts: MoveTabOptions = {},
 ): void {
-  const from = pane(fromPaneId);
-  const to = pane(toPaneId);
+  const from = paneUnlessDraftOnly(fromPaneId);
+  const to = paneUnlessDraftOnly(toPaneId);
+  if (!from || !to) return;
   const found = findTabInPane(from, tabId, opts.fromSide);
   if (!found) return;
   const targetSide = opts.toSide ?? paneSide(to);

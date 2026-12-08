@@ -9,7 +9,8 @@
 // nothing has to be carried from one copy to another when the mode ends. A
 // close names the pane that draws its tab, the draft's during the mode, and
 // closes the tab the layout holds, which the draft then lets go of too. So
-// does what lets a tab go after its drag to another window.
+// does what lets a tab go after its drag to another window. A reorder or a
+// move that names a pane only the draft has does nothing.
 
 import { afterEach, describe, expect, test, vi } from "vitest";
 
@@ -407,6 +408,49 @@ describe("a tab dragged to another window is let go from the pane the draft show
 
     expect({ asked, written: written(write), text: readTab("doc")?.content })
       .toEqual({ asked: [false, false, false], written: [], text: "hello and more" });
+  });
+});
+
+describe("a reorder or a move that names a pane only the draft has", () => {
+  /// `doc` and `other` in the layout's one pane; the mode, a split, and a
+  /// swap that puts both tabs in the pane only the draft has. Answers that
+  /// pane and the layout's.
+  function bothInADraftOnlyPane(): { fresh: string; root: string } {
+    resetLayout([fileTab({ id: "doc", mode: "source", content: "hello", saved: "hello" }), fileTab({ id: "other", path: "notes/b.md" })]);
+    const root = layout.rootId;
+    enterPaneMode();
+    paneModeSplit("row");
+    const fresh = paneMode.draft!.activePaneId;
+    paneModeSwap("left");
+    expect({ inLayout: fresh in layout.nodes, shown: (paneMode.draft!.nodes[fresh] as LeafNode).tabs.map((t) => t.id) })
+      .toEqual({ inLayout: false, shown: ["doc", "other"] });
+    return { fresh, root };
+  }
+
+  /// The tab ids each tree holds, pane by pane.
+  function placed(): unknown {
+    const ids = (state: typeof layout) =>
+      Object.fromEntries(Object.values(state.nodes).flatMap((n) => (n.kind === "leaf" ? [[n.id, n.tabs.map((t) => t.id)]] : [])));
+    return { layout: ids(layout), draft: ids(paneMode.draft!) };
+  }
+
+  test("does nothing", () => {
+    const { fresh, root } = bothInADraftOnlyPane();
+    const before = placed();
+
+    reorderTab(fresh, "doc", 1);
+    moveTab(fresh, "doc", root);
+    moveTab(root, "doc", fresh);
+
+    expect(placed()).toEqual(before);
+  });
+
+  test("an id that is no pane of either tree still throws", () => {
+    bothInADraftOnlyPane();
+
+    expect(() => reorderTab("no-such-pane", "doc", 1)).toThrow("not a pane: no-such-pane");
+    expect(() => moveTab("no-such-pane", "doc", layout.rootId)).toThrow("not a pane: no-such-pane");
+    expect(() => moveTab(layout.rootId, "doc", "no-such-pane")).toThrow("not a pane: no-such-pane");
   });
 });
 

@@ -10,7 +10,8 @@
 // name, and settling it leaves the draft fresh. The dock toggles commit first.
 // The strip's close button closes a file tab wherever the draft shows it, and
 // Enter then finds the draft stale. A tab closed during the mode leaves the
-// draft too, and its text is not sent again.
+// draft too, and its text is not sent again. No strip tab is dragged while
+// the mode is up.
 // A draft gone stale answers only Escape and h. Outside it, the spawn commands
 // and the new-terminal chord open at the focused tab's folder, and the pane
 // commands close tabs, panes and empty sides. Cmd+W closes a tab the same way
@@ -555,6 +556,58 @@ describe("the strip's close button on a file tab the draft moved", () => {
     closeButton(fresh)!.click();
 
     await closedForGood();
+  });
+});
+
+describe("the strip's tabs while the mode is up", () => {
+  /// What a drag carries, as the page fills it in at dragstart.
+  function dragData() {
+    const store = new Map<string, string>();
+    return {
+      effectAllowed: "",
+      dropEffect: "",
+      setData: (type: string, value: string) => void store.set(type, value),
+      getData: (type: string) => store.get(type) ?? "",
+      setDragImage: () => {},
+      get types() {
+        return [...store.keys()];
+      },
+    };
+  }
+
+  /// Start a drag on the doc's strip tab, end it with no drop taken, and
+  /// answer the types it carried.
+  function dragStarted(): string[] {
+    const data = dragData();
+    for (const type of ["dragstart", "dragend"]) {
+      const event = new Event(type, { bubbles: true, cancelable: true });
+      Object.defineProperty(event, "dataTransfer", { value: data });
+      stripTab().dispatchEvent(event);
+    }
+    return data.types;
+  }
+
+  function stripTab(): HTMLElement {
+    return document.querySelector<HTMLElement>('.tab[title="notes/a.md"]')!;
+  }
+
+  test("are not draggable and start no tab drag, fresh or stale, and are again once the mode ends", async () => {
+    await twoPanes();
+    expect({ draggable: stripTab().getAttribute("draggable"), carries: dragStarted().length > 0 })
+      .toEqual({ draggable: "true", carries: true });
+    await enterHybridNav();
+
+    const fresh = { draggable: stripTab().getAttribute("draggable"), carries: dragStarted() };
+    paneMode.stale = true;
+    await settle();
+    const stale = { draggable: stripTab().getAttribute("draggable"), carries: dragStarted() };
+    await keys("Escape");
+
+    expect({ fresh, stale, after: stripTab().getAttribute("draggable") }).toEqual({
+      fresh: { draggable: "false", carries: [] },
+      stale: { draggable: "false", carries: [] },
+      after: "true",
+    });
   });
 });
 
