@@ -493,6 +493,9 @@ export class SceneSession {
   /// what it took to the file at this path, which is not the file the tab
   /// goes with (`settleMarkAtEnd`).
   private leavingPath = false;
+  /// The server closed this session (its `closed` frame): no session of its
+  /// is left to write what it took (`settleMarkAtEnd`).
+  private closedByServer = false;
   /// Whether this session has ended once, by a stop for good or a release.
   private ended = false;
   /// The save error this session wrote: for a flush the server could not
@@ -1180,11 +1183,12 @@ export class SceneSession {
   /// The tab of a live board reads saved at each ack, before the authority
   /// has written the file. An end leaves that write to the server, and the
   /// tab unmarked, wherever a session of the server's is left to make it into
-  /// the file the tab is on. Two ends leave none. An attach the server
-  /// refuses for good attached the page to no session. And a rename takes the
-  /// tab to a file the session at the path it left does not write. Where
-  /// such an end finds changes the authority took and has not said it wrote,
-  /// the tab is marked unsaved: it reads unsaved, keeps its recovery record,
+  /// the file the tab is on. Three ends leave none. An attach the server
+  /// refuses for good attached the page to no session. The server's `closed`
+  /// says it has let its session go. And a rename takes the tab to a file the
+  /// session at the path it left does not write. Where such an end finds
+  /// changes the authority took and has not said it wrote, the tab is marked
+  /// unsaved: it reads unsaved, keeps its recovery record,
   /// and its close saves or asks, until a session's flush or snapshot says
   /// the scene is written or the files route takes a save. A line the tab
   /// already has (a write error) stands, and otherwise the line says what the
@@ -1204,7 +1208,7 @@ export class SceneSession {
   private settleMarkAtEnd(): void {
     if (this.ended) return;
     this.ended = true;
-    if (!this.attachRefused && !this.leavingPath) return;
+    if (!this.attachRefused && !this.leavingPath && !this.closedByServer) return;
     if (!this.boardAdopted || !this.serverDirty) return;
     const unconfirmed = this.tab.content === this.tab.saved
       ? DOC_SAVE_SENTENCES.stoppedUnwritten
@@ -1563,7 +1567,9 @@ export class SceneSession {
         return;
       case "closed":
         // Registry-initiated teardown (storage reset, shutdown): stop
-        // for good, classic behaviors resume.
+        // for good, classic behaviors resume. No session of the server's is
+        // left to write what this one took (`settleMarkAtEnd`).
+        this.closedByServer = true;
         this.stopRetrying();
         this.setStatus("off");
         this.releaseUnaccepted();
@@ -1734,12 +1740,24 @@ export class SceneSession {
 
   private onFlush(f: Extract<ServerFrame, { type: "flush" }>): void {
     if (f.error !== undefined) {
-      // Repeated flush failure server-side; the session stays alive
-      // (content safe in memory and on every client), so the board stays
-      // and the save line says the file lacks it. Any pending save falls
-      // back through the degrade path.
+      // Repeated flush failure server-side, or a close of the session over a
+      // scene its file does not hold (`closed` follows); a session that stays
+      // alive keeps the content in memory and on every client, so the board
+      // stays and the save line says the file lacks it. Any pending save
+      // falls back through the degrade path. The server holds changes it
+      // could not write, whatever the page last heard of its dirty flag.
+      // Where a board has adopted this session's scene the tab's buffer
+      // mirrors them and reads saved at each ack, so the tab is marked
+      // unsaved, whether or not a save waits, as a document's is: it keeps
+      // its recovery record and its close saves or asks, until a flush or a
+      // snapshot says the scene is written or the files route takes a save.
+      // A tab no board mirrored holds none of those changes, and marked
+      // unsaved it would be a classic write's to put over the authority's
+      // scene: it has the line alone.
       this.flushError = `the server could not write it (${f.error})`;
-      this.tab.saveError = this.flushError;
+      if (f.dirty) this.serverDirty = true;
+      if (this.boardAdopted) withholdLiveSave(this.tab, this.flushError);
+      else this.tab.saveError = this.flushError;
       for (const w of this.flushWaiters.splice(0)) {
         clearTimeout(w.timer);
         w.resolve(false);

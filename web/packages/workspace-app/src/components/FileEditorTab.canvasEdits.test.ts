@@ -1252,7 +1252,7 @@ describe("a live drawing", () => {
   /// held and run here, in their order, so the board shows the snapshot's
   /// appState when this answers and no test waits for a task to see it.
   async function attachedDrawing({ shown = false } = {}) {
-    const { pane, tab, reads } = await loadedTab("notes/live.excalidraw", DRAWING);
+    const { pane, tab, reads, write } = await loadedTab("notes/live.excalidraw", DRAWING);
     const { board } = await mountBoard(tab);
     if (shown) board.holdRenders();
     await board.start();
@@ -1265,7 +1265,7 @@ describe("a live drawing", () => {
     });
     expect(tab.doc?.state).toBe("attached");
     if (shown) await board.render();
-    return { pane, tab, board, socket, reads };
+    return { pane, tab, board, socket, reads, write };
   }
 
   test("a mounted board acquires its scene session after a classic save settles", async () => {
@@ -1863,6 +1863,40 @@ describe("a live drawing", () => {
         renamed: { dirty: true, mark: true },
         dirty: false, mark: false, pushed: [], board: ["on-disk", "stroke"],
       });
+    });
+  });
+
+  // chan-server closes a session over a scene its file does not hold with a
+  // flush frame that carries the error, then `closed`: no session of its is
+  // left to write the stroke.
+  test("a stroke the authority took, then the close of its session over a scene its file does not hold: the board keeps the stroke, the tab reads unsaved, and its close writes the stroke or asks", async () => {
+    const { pane, tab, board, socket, write } = await attachedDrawing();
+    write.mockRejectedValue(new Error("offline"));
+    vi.useFakeTimers();
+    board.stroke(STROKE);
+    await vi.advanceTimersByTimeAsync(250);
+    socket.frame({ type: "push-ok", version: 2, changed: true });
+    await vi.advanceTimersByTimeAsync(0);
+    const taken = { dirty: isDirty(tab), mark: tab.unresolvedLiveSave === true };
+    socket.frame({ type: "flush", dirty: true, error: "the drawing session closed before its scene was written to the file" });
+    socket.frame({ type: "closed", reason: "reset" });
+    await vi.advanceTimersByTimeAsync(0);
+    const closed = { dirty: isDirty(tab), mark: tab.unresolvedLiveSave === true, state: tab.doc?.state };
+    const closing = closeTab(pane.id, tab.id);
+    await vi.advanceTimersByTimeAsync(1000);
+    const asked = confirmState.open;
+    if (asked) resolveConfirm(false);
+    await closing;
+    vi.useRealTimers();
+
+    expect({ taken, closed, board: shownIds(board), wrote: write.mock.calls.map((call) => String(call[1]).includes('"stroke"')),
+      asked, open: readTab(tab.id) !== undefined }).toEqual({
+      taken: { dirty: false, mark: false },
+      closed: { dirty: true, mark: true, state: "off" },
+      board: ["on-disk", "stroke"],
+      wrote: [true],
+      asked: true,
+      open: true,
     });
   });
 

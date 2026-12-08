@@ -1714,6 +1714,142 @@ describe("a drawing whose session ends over strokes the server has not written",
   });
 });
 
+// chan-server says a write it could not make with a flush frame that carries
+// the error: after repeated failures, and at a close of the session over a
+// scene its file does not hold, where `closed` follows. Its session then holds
+// a stroke the file lacks, or is gone with it.
+describe("a drawing whose server says it could not write a stroke it took, or closes over it", () => {
+  const STROKE = sceneBufferWith("stroke");
+  const SENTENCES = DOC_SAVE_SENTENCES;
+  const CLOSED_UNWRITTEN = "the drawing session closed before its scene was written to the file";
+
+  /// A board that drew a stroke, mirrored it into the buffer and heard the
+  /// authority take it: the tab reads saved, and no flush has said the file
+  /// holds the stroke.
+  function taken() {
+    const [tab] = installTabs([sceneTab()]);
+    const f = attached(tab!);
+    f.binding.pending.push(elem("stroke", 2));
+    f.binding.flushPendingLocal();
+    tab!.content = STROKE;
+    f.session.bufferMirrored();
+    f.sock.frame({ type: "push-ok", version: 1, changed: true });
+    return { tab: tab!, id: tab!.id, ...f };
+  }
+  const reads = (id: string) => {
+    const t = readTab(id)!;
+    return { unsaved: isDirty(t), mark: t.unresolvedLiveSave === true, line: t.saveError ?? null, state: t.doc?.state ?? null };
+  };
+  /// What the board holds: no frame took the stroke off it, and the session
+  /// has not seeded it again.
+  const board = (f: ReturnType<typeof taken>) => ({ seeded: f.binding.snapshots.length, updates: f.binding.updates.length });
+  const errorLine = (error: string) => `the server could not write it (${error})`;
+
+  /// The close of the tab: whether it asks, and what it wrote before.
+  async function closeAsks(f: ReturnType<typeof taken>, write: ReturnType<typeof vi.spyOn>) {
+    const closing = closeTab("pane-scene-test", f.id);
+    await vi.advanceTimersByTimeAsync(SCENE_FLUSH_TIMEOUT_MS + SCENE_FALLBACK_SETTLE_MS + 1);
+    const asked = confirmState.open;
+    if (asked) resolveConfirm(false);
+    await closing;
+    return { asked, open: readTab(f.id) !== undefined, writes: write.mock.calls.length };
+  }
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+  });
+
+  test("a write error the server reports over a stroke it took: the tab reads unsaved with the error as its line, the board keeps the stroke, and the close asks", async () => {
+    const write = vi.spyOn(api, "write").mockRejectedValue(new Error("offline"));
+    const f = taken();
+    const before = reads(f.id);
+    f.sock.frame({ type: "flush", dirty: true, error: "disk full" });
+
+    expect({ before, after: reads(f.id), board: board(f), close: await closeAsks(f, write) }).toEqual({
+      before: { unsaved: false, mark: false, line: null, state: "attached" },
+      after: { unsaved: true, mark: true, line: errorLine("disk full"), state: "attached" },
+      board: { seeded: 1, updates: 0 },
+      close: { asked: true, open: true, writes: 1 },
+    });
+  });
+
+  test("the close of the server's session over a stroke its file does not hold: its error and then closed leave the tab unsaved with that error, and the files route's save writes the stroke and ends the mark", async () => {
+    const write = vi.spyOn(api, "write").mockResolvedValue({ mtime: 3, mtime_ns: "3000000000" });
+    const f = taken();
+    f.sock.frame({ type: "flush", dirty: true, error: CLOSED_UNWRITTEN });
+    f.sock.frame({ type: "closed", reason: "reset" });
+    const after = { ...reads(f.id), board: board(f), redials: sockets.length - 1 };
+    await saveTab(f.tab);
+
+    expect({ after, wrote: String(write.mock.calls[0]?.[1]), saved: reads(f.id) }).toEqual({
+      after: { unsaved: true, mark: true, line: errorLine(CLOSED_UNWRITTEN), state: "off", board: { seeded: 1, updates: 0 }, redials: 0 },
+      wrote: STROKE,
+      saved: { unsaved: false, mark: false, line: null, state: "off" },
+    });
+  });
+
+  test("a closed frame over a stroke the server took, with no word that it wrote it: the tab reads unsaved, and the close asks", async () => {
+    const write = vi.spyOn(api, "write").mockRejectedValue(new Error("offline"));
+    const f = taken();
+    f.sock.frame({ type: "closed", reason: "shutdown" });
+
+    expect({ after: reads(f.id), close: await closeAsks(f, write) }).toEqual({
+      after: { unsaved: true, mark: true, line: SENTENCES.stoppedUnwritten, state: "off" },
+      close: { asked: true, open: true, writes: 1 },
+    });
+  });
+
+  // The error says the server holds what it could not write, whatever its
+  // last flush said: a Reload from disk would discard it.
+  test("a write error heard after a flush said the scene written: the tab reads unsaved, and the session counts the scene unwritten", () => {
+    const f = taken();
+    f.sock.frame({ type: "flush", dirty: false, mtime_ns: "2000000000" });
+    const written = { ...reads(f.id), unflushed: isDocUnflushed(f.id) };
+    f.sock.frame({ type: "flush", dirty: true, error: "disk full" });
+
+    expect({ written, errored: { ...reads(f.id), unflushed: isDocUnflushed(f.id) } }).toEqual({
+      written: { unsaved: false, mark: false, line: null, state: "attached", unflushed: false },
+      errored: { unsaved: true, mark: true, line: errorLine("disk full"), state: "attached", unflushed: true },
+    });
+  });
+
+  test("a flush that says the scene is written after a write error ends the mark", () => {
+    const f = taken();
+    f.sock.frame({ type: "flush", dirty: true, error: "disk full" });
+    f.sock.frame({ type: "flush", dirty: false, mtime_ns: "2000000000" });
+
+    expect(reads(f.id)).toEqual({ unsaved: false, mark: false, line: null, state: "attached" });
+  });
+
+  // Guards: a scene the authority said it wrote is in the file, and a session
+  // no board has adopted the scene of holds nothing the tab's buffer has.
+  test("a closed frame over a stroke the server said it wrote marks nothing", () => {
+    const f = taken();
+    f.sock.frame({ type: "flush", dirty: false, mtime_ns: "2000000000" });
+    f.sock.frame({ type: "closed", reason: "reset" });
+
+    expect(reads(f.id)).toEqual({ unsaved: false, mark: false, line: null, state: "off" });
+  });
+
+  test("a write error and a closed frame on a session no board has adopted the scene of: the line says the error, and nothing is marked", () => {
+    const [tab] = installTabs([sceneTab()]);
+    acquireSceneSession(tab!);
+    const sock = lastSocket();
+    sock.open();
+    sock.frame(snap([]));
+    sock.frame({ type: "update", version: 1, elements: [elem("theirs", 2)] });
+    sock.frame({ type: "flush", dirty: true, error: "disk full" });
+    const errored = reads(tab!.id);
+    sock.frame({ type: "closed", reason: "reset" });
+
+    expect({ errored, closed: reads(tab!.id) }).toEqual({
+      errored: { unsaved: false, mark: false, line: errorLine("disk full"), state: "attached" },
+      closed: { unsaved: false, mark: false, line: errorLine("disk full"), state: "off" },
+    });
+  });
+});
+
 describe("an authority that holds no file, met at a socket's first snapshot", () => {
   /// A session for `tab` with a board bound, its socket open and greeted and
   /// no snapshot yet. `pending` are elements the board holds that no
