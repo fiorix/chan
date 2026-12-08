@@ -3034,6 +3034,12 @@ scenario_proxydown() {
     kill "$pid" 2>/dev/null
     rm -f "$WORK/pids/relay-p2.pid"
     log "proxydown: relay-p2 killed; p2's control stream is dead"
+    # The controller keeps a disconnected proxy's rows in the aggregate for
+    # its reconnect window (CONVERGENCE_WINDOW, 30 s,
+    # gateway/crates/devserver-control/src/state.rs) and drops them on the
+    # next tick (TICK_INTERVAL, 1 s, actor.rs). The drain check below is
+    # bounded from this kill by that window, the tick and a 15 s margin.
+    local drain_deadline=$((SECONDS + 30 + 1 + 15))
 
     local unready=0 code i
     for _ in $(seq 75); do
@@ -3085,11 +3091,12 @@ scenario_proxydown() {
 
     # Only p2's registrations leave the aggregate.
     local gone=0
-    for _ in $(seq 50); do
+    while :; do
         [ -z "$(tunnel_field "$DS_B" proxy_id)" ] && {
             gone=1
             break
         }
+        [ "$SECONDS" -lt "$drain_deadline" ] || break
         sleep 0.4
     done
     if [ "$gone" = 1 ] && [ "$(tunnel_field "$DS_A" proxy_id)" = "p1" ] &&
