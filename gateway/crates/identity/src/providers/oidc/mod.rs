@@ -73,6 +73,10 @@ pub struct OidcTuning {
     /// After this age a discovery copy is refreshed in the background while
     /// it keeps serving; the key set is fetched again at the same age.
     pub discovery_max_age: Duration,
+    /// A discovery copy this old is no longer served, however its refreshes
+    /// fail: the next sign-in fetches discovery in line, so an issuer that
+    /// stays down for this long makes sign-in unavailable.
+    pub discovery_ceiling: Duration,
     /// After a failed discovery fetch with no copy to serve, sign-in
     /// answers unavailable at once for this long.
     pub failure_period: Duration,
@@ -88,6 +92,7 @@ impl Default for OidcTuning {
     fn default() -> Self {
         Self {
             discovery_max_age: Duration::from_secs(3600),
+            discovery_ceiling: Duration::from_secs(24 * 3600),
             failure_period: Duration::from_secs(10),
             jwks_min_refetch: Duration::from_secs(60),
             deadline: Duration::from_secs(12),

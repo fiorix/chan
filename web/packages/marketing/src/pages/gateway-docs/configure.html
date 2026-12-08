@@ -99,6 +99,8 @@ sudo systemctl enable --now chan-gateway-profile chan-gateway-identity \
       <li>The issuer URL must match the <code>issuer</code> of its discovery document byte for byte, trailing slash included. Every linked account stores it, so changing its spelling, even to an equivalent URL, cuts every existing link.</li>
       <li>A wrong client secret shows only at the first OAuth2 sign-in through the issuer, as <code>oidc token request refused</code> in identity's log with the status and error code the issuer answered, such as <code>status=401</code> and <code>error=invalid_client</code>.</li>
       <li>identity reads the client secret once, at start. To rotate it, have the issuer accept the old and the new secret until identity restarts with the new one.</li>
+      <li>identity reads the issuer's discovery document again after an hour, and never uses a copy older than 24 hours, so an issuer that stays down for a day stops OAuth2 sign-in through it until it returns. It uses the issuer's keys for at most an hour, and fetches them again for a token signed with a key it lacks at most once a minute.</li>
+      <li>After a failed read with no usable copy, <code>/auth/oidc</code> answers <code>503</code> at once for 10 seconds. One callback's whole exchange with the issuer is bounded at 12 seconds.</li>
     </ul>
   </details>
 </section>

@@ -1071,6 +1071,84 @@ async fn a_stale_discovery_keeps_serving_while_one_task_refreshes_it() {
 }
 
 #[tokio::test]
+async fn a_failing_refresh_serves_the_copy_until_the_ceiling_then_recovers() {
+    // Every period here is at least 400 ms, so a stall of a few hundred
+    // milliseconds moves no step across another.
+    let failure_period = Duration::from_millis(1600);
+    let ceiling = Duration::from_millis(6000);
+    let tuning = OidcTuning {
+        discovery_max_age: Duration::from_millis(400),
+        discovery_ceiling: ceiling,
+        failure_period,
+        ..OidcTuning::default()
+    };
+    let app = TestApp::with(FakeIssuer::start().await, tuning).await;
+    let fetched = Instant::now();
+    let first = Client::new(&app).get("/auth/oidc").await;
+    assert!(first.location.starts_with(&app.issuer.url("/authorize?")));
+
+    // Discovery fails from here on; the reset also clears the recorded
+    // requests, so each one counted below is a refresh attempt.
+    app.issuer.server.reset().await;
+    Mock::given(method("GET"))
+        .and(path(DISCOVERY_PATH))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&app.issuer.server)
+        .await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+
+    // Every stale read is served from the copy, and the refreshes behind
+    // them start at least a failure period apart: at most three in 3.6 s.
+    let window = Instant::now() + Duration::from_millis(3600);
+    let mut reads = 0;
+    while Instant::now() < window {
+        let sent = Client::new(&app).get("/auth/oidc").await;
+        assert_eq!(sent.status, StatusCode::SEE_OTHER, "{:?}", sent.body);
+        assert!(sent.location.starts_with(&app.issuer.url("/authorize?")));
+        reads += 1;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // The last read's refresh lands; no read starts another meanwhile.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let attempts = app.issuer.received(DISCOVERY_PATH).await.len();
+    assert!(
+        (2..=3).contains(&attempts),
+        "{attempts} refreshes behind {reads} reads"
+    );
+
+    // Past the ceiling, and past the last failure's period, the copy is
+    // not served: the read fetches in line and answers unavailable.
+    let past = (fetched + ceiling + Duration::from_millis(400))
+        .max(Instant::now() + failure_period + Duration::from_millis(400));
+    tokio::time::sleep_until(past.into()).await;
+    let sent = Client::new(&app).get("/auth/oidc").await;
+    assert_eq!(sent.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(sent.body, json!({ "error": UNAVAILABLE }));
+    assert_eq!(
+        app.issuer.received(DISCOVERY_PATH).await.len(),
+        attempts + 1
+    );
+    // Within the failure period that answer repeats without a fetch.
+    let sent = Client::new(&app).get("/auth/oidc").await;
+    assert_eq!(sent.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        app.issuer.received(DISCOVERY_PATH).await.len(),
+        attempts + 1
+    );
+
+    // The issuer comes back; after the failure period sign-in works again.
+    app.issuer.server.reset().await;
+    app.issuer.mount_discovery(app.issuer.discovery()).await;
+    app.issuer.mount_jwks(vec![app.issuer.key.jwk(KID)]).await;
+    tokio::time::sleep(failure_period + Duration::from_millis(400)).await;
+    let sent = Client::new(&app).get("/auth/oidc").await;
+    assert_eq!(sent.status, StatusCode::SEE_OTHER, "{:?}", sent.body);
+    assert!(sent.location.starts_with(&app.issuer.url("/authorize?")));
+    assert_eq!(app.issuer.received(DISCOVERY_PATH).await.len(), 1);
+    app.cleanup().await;
+}
+
+#[tokio::test]
 async fn an_exchange_past_the_deadline_answers_bad_gateway() {
     let tuning = OidcTuning {
         deadline: Duration::from_millis(300),

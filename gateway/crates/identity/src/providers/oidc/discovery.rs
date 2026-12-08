@@ -3,11 +3,12 @@
 //! Nothing is fetched at startup, so an unreachable issuer never stops the
 //! service: only this provider's sign-in waits for discovery to succeed. A
 //! good discovery copy is served until it is older than the maximum age,
-//! then served while one background task refreshes it. Readers take only a
-//! short synchronous lock; fetches are single-flight behind their own async
-//! locks. After a failed fetch with no good copy to serve, sign-in answers
-//! unavailable at once for the failure period instead of queueing another
-//! fetch behind every request.
+//! then served while one background task refreshes it, and never once it is
+//! older than the ceiling, when the next reader fetches in line. Readers
+//! take only a short synchronous lock; fetches are single-flight behind
+//! their own async locks. After a failed fetch with no good copy to serve,
+//! sign-in answers unavailable at once for the failure period instead of
+//! queueing another fetch behind every request.
 
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -235,6 +236,14 @@ impl IssuerState {
         let asked_at = Instant::now();
         let cached = {
             let mut cache = self.cache();
+            // Past the ceiling the copy is dropped, so every path below
+            // treats the issuer as never read: the first fetch is in line,
+            // and its failure answers unavailable.
+            if cache.discovery.as_ref().is_some_and(|current| {
+                current.fetched_at.elapsed() >= self.tuning.discovery_ceiling
+            }) {
+                cache.discovery = None;
+            }
             match cache.discovery.clone() {
                 Some(current) => {
                     let refresh = current.fetched_at.elapsed() >= self.tuning.discovery_max_age
@@ -485,14 +494,18 @@ mod tests {
     /// A state for the loopback `issuer` with a copy of its discovery that
     /// is stale at once.
     fn stale_state(issuer: &str) -> Arc<IssuerState> {
-        let transport = Transport {
-            loopback_http: true,
-        };
-        let issuer = Issuer::parse_with(issuer, transport).unwrap();
         let tuning = OidcTuning {
             discovery_max_age: Duration::ZERO,
             ..OidcTuning::default()
         };
+        state_with_copy(issuer, tuning)
+    }
+
+    fn state_with_copy(issuer: &str, tuning: OidcTuning) -> Arc<IssuerState> {
+        let transport = Transport {
+            loopback_http: true,
+        };
+        let issuer = Issuer::parse_with(issuer, transport).unwrap();
         let base = issuer.as_str().to_owned();
         let document = json!({
             "issuer": base,
@@ -525,6 +538,35 @@ mod tests {
         // So a later stale read starts another refresh.
         assert!(state.discovery().await.is_some());
         assert!(state.cache().refreshing);
+    }
+
+    #[tokio::test]
+    async fn a_copy_past_the_ceiling_is_not_served_and_discovery_is_fetched_in_line() {
+        // Bound but not listening, so a connection is refused at once.
+        let refused = tokio::net::TcpSocket::new_v4().unwrap();
+        refused.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let issuer = format!("http://{}", refused.local_addr().unwrap());
+
+        // Stale but under the ceiling: the copy serves and a refresh starts.
+        let state = stale_state(&issuer);
+        assert!(state.discovery().await.is_some());
+
+        let state = state_with_copy(
+            &issuer,
+            OidcTuning {
+                discovery_max_age: Duration::ZERO,
+                discovery_ceiling: Duration::ZERO,
+                ..OidcTuning::default()
+            },
+        );
+        assert!(state.discovery().await.is_none());
+        let cache = state.cache();
+        assert!(cache.discovery.is_none());
+        assert!(cache.discovery_failed_at.is_some());
+        assert!(
+            !cache.refreshing,
+            "the fetch ran in line, not in the background"
+        );
     }
 
     #[test]
