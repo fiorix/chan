@@ -50,6 +50,7 @@ import { isExcalidraw } from "./fileTypes";
 import { readStorageFlag } from "./storage";
 import { windowCaps } from "./windowCaps";
 import {
+  DOC_SAVE_SENTENCES,
   liveFileTabById,
   checkFileAfterRefusedAttach,
   draftHoldsClosedFileTab,
@@ -59,6 +60,7 @@ import {
   noteSavedStat,
   registerLiveSessionKind,
   setTabDocState,
+  withholdLiveSave,
   withholdUnresolvedLiveSave,
   type DocSyncStatus,
   type FileTab,
@@ -454,6 +456,19 @@ export class SceneSession {
   /// the conflict where a resolution's answer says another
   /// (`takesResolution`).
   private shadowConflicted = false;
+  /// The server refused an attach for good: an error frame no redial changes,
+  /// which answers no push of this session's. It attached the page to no
+  /// session, so none of its is known to hold, or to be about to write, the
+  /// scene this session heard it take (`settleMarkAtEnd`). A push refused for
+  /// good is another matter: the session that refused it holds what it took
+  /// before and writes it.
+  private attachRefused = false;
+  /// A rename is taking the tab from this session's path. The server writes
+  /// what it took to the file at this path, which is not the file the tab
+  /// goes with (`settleMarkAtEnd`).
+  private leavingPath = false;
+  /// Whether this session has ended once, by a stop for good or a release.
+  private ended = false;
   /// The save error this session wrote: for a flush the server could not
   /// make, or for a save it refused for want of a board. A flush that lands
   /// clears it, and only it: an error the classic save wrote stays until a
@@ -948,7 +963,9 @@ export class SceneSession {
   /// re-acquire; an immediate release (tab close, rename rekey, file
   /// discard) detaches now, which also tells the server to flush
   /// promptly. A release made while the tab loads ends the appState claim.
-  release(opts?: { immediate?: boolean }): void {
+  /// `leavingPath` says a rename is taking the tab from this session's path.
+  release(opts?: { immediate?: boolean; leavingPath?: boolean }): void {
+    if (opts?.leavingPath) this.leavingPath = true;
     // A tab that reads its file again puts the file in the place of the
     // buffer a claim was picked on, so the claim ends with that buffer: the
     // session its host acquires again inside the linger replays none of it.
@@ -1099,9 +1116,48 @@ export class SceneSession {
   }
 
   /// A session that stops retrying has no authority left to confirm a claim.
+  /// The stop is an end of the session, and its first end settles the tab's
+  /// unsaved mark.
   private stopRetrying(): void {
+    this.settleMarkAtEnd();
     this.retryStopped = true;
     this.appStateClaim = null;
+  }
+
+  /// The unsaved mark where this session ends: a stop for good or a release.
+  /// The tab of a live board reads saved at each ack, before the authority
+  /// has written the file. An end leaves that write to the server, and the
+  /// tab unmarked, wherever a session of the server's is left to make it into
+  /// the file the tab is on. Two ends leave none. An attach the server
+  /// refuses for good attached the page to no session. And a rename takes the
+  /// tab to a file the session at the path it left does not write. Where
+  /// such an end finds changes the authority took and has not said it wrote,
+  /// the tab is marked unsaved: it reads unsaved, keeps its recovery record,
+  /// and its close saves or asks, until a session's flush or snapshot says
+  /// the scene is written or the files route takes a save. A line the tab
+  /// already has (a write error) stands, and otherwise the line says what the
+  /// server did not confirm: writing a scene the tab shows as saved, or the
+  /// tab's last edits. What the board holds that no authority took is unsaved
+  /// by the tab's own text, and a push in doubt has the mark its lost socket
+  /// set.
+  ///
+  /// Only where a board has adopted this session's scene: the buffer of a
+  /// tab no board mirrored holds nothing the session took, and marked unsaved
+  /// it would be a classic write's to put over what the authority holds. A
+  /// first dial refused for good has heard no server either.
+  ///
+  /// At the first end only. A later one (a release after a stop) has heard
+  /// nothing since, while the classic path that owns the saves from the first
+  /// end may have written the scene.
+  private settleMarkAtEnd(): void {
+    if (this.ended) return;
+    this.ended = true;
+    if (!this.attachRefused && !this.leavingPath) return;
+    if (!this.boardAdopted || !this.serverDirty) return;
+    const unconfirmed = this.tab.content === this.tab.saved
+      ? DOC_SAVE_SENTENCES.stoppedUnwritten
+      : DOC_SAVE_SENTENCES.stoppedUnpushed;
+    withholdLiveSave(this.tab, this.tab.saveError ?? unconfirmed);
   }
 
   private foldIntoShadow(el: WireElement): void {
@@ -1346,6 +1402,8 @@ export class SceneSession {
           return;
         }
         if (f.reason !== undefined && PERMANENT_ERROR_REASONS.has(f.reason)) {
+          // With no push on the wire the refusal answers the attach.
+          this.attachRefused = !this.pushInFlight;
           this.stopRetrying();
           this.degrade();
           // An attach refused for good can be one that found no file.
@@ -1481,7 +1539,26 @@ export class SceneSession {
     this.binding?.flushPendingLocal();
     this.finishDeferredReplay();
     this.offerAppStateClaim();
+    this.endMarkWhereWritten();
     this.checkFlushWaiters();
+  }
+
+  /// End the tab's unsaved mark at a snapshot that says the file holds the
+  /// scene the tab shows. No flush follows a clean snapshot, so the mark an
+  /// earlier session's end left (a rename over changes the server had not
+  /// written, a push lost with its socket) would stand on a board whose
+  /// authority says everything is written. The snapshot says so where it is
+  /// clean and names the file's time, and it says it of the tab's scene only
+  /// where a bound board took it and holds nothing past it: what the board
+  /// held beyond the snapshot went out in the push the replay was followed
+  /// by, or is still the board's, and the mark then waits for that push's
+  /// flush. A session with no board speaks for no buffer, and one that is not
+  /// attached owns no mark.
+  private endMarkWhereWritten(): void {
+    if (this.status !== "attached" || this.binding === null) return;
+    if (this.serverDirty || this.tab.savedMtimeNs == null) return;
+    if (!this.allLocalConfirmed() || this.tab.content !== this.tab.saved) return;
+    clearUnresolvedLiveSave(this.tab);
   }
 
   private onUpdate(f: Extract<ServerFrame, { type: "update" }>): void {
@@ -1624,6 +1701,7 @@ export class SceneSession {
   // ---- teardown --------------------------------------------------------
 
   private destroy(): void {
+    this.settleMarkAtEnd();
     this.closedByUs = true;
     this.disposeWake?.();
     this.disposeWake = null;
@@ -1697,7 +1775,7 @@ export function acquireSceneSession(tab: FileTab): SceneSession | null {
 /// immediate for tab close, rename rekey, and file discard.
 export function releaseSceneSession(
   tabId: string,
-  opts?: { immediate?: boolean },
+  opts?: { immediate?: boolean; leavingPath?: boolean },
 ): void {
   registry.get(tabId)?.release(opts);
 }
@@ -1746,8 +1824,8 @@ registerLiveSessionKind({
     await session.awaitPushSettled();
     return session.fallbackSettlement() === "settled" ? "degraded" : "unresolved";
   },
-  release(tabId: string, immediate: boolean) {
-    releaseSceneSession(tabId, { immediate });
+  release(tabId: string, immediate: boolean, leavingPath?: boolean) {
+    releaseSceneSession(tabId, { immediate, leavingPath });
   },
   savePaused(tabId: string) {
     return registry.get(tabId)?.isOutagePaused() ?? false;

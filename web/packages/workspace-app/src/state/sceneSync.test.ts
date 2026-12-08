@@ -38,6 +38,7 @@ import {
   closePane,
   closeTab,
   commitPaneMode,
+  DOC_SAVE_SENTENCES,
   enterPaneMode,
   forceReloadFromDisk,
   isDocAttached,
@@ -46,6 +47,7 @@ import {
   isDocUnflushed,
   isDirty,
   overwriteDiskConflict,
+  rekeyTabsForRename,
   reorderTab,
   saveTab,
   scheduleAutosave,
@@ -1407,6 +1409,301 @@ describe("lifecycle", () => {
       conflicted: tab!.diskConflicted ?? false, session: sceneSessionFor(tab!.id) === undefined,
       detached: sock.closedByClient }).toEqual({
       missing: false, content: RECREATED, mtimeNs: "3000000000", conflicted: false, session: true, detached: true,
+    });
+  });
+});
+
+// The tab of a live board reads saved at each ack, before the authority has
+// written the file. Where the session ends with no session of the server's
+// left to write what it took into the file the tab is on, nothing says the
+// file holds the tab's scene.
+describe("a drawing whose session ends over strokes the server has not written", () => {
+  const STROKE = sceneBufferWith("stroke");
+  const SENTENCES = DOC_SAVE_SENTENCES;
+
+  /// A board that drew a stroke, mirrored it into the buffer and heard the
+  /// authority take it: the tab reads saved, and no flush has said the file
+  /// holds the stroke.
+  function taken() {
+    const [tab] = installTabs([sceneTab()]);
+    const f = attached(tab!);
+    f.binding.pending.push(elem("stroke", 2));
+    f.binding.flushPendingLocal();
+    tab!.content = STROKE;
+    f.session.bufferMirrored();
+    f.sock.frame({ type: "push-ok", version: 1, changed: true });
+    return { tab: tab!, id: tab!.id, ...f };
+  }
+  const reads = (id: string) => {
+    const t = readTab(id)!;
+    return { path: t.path, unsaved: isDirty(t), mark: t.unresolvedLiveSave === true, line: t.saveError ?? null };
+  };
+  const SAVED = { path: "boards/b.excalidraw", unsaved: false, mark: false, line: null };
+  const UNWRITTEN = { path: "boards/b.excalidraw", unsaved: true, mark: true, line: SENTENCES.stoppedUnwritten };
+
+  /// The socket is lost and the redial's attach is refused for good.
+  async function refusedAtRedial(sock: FakeSocket, reason: string): Promise<void> {
+    sock.drop();
+    vi.advanceTimersByTime(600);
+    const next = lastSocket();
+    expect(next).not.toBe(sock);
+    next.open();
+    hello(next);
+    next.frame({ type: "error", reason, message: "refused" });
+    next.drop();
+    await flushMicro();
+  }
+  /// The files route finds the drawing's file where it was.
+  const fileIsThere = () => vi.spyOn(api, "read").mockResolvedValue({ path: "boards/b.excalidraw", content: SCENE_BUFFER,
+    mtime: 1, mtime_ns: MTIME, writable: true } as Awaited<ReturnType<typeof api.read>>);
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+  });
+
+  // The session that took the stroke is not there to write it, and no other
+  // will be.
+  test.each([["doc-too-large"], ["attach-failed"]])("a stroke the server took and has not written, the socket lost, and the redial refused as %s: the tab reads unsaved, and its saves are the files route's", async (reason) => {
+    fileIsThere();
+    const f = taken();
+    const before = reads(f.id);
+    await refusedAtRedial(f.sock, reason);
+
+    expect({ before, after: { ...reads(f.id), state: f.tab.doc?.state, held: isDocSavePaused(f.tab) } }).toEqual({
+      before: SAVED,
+      after: { ...UNWRITTEN, state: "degraded", held: false },
+    });
+  });
+
+  test("the files route's save of such a tab writes the scene and ends the mark, and a save that fails leaves the close asking", async () => {
+    fileIsThere();
+    const write = vi.spyOn(api, "write").mockRejectedValueOnce(new Error("offline")).mockResolvedValue({ mtime: 3, mtime_ns: "3000000000" });
+    const f = taken();
+    await refusedAtRedial(f.sock, "doc-too-large");
+    const closing = closeTab("pane-scene-test", f.id);
+    await vi.waitFor(() => expect(confirmState.open).toBe(true));
+    const asked = { writes: write.mock.calls.length, open: readTab(f.id) !== undefined, unsaved: isDirty(f.tab) };
+    resolveConfirm(false);
+    await closing;
+    await saveTab(f.tab);
+
+    expect({ asked, writes: write.mock.calls.length, wrote: String(write.mock.calls[1]?.[1]), ...reads(f.id) }).toEqual({
+      asked: { writes: 1, open: true, unsaved: true },
+      writes: 2, wrote: STROKE, ...SAVED,
+    });
+  });
+
+  test("an element the board had not handed over at that end: the line says the server did not confirm the last edits", async () => {
+    fileIsThere();
+    const f = taken();
+    f.binding.pending.push(elem("later", 2));
+    f.tab.content = bufferOf("stroke", "later");
+    f.session.bufferMirrored();
+    await refusedAtRedial(f.sock, "attach-failed");
+
+    expect(reads(f.id)).toEqual({ ...UNWRITTEN, line: SENTENCES.stoppedUnpushed });
+  });
+
+  test("a write error the server reported before that end stands as the line", async () => {
+    fileIsThere();
+    const f = taken();
+    f.sock.frame({ type: "flush", dirty: true, error: "disk full" });
+    await refusedAtRedial(f.sock, "attach-failed");
+
+    expect(reads(f.id)).toEqual({ ...UNWRITTEN, line: "the server could not write it (disk full)" });
+  });
+
+  // A push refused for good is another matter: the session that refused it
+  // holds what it took before and writes it.
+  test("a push the server refuses for good after a stroke it took: the refusal marks nothing", () => {
+    const f = taken();
+    f.binding.pending.push(elem("huge", 2));
+    f.binding.flushPendingLocal();
+    f.sock.frame({ type: "error", reason: "doc-too-large", message: "scene too big" });
+
+    expect({ state: f.tab.doc?.state, mark: f.tab.unresolvedLiveSave === true, line: f.tab.saveError ?? null }).toEqual({
+      state: "degraded", mark: false, line: null,
+    });
+  });
+
+  // Guards: a first dial the server refuses has heard no server that held the
+  // tab's scene, and a session no board has adopted the scene of holds
+  // nothing the tab's buffer has.
+  test("a first dial refused for good: the tab reads saved, as the files route left it", async () => {
+    fileIsThere();
+    const [tab] = installTabs([sceneTab()]);
+    const session = acquireSceneSession(tab!)!;
+    const binding = new FakeBinding();
+    binding.session = session;
+    session.bindCanvas(binding);
+    const sock = lastSocket();
+    sock.open();
+    hello(sock);
+    sock.frame({ type: "error", reason: "attach-failed", message: "refused" });
+    sock.drop();
+    await flushMicro();
+
+    expect({ ...reads(tab!.id), state: tab!.doc?.state }).toEqual({ ...SAVED, state: "degraded" });
+  });
+
+  test.each([
+    ["the file", "boards/b.excalidraw", "boards/moved.excalidraw", "boards/moved.excalidraw"],
+    ["its folder", "boards", "sketches", "sketches/b.excalidraw"],
+  ])("a stroke the server took and has not written, then the rename of %s: the tab reads unsaved at its new path", (_what, from, to, path) => {
+    const f = taken();
+    const before = reads(f.id);
+    rekeyTabsForRename(from, to);
+
+    expect({ before, renamed: { ...reads(f.id), session: sceneSessionFor(f.id) !== undefined, detached: f.sock.closedByClient } }).toEqual({
+      before: SAVED,
+      renamed: { ...UNWRITTEN, path, session: false, detached: true },
+    });
+  });
+
+  test("a session no board has adopted the scene of, whose authority holds changes it has not written, then the rename: the tab reads saved", () => {
+    const [tab] = installTabs([sceneTab()]);
+    acquireSceneSession(tab!);
+    const sock = lastSocket();
+    sock.open();
+    sock.frame(snap([elem("peer", 2)], { dirty: true }));
+    rekeyTabsForRename("boards/b.excalidraw", "boards/moved.excalidraw");
+
+    expect({ ...reads(tab!.id), detached: sock.closedByClient }).toEqual({ ...SAVED, path: "boards/moved.excalidraw", detached: true });
+  });
+
+  // Guards: what the authority said it wrote went with the file, and a
+  // release that leaves the tab at its path leaves the write to the server.
+  test("a stroke taken and written, then the rename: the tab reads saved at its new path", () => {
+    const f = taken();
+    f.sock.frame({ type: "flush", dirty: false, mtime_ns: "2000000000" });
+    rekeyTabsForRename("boards/b.excalidraw", "boards/moved.excalidraw");
+
+    expect(reads(f.id)).toEqual({ ...SAVED, path: "boards/moved.excalidraw" });
+  });
+
+  test("a stroke taken and not written, then a release at the same path: the tab reads saved", () => {
+    const f = taken();
+    releaseSceneSession(f.id, { immediate: true });
+
+    expect({ ...reads(f.id), detached: f.sock.closedByClient }).toEqual({ ...SAVED, detached: true });
+  });
+
+  // The mark is settled at a session's first end only: a later one heard
+  // nothing since, while the files route may have written the scene.
+  test("a refused attach, the files route's save, then the rename: the tab reads saved at its new path", async () => {
+    fileIsThere();
+    vi.spyOn(api, "write").mockResolvedValue({ mtime: 3, mtime_ns: "3000000000" });
+    const f = taken();
+    await refusedAtRedial(f.sock, "doc-too-large");
+    await saveTab(f.tab);
+    const written = reads(f.id);
+    rekeyTabsForRename("boards/b.excalidraw", "boards/moved.excalidraw");
+
+    expect({ written, renamed: reads(f.id) }).toEqual({ written: SAVED, renamed: { ...SAVED, path: "boards/moved.excalidraw" } });
+  });
+
+  describe("and the session that takes the tab at its new path", () => {
+    /// The tab after the rename, taken by a session at its new path with the
+    /// board that drew the stroke bound to it. What a board marks as the
+    /// authority's is of one session, so the stroke is the board's to offer
+    /// until this session's snapshot holds it.
+    function takenAgain(f: ReturnType<typeof taken>, heldByTheFile: WireElement[], word: Parameters<typeof snap>[1] = {}) {
+      rekeyTabsForRename("boards/b.excalidraw", "boards/moved.excalidraw");
+      const tab = readTab(f.id)!;
+      const session = acquireSceneSession(tab)!;
+      const sock = lastSocket();
+      const board = new FakeBinding();
+      board.session = session;
+      board.pending = [elem("stroke", 2)];
+      session.bindCanvas(board);
+      sock.open();
+      sock.frame(snap(heldByTheFile, word));
+      return { tab, session, sock, board };
+    }
+    const MOVED = { ...SAVED, path: "boards/moved.excalidraw" };
+    const MOVED_UNWRITTEN = { ...UNWRITTEN, path: "boards/moved.excalidraw" };
+    const pushed = (sock: FakeSocket) => sock.frames("push").map((p) => (p.elements as WireElement[]).map((el) => el.id));
+
+    test("over a file the move brought with the stroke in it: nothing is pushed, and the mark ends at the snapshot that says it is written", () => {
+      const next = takenAgain(taken(), [elem("stroke", 2)]);
+
+      expect({ ...reads(next.tab.id), pushed: pushed(next.sock), state: next.tab.doc?.state }).toEqual({
+        ...MOVED, pushed: [], state: "attached",
+      });
+    });
+
+    test("over a file that lacks the stroke: the board pushes it, and the mark ends at the flush that says it is written", () => {
+      const next = takenAgain(taken(), []);
+      const atTheSnapshot = { ...reads(next.tab.id), pushed: pushed(next.sock) };
+      next.sock.frame({ type: "push-ok", version: 1, changed: true });
+      const taken2 = reads(next.tab.id);
+      next.sock.frame({ type: "flush", dirty: false, mtime_ns: "3000000000" });
+
+      expect({ atTheSnapshot, taken: taken2, written: reads(next.tab.id) }).toEqual({
+        atTheSnapshot: { ...MOVED_UNWRITTEN, pushed: [["stroke"]] },
+        taken: MOVED_UNWRITTEN,
+        written: MOVED,
+      });
+    });
+
+    // Guards: each leaves the mark for the word that says the scene written.
+    test("a read-only tab's board cannot push the stroke the file lacks: the mark stays", () => {
+      const f = taken();
+      f.tab.readMode = true;
+      const next = takenAgain(f, []);
+
+      expect({ ...reads(next.tab.id), pushed: pushed(next.sock) }).toEqual({ ...MOVED_UNWRITTEN, pushed: [] });
+    });
+
+    test("an authority that holds the scene unwritten: the mark stays until its flush", () => {
+      const next = takenAgain(taken(), [elem("stroke", 2)], { dirty: true });
+      const atTheSnapshot = reads(next.tab.id);
+      next.sock.frame({ type: "flush", dirty: false, mtime_ns: "3000000000" });
+
+      expect({ atTheSnapshot, written: reads(next.tab.id) }).toEqual({ atTheSnapshot: MOVED_UNWRITTEN, written: MOVED });
+    });
+
+    test("an authority that names no file time, taken once it has said no removed within the bound: the mark stays", async () => {
+      const next = takenAgain(taken(), [elem("stroke", 2)], { mtime_ns: null });
+      await vi.advanceTimersByTimeAsync(SCENE_FLUSH_TIMEOUT_MS + 1);
+
+      expect({ ...reads(next.tab.id), state: next.tab.doc?.state, token: next.tab.savedMtimeNs ?? null }).toEqual({
+        ...MOVED_UNWRITTEN, state: "attached", token: null,
+      });
+    });
+
+    test("a session with no board bound speaks for no buffer: the mark stays", () => {
+      const f = taken();
+      rekeyTabsForRename("boards/b.excalidraw", "boards/moved.excalidraw");
+      acquireSceneSession(readTab(f.id)!);
+      const sock = lastSocket();
+      sock.open();
+      sock.frame(snap([elem("stroke", 2)]));
+
+      expect({ ...reads(f.id), state: readTab(f.id)!.doc?.state }).toEqual({ ...MOVED_UNWRITTEN, state: "attached" });
+    });
+
+    test("a tab that holds an element past its saved scene: the mark stays with it", () => {
+      const f = taken();
+      f.binding.pending.push(elem("later", 2));
+      f.tab.content = bufferOf("stroke", "later");
+      f.session.bufferMirrored();
+      // The file the move brought holds both, and the board marks them the
+      // authority's at the snapshot: nothing says the buffer's text is saved.
+      const next = takenAgain(f, [elem("stroke", 2), elem("later", 2)]);
+
+      expect({ ...reads(next.tab.id), pushed: pushed(next.sock) }).toEqual({
+        ...MOVED_UNWRITTEN, line: SENTENCES.stoppedUnpushed, pushed: [],
+      });
+    });
+
+    test("a session that has stopped for good owns no mark: a snapshot on its open socket ends none", () => {
+      const next = takenAgain(taken(), [elem("stroke", 2)], { dirty: true });
+      next.sock.frame({ type: "error", reason: "doc-too-large", message: "scene too big" });
+      next.sock.frame(snap([elem("stroke", 2)]));
+
+      expect({ ...reads(next.tab.id), state: next.tab.doc?.state }).toEqual({ ...MOVED_UNWRITTEN, state: "degraded" });
     });
   });
 });

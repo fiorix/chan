@@ -1804,6 +1804,67 @@ describe("a live drawing", () => {
     }).toEqual({ sockets: [false, true], ackedDirty: false, ...KEEPS_THE_PICK });
   });
 
+  // The server writes what a session took to the file at that session's
+  // path, which a rename takes the tab from, and the session at the new path
+  // is built from the file the move brought.
+  describe("a stroke the session took and had not written, then a rename of the file", () => {
+    const pushedIds = (socket: SceneSocket) =>
+      socket.pushes().map((p) => (p.elements as { id: string }[]).map((el) => el.id));
+    const reads = (tab: FileTab) => ({ dirty: isDirty(tab), mark: tab.unresolvedLiveSave === true });
+
+    /// The board draws a stroke, the authority takes it, and the file is
+    /// renamed before any flush says it was written. The tab's host takes a
+    /// session at the new path, whose socket is open.
+    async function renamedOverTheStroke() {
+      const { tab, board, socket } = await attachedDrawing();
+      vi.useFakeTimers();
+      board.stroke(STROKE);
+      await vi.advanceTimersByTimeAsync(250);
+      socket.frame({ type: "push-ok", version: 2, changed: true });
+      await vi.advanceTimersByTimeAsync(0);
+      const taken = { ...reads(tab), pushed: pushedIds(socket) };
+      rekeyTabsForRename(tab.path, "notes/renamed.excalidraw");
+      await vi.advanceTimersByTimeAsync(0);
+      const renamed = reads(tab);
+      const next = sceneSockets.at(-1)!;
+      next.open();
+      return { tab, board, next, taken, renamed };
+    }
+
+    test("over a file that lacks the stroke: the tab reads unsaved, the board offers the stroke to the session at the new path, and the tab reads saved once that session says it is written", async () => {
+      const at = await renamedOverTheStroke();
+      at.next.frame(snapshotOf(at.tab, { elements: [ON_DISK], appState: {} }));
+      await vi.advanceTimersByTimeAsync(400);
+      const offered = { ...reads(at.tab), pushed: pushedIds(at.next) };
+      at.next.frame({ type: "push-ok", version: 2, changed: true });
+      at.next.frame({ type: "flush", dirty: false, mtime_ns: "2000000000" });
+      await vi.advanceTimersByTimeAsync(0);
+      vi.useRealTimers();
+
+      expect({ taken: at.taken, renamed: at.renamed, offered, written: reads(at.tab), board: shownIds(at.board),
+        buffer: at.tab.content.includes("stroke") }).toEqual({
+        taken: { dirty: false, mark: false, pushed: [["stroke"]] },
+        renamed: { dirty: true, mark: true },
+        offered: { dirty: true, mark: true, pushed: [["stroke"]] },
+        written: { dirty: false, mark: false },
+        board: ["on-disk", "stroke"],
+        buffer: true,
+      });
+    });
+
+    test("over a file the move brought with the stroke in it: nothing is pushed, and the tab reads saved at the snapshot that says it is written", async () => {
+      const at = await renamedOverTheStroke();
+      at.next.frame(snapshotOf(at.tab, { elements: [ON_DISK, STROKE], appState: {} }));
+      await vi.advanceTimersByTimeAsync(400);
+      vi.useRealTimers();
+
+      expect({ renamed: at.renamed, ...reads(at.tab), pushed: pushedIds(at.next), board: shownIds(at.board) }).toEqual({
+        renamed: { dirty: true, mark: true },
+        dirty: false, mark: false, pushed: [], board: ["on-disk", "stroke"],
+      });
+    });
+  });
+
   test("a background picked on a degraded session and reloaded away stays away", async () => {
     const { tab, board, socket, reads } = await attachedDrawing({ shown: true });
     vi.useFakeTimers();
