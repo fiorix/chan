@@ -104,6 +104,7 @@ import {
   registerLiveSessionKind,
   setTabDocState,
   showFirstAttachConflict,
+  tabSendsNothing,
   withholdLiveSave,
   withholdUnresolvedLiveSave,
   type DocSyncStatus,
@@ -185,6 +186,7 @@ const WAITING_FOR_EDITOR_REASON = DOC_SAVE_SENTENCES.waitingForEditor;
 const FIRST_ATTACH_CHOICE_REASON = DOC_SAVE_SENTENCES.choosing;
 const FIRST_ATTACH_RECONNECT_REASON = DOC_SAVE_SENTENCES.overwriteOffline;
 const FIRST_ATTACH_WAIT_REASON = DOC_SAVE_SENTENCES.overwriteWaiting;
+const FIRST_ATTACH_READ_ONLY_REASON = DOC_SAVE_SENTENCES.overwriteReadOnly;
 const DISCARDED_PUSH_REASON = DOC_SAVE_SENTENCES.discardedWaiting;
 /// How a write error the server reported begins on the save line.
 const WRITE_ERROR_PREFIX = "the server could not write it (";
@@ -1697,6 +1699,18 @@ export class DocSession {
       }
     }
 
+    // A read-only tab sends nothing (`maybePush`), so no edit is built of its
+    // text: one installed and not sent would wait in the editor for another
+    // writer's update to meet, for as long as the tab is read-only. The
+    // editor stays unattached, the tab keeps its text and the base that text
+    // descends from, and the edit is built when the tab can be written
+    // (`tabTurnedWritable`), against the text the server holds then.
+    if (pending !== null && built && !this.collabInstalled && this.isReadOnlyAttach()) {
+      if (judged) this.nameBase(this.shadowBase());
+      this.endWaitForEditorLine();
+      return;
+    }
+
     let mappedHistory = before.field(historyField, false);
     if (mappedHistory !== undefined && !discardViewInput) {
       try {
@@ -1760,9 +1774,14 @@ export class DocSession {
     }
     this.promoteIfChannelUp();
     this.maybePush();
-    // The editor is attached and what it held has gone out, or is held for
-    // its own reason: a save held for an editor waits on what the channel
-    // owes it now, and a refusal for it has nothing left to say.
+    this.endWaitForEditorLine();
+  }
+
+  /// An editor is bound and what it held has gone out, or is held for its
+  /// own reason (a read-only tab's is not sent): a save held for an editor
+  /// waits on what the channel owes it now, and a refusal for it has nothing
+  /// left to say.
+  private endWaitForEditorLine(): void {
     if (this.tab.saveError === WAITING_FOR_EDITOR_REASON) {
       this.tab.saveError = this.tab.unresolvedLiveSave === true ? this.unconfirmedReason() : null;
     }
@@ -1832,7 +1851,25 @@ export class DocSession {
   // ---- pump ------------------------------------------------------------
 
   private isReadOnlyAttach(): boolean {
-    return this.tab.readMode || !this.tab.fsWritable;
+    return tabSendsNothing(this.tab);
+  }
+
+  /// The tab can be written again: read mode is off and its file takes
+  /// writes. What the session held back while it could send nothing goes
+  /// now, with no other event to pump it: an edit of the tab's text that was
+  /// not built while it could not be sent (`tryAttach`) is built and sent,
+  /// and so is what the editor carried unsent from before the tab was
+  /// read-only. An Overwrite refused for the tab being read-only can be
+  /// chosen again.
+  tabTurnedWritable(): void {
+    if (this.isReadOnlyAttach() || !this.ownsSaves()) return;
+    if (this.firstAttachChoice && this.tab.saveError === FIRST_ATTACH_READ_ONLY_REASON) {
+      this.tab.saveError = FIRST_ATTACH_CHOICE_REASON;
+    }
+    this.tryAttach();
+    this.maybePush();
+    this.mirror();
+    this.checkFlushWaiters();
   }
 
   private maybePush(): void {
@@ -3045,6 +3082,13 @@ export class DocSession {
 
   chooseFirstAttach(action: "reload" | "overwrite"): boolean {
     if (!this.firstAttachChoice) return false;
+    // A read-only tab sends nothing, so it cannot put its text over the
+    // server's: the question stays open, and says why.
+    if (action === "overwrite" && this.isReadOnlyAttach()) {
+      this.tab.saveError = FIRST_ATTACH_READ_ONLY_REASON;
+      showFirstAttachConflict(this.tab);
+      return true;
+    }
     // Overwrite pushes over the text of the object the socket reached, so
     // it needs a socket that is up: one whose attach the server has yet to
     // answer may be another object's than the one this choice was shown
@@ -3160,6 +3204,7 @@ export class DocSession {
     // past it, and is the line from here.
     if (this.tab.saveError === FIRST_ATTACH_CHOICE_REASON ||
         this.tab.saveError === FIRST_ATTACH_RECONNECT_REASON ||
+        this.tab.saveError === FIRST_ATTACH_READ_ONLY_REASON ||
         this.tab.saveError === FIRST_ATTACH_WAIT_REASON) {
       this.tab.saveError = this.flushError;
     }

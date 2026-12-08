@@ -84,6 +84,8 @@
     saveGoneDraftAsNewDraft,
     closeTab,
     chooseFirstAttachForTab,
+    DOC_OVERWRITE_READ_ONLY,
+    tabSendsNothing,
     dismissExternalChange,
     flipHybrid,
     forceReloadFromDisk,
@@ -676,6 +678,14 @@
         sceneSession = acquireSceneSession(tab);
       }
     });
+  });
+  // A document session builds no edit of a read-only tab's text and sends
+  // nothing of what its editor holds, so it is told when the tab can be
+  // written again: what it held back goes then, with no other event to pump
+  // it.
+  $effect(() => {
+    const session = docSession;
+    if (session && !tabSendsNothing(tab)) untrack(() => session.tabTurnedWritable());
   });
   // A read-only tab pushes nothing, so its scene session is told when the
   // tab turns read only and drops an appState claim no push can then end.
@@ -1448,6 +1458,8 @@
       <button
         type="button"
         class="recovery-banner-btn"
+        disabled={tabSendsNothing(tab)}
+        title={tabSendsNothing(tab) ? DOC_OVERWRITE_READ_ONLY : ""}
         onclick={() => chooseFirstAttachForTab(tab.id, "overwrite")}
       >
         Overwrite server text (revert others' edits)

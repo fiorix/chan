@@ -18,7 +18,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { ChangeSet, type Compartment, EditorState, StateEffect, Text, type TransactionSpec } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
 import { history, undo } from "@codemirror/commands";
-import { getSyncedVersion } from "@codemirror/collab";
+import { getSyncedVersion, sendableUpdates } from "@codemirror/collab";
 import { api } from "../api/client";
 import { ApiError } from "../api/errors";
 import { setSocketFactory } from "../api/transport";
@@ -29,7 +29,7 @@ import {
   isDocSyncEligible, releaseDocSession, resetDocSyncForTests, type DocSession,
 } from "./docSync.svelte";
 import {
-  activeLayout, cancelMissingFileCheck, cancelPaneMode, clearRecentlyClosedTabsForTest, clearTabError, closeTab, commitPaneMode, conflictDialog,
+  activeLayout, cancelMissingFileCheck, cancelPaneMode, chooseFirstAttachForTab, clearRecentlyClosedTabsForTest, clearTabError, closeTab, commitPaneMode, conflictDialog,
   dismissConflict, DOC_SAVE_SENTENCES, enterPaneMode, forceReloadFromDisk, isDirty, isDocSavePaused, isDocUnflushed,
   liveFileTabById, overwriteConflictedTab, overwriteDiskConflict, ownMoveIsOut, refreshTabFromDisk, registerPendingEditFlush,
   reconcileLayout, rekeyTabsForRename, reloadConflictedTab, reloadTabFromDisk, reorderTab, saveMissingTabHere, saveTab,
@@ -9804,6 +9804,146 @@ describe("the wait for a session's removed, once its socket is gone or the remov
 
     expect({ missing, pushes: f.socket.pushes().length, tab: writer().content, editor: text(f.view), saved: writer().saved }).toEqual({
       missing: true, pushes: 0, tab: content, editor: content, saved,
+    });
+  });
+});
+
+describe("a read-only tab that holds text past its base", () => {
+  /// The ways a tab is read-only, with what ends each.
+  const READ_ONLY = [
+    ["in read mode", { readMode: true }, (t: FileTab) => { t.readMode = false; }],
+    ["of a file the disk refuses writes to", { fsWritable: false }, (t: FileTab) => { t.fsWritable = true; }],
+  ] as const;
+  /// The writer, read-only, with `content` over the saved text `saved`,
+  /// attached to a server that holds `held`.
+  async function readOnlyOver(how: Partial<FileTab>, content: string, saved: string, held: string) {
+    resetLayout([fileTab({ id: "writer", mode: "source", content, saved, savedMtimeNs: "1000000000", ...how })]);
+    const authority = new Authority(held);
+    server = authority;
+    const session = acquireDocSession(writer())!;
+    const socket = last();
+    const view = mount(writer(), session);
+    await micro();
+    authority.attach(socket); await socket.drain();
+    return { authority, session, socket, view };
+  }
+  /// The edits the editor holds as its own and the server has not confirmed.
+  const unconfirmed = (view: EditorView): number => {
+    try { return sendableUpdates(view.state).length; } catch { return 0; }
+  };
+
+  // The judgment proved the tab's text descends from the server's, so the tab
+  // names that text with its version and object, as a tab no editor is bound
+  // to does.
+  test.each(READ_ONLY)("a tab %s builds no edit of that text at its first snapshot, and builds and sends it once it can be written", async (_how, how, writable) => {
+    const f = await readOnlyOver(how, "helloZ", "hello", "hello");
+    await vi.advanceTimersByTimeAsync(SETTLE_MS);
+    const readOnly = { unconfirmed: unconfirmed(f.view), pushes: f.socket.pushes().length, tab: writer().content, editor: text(f.view),
+      unsaved: isDirty(writer()), asks: f.session.firstAttachChoicePending(),
+      names: { saved: writer().saved, version: writer().authorityVersion ?? null, object: writer().authorityEpoch ?? null } };
+    writable(writer());
+    f.session.tabTurnedWritable();
+    await micro();
+    const sent = { unconfirmed: unconfirmed(f.view), pushes: f.socket.pushes().length };
+    await f.authority.settle();
+
+    expect({ readOnly, sent, server: f.authority.text.toString(), disk: f.authority.disk, unsaved: isDirty(writer()), writes }).toEqual({
+      readOnly: { unconfirmed: 0, pushes: 0, tab: "helloZ", editor: "helloZ", unsaved: true, asks: false,
+        names: { saved: "hello", version: 0, object: f.authority.epoch } },
+      sent: { unconfirmed: 1, pushes: 1 }, server: "helloZ", disk: "helloZ", unsaved: false, writes: [],
+    });
+  });
+
+  // No edit of the tab's waits in the editor for an update to meet: the
+  // server's text moved past the tab's base, so the tab's text is judged
+  // against it as at any first attach.
+  test("another writer's edit heard while it is read-only reaches the editor in no part, and the session asks which text to keep", async () => {
+    const f = await readOnlyOver({ readMode: true }, "helloZ", "hello", "hello");
+    f.authority.take("hello\nthere");
+    await f.socket.drain();
+
+    expect({ editor: text(f.view), tab: writer().content, saved: writer().saved, asks: f.session.firstAttachChoicePending(),
+      reason: writer().doc?.choiceReason ?? null, pushes: f.socket.pushes().length }).toEqual({
+      editor: "helloZ", tab: "helloZ", saved: "hello", asks: true, reason: "first_attach", pushes: 0,
+    });
+  });
+
+  test.each(READ_ONLY)("Overwrite server text chosen on a tab %s sends nothing and leaves the question open with the reason; once the tab can be written, it is taken", async (_how, how, writable) => {
+    const f = await readOnlyOver(how, "mine", "base", "theirs");
+    const asked = f.session.firstAttachChoicePending();
+    chooseFirstAttachForTab("writer", "overwrite");
+    await micro();
+    const refused = { asks: f.session.firstAttachChoicePending(), line: writer().saveError ?? null, pushes: f.socket.pushes().length,
+      unconfirmed: unconfirmed(f.view), editor: text(f.view), tab: writer().content };
+    // Told so while the tab is still read-only, the session changes nothing.
+    f.session.tabTurnedWritable();
+    await micro();
+    const stillReadOnly = writer().saveError ?? null;
+    writable(writer());
+    f.session.tabTurnedWritable();
+    await micro();
+    const writableAgain = { asks: f.session.firstAttachChoicePending(), line: writer().saveError ?? null, pushes: f.socket.pushes().length };
+    chooseFirstAttachForTab("writer", "overwrite");
+    await micro();
+    await f.authority.settle();
+
+    expect({ asked, refused, stillReadOnly, writableAgain, asks: f.session.firstAttachChoicePending(), server: f.authority.text.toString(),
+      unsaved: isDirty(writer()) }).toEqual({
+      asked: true,
+      refused: { asks: true, line: SENTENCES.overwriteReadOnly, pushes: 0, unconfirmed: 0, editor: "mine", tab: "mine" },
+      stillReadOnly: SENTENCES.overwriteReadOnly,
+      writableAgain: { asks: true, line: SENTENCES.choosing, pushes: 0 },
+      asks: false, server: "mine", unsaved: false,
+    });
+  });
+
+  // Use server text sends nothing, so a read-only tab takes it, and the
+  // reason an Overwrite was refused for ends with the question.
+  test("Use server text is taken on a read-only tab, after an Overwrite it refused too, and the save line says nothing more", async () => {
+    const f = await readOnlyOver({ readMode: true }, "mine", "base", "theirs");
+    chooseFirstAttachForTab("writer", "overwrite");
+    await micro();
+    const refused = writer().saveError ?? null;
+    chooseFirstAttachForTab("writer", "reload");
+    await micro();
+
+    expect({ refused, asks: f.session.firstAttachChoicePending(), editor: text(f.view), tab: writer().content, pushes: f.socket.pushes().length,
+      unsaved: isDirty(writer()), line: writer().saveError ?? null }).toEqual({
+      refused: SENTENCES.overwriteReadOnly, asks: false, editor: "theirs", tab: "theirs", pushes: 0, unsaved: false, line: null,
+    });
+  });
+
+  // The question ends with the session too. The reason an Overwrite was
+  // refused for is a sentence about the live channel, and none stays on a
+  // tab with no session.
+  test("the reason a refused Overwrite left on the save line ends with the session", async () => {
+    const f = await readOnlyOver({ readMode: true }, "mine", "base", "theirs");
+    chooseFirstAttachForTab("writer", "overwrite");
+    await micro();
+    const refused = { asks: f.session.firstAttachChoicePending(), line: writer().saveError ?? null };
+    releaseDocSession("writer", { immediate: true });
+    await micro();
+
+    expect({ refused, line: writer().saveError ?? null, tab: writer().content, unsaved: isDirty(writer()) }).toEqual({
+      refused: { asks: true, line: SENTENCES.overwriteReadOnly }, line: null, tab: "mine", unsaved: true,
+    });
+  });
+
+  // What the person typed before the tab was read-only is an edit as typed,
+  // which the editor goes on carrying: it is sent when the tab can be written.
+  test("an edit typed before the tab turned read-only is sent when the tab can be written again, with nothing else to pump it", async () => {
+    const f = await setup();
+    writer().readMode = true;
+    append(f.view, "Z"); await micro();
+    await vi.advanceTimersByTimeAsync(SETTLE_MS);
+    const readOnly = { pushes: f.socket.pushes().length, unconfirmed: unconfirmed(f.view) };
+    writer().readMode = false;
+    f.session.tabTurnedWritable();
+    await micro();
+    await f.authority.settle();
+
+    expect({ readOnly, pushes: f.socket.pushes().length, server: f.authority.text.toString(), unsaved: isDirty(writer()) }).toEqual({
+      readOnly: { pushes: 0, unconfirmed: 1 }, pushes: 1, server: "helloZ", unsaved: false,
     });
   });
 });

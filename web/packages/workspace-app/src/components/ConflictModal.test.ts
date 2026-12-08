@@ -173,6 +173,28 @@ describe("document conflict wording", () => {
     expect(target.textContent).not.toContain(body);
   });
 
+  test.each([
+    ["in read mode", { readMode: true }],
+    ["of a file the disk refuses writes to", { fsWritable: false }],
+  ] as const)("Overwrite server text is disabled for a tab %s and says why, and Use server text is not", async (_how, how) => {
+    resetLayout([fileTab({ id: "tab-1", content: "local", saved: "base", ...how,
+      doc: { state: "attached", peers: 0, firstAttachChoice: true, choiceReason: "first_attach" } })]);
+    const target = mountDialog(ConflictModal);
+    conflictDialog.kind = "first_attach";
+    await open(target);
+    const overwrite = button(target, "Overwrite server text (revert others' edits)");
+    const readOnly = { overwrite: overwrite.disabled, title: overwrite.title, reload: button(target, "Use server text (discard this tab's edits)").disabled };
+    overwrite.click();
+    Object.assign(readTab("tab-1")!, { readMode: false, fsWritable: true });
+    await settle();
+
+    expect({ readOnly, clicked: vi.mocked(overwriteConflictedTab).mock.calls.length,
+      writable: { overwrite: overwrite.disabled, title: overwrite.title } }).toEqual({
+      readOnly: { overwrite: true, title: "This tab is read-only: its text cannot be sent over the server's.", reload: false },
+      clicked: 0, writable: { overwrite: false, title: "" },
+    });
+  });
+
   test("a retained disk conflict names the shared live text and the disk file", async () => {
     const target = mountDialog(ConflictModal);
     conflictDialog.diskConflicted = true;

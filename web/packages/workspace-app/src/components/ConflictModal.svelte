@@ -10,7 +10,9 @@
     liveFileTabById,
     DOC_CHOICE_COPY,
     DOC_DISK_CONFLICT_BODY,
+    DOC_OVERWRITE_READ_ONLY,
     DOC_RECOVERY_UNAVAILABLE,
+    tabSendsNothing,
     hasCurrentRecoveryCopy,
   } from "../state/tabs.svelte";
   import ModalShell from "./ModalShell.svelte";
@@ -19,6 +21,9 @@
   const disk = $derived(!held && conflictDialog.diskConflicted);
   const tab = $derived(conflictDialog.tabId ? liveFileTabById(conflictDialog.tabId) : null);
   const reason = $derived(tab?.doc?.choiceReason ?? "first_attach");
+  /// Overwrite server text sends the tab's text, which a read-only tab does
+  /// not: the choice is not offered there.
+  const overwriteReadOnly = $derived(held && tab != null && tabSendsNothing(tab));
   let recoveryUnavailable = $state(false);
   $effect(() => {
     const path = tab?.path;
@@ -57,7 +62,7 @@
     </div>
     <div class="actions">
       <button class="cancel" onclick={dismissConflict}>Decide later</button>
-      <button class="overwrite" onclick={onOverwrite}>{held ? "Overwrite server text (revert others' edits)" : disk ? "Overwrite disk (revert external edits)" : "Overwrite file (revert others' edits)"}</button>
+      <button class="overwrite" disabled={overwriteReadOnly} title={overwriteReadOnly ? DOC_OVERWRITE_READ_ONLY : ""} onclick={onOverwrite}>{held ? "Overwrite server text (revert others' edits)" : disk ? "Overwrite disk (revert external edits)" : "Overwrite file (revert others' edits)"}</button>
       <button class="reload" onclick={onReload}>{held ? "Use server text (discard this tab's edits)" : disk ? "Use disk text (replace everyone's live edits)" : "Reload file (discard this tab's edits)"}</button>
     </div>
   </ModalShell>

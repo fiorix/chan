@@ -282,6 +282,7 @@ export const DOC_SAVE_SENTENCES = {
   waitingForEditor: "Waiting for this editor to attach before saving.",
   choosing: "Saving paused: choose which text to keep.",
   overwriteOffline: "Saving paused: reconnect before overwriting the server text.",
+  overwriteReadOnly: "Saving paused: this tab is read-only, so its text is not sent over the server's. Make the tab writable before overwriting the server text, or choose Use server text.",
   // The two waits on a version of one session object name what ends them.
   // A packet whose socket died is never answered, so neither waits on an
   // answer: both end when the document's version moves on the server.
@@ -330,6 +331,16 @@ export const DOC_CHOICE_COPY = {
     body: "The editor could not prepare your text for syncing. Your text is still in this tab. Try again before overwriting the server text.",
   },
 } satisfies Record<DocChoiceReason, { banner: string; body: string }>;
+
+/// Why a choice's Overwrite server text is not offered on a tab that sends
+/// nothing (`tabSendsNothing`).
+export const DOC_OVERWRITE_READ_ONLY = "This tab is read-only: its text cannot be sent over the server's.";
+
+/// Whether a live session sends nothing of `t`'s text: the tab is in read
+/// mode, or its file refuses writes.
+export function tabSendsNothing(t: FileTab): boolean {
+  return t.readMode || !t.fsWritable;
+}
 
 export const DOC_RECOVERY_UNAVAILABLE = "No recovery copy is available. Copy this tab's text somewhere safe before reloading the page or choosing Use server text.";
 export const DOC_DISK_CONFLICT_BODY = "Use disk text replaces the shared live document, including other people's live edits, with the file on disk. Overwrite disk writes the server's live document over the external disk changes. Text in this tab that has not reached the server is not included in that write.";

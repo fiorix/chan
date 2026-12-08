@@ -249,6 +249,65 @@ afterEach(async () => {
   vi.restoreAllMocks();
 });
 
+describe("FileEditorTab with a read-only tab that holds text past its base", () => {
+  /// The tab, read-only by `how`, with `content` over the saved text "hello",
+  /// mounted and attached to a server that holds `held`.
+  async function mountReadOnly(how: Partial<FileTab>, content: string, held: string) {
+    const seed = { ...makeTab(), content, ...how };
+    layout.nodes = { [PANE_A]: { kind: "leaf", id: PANE_A, tabs: [seed], activeTabId: seed.id } };
+    layout.rootId = PANE_A;
+    layout.activePaneId = PANE_A;
+    const tab = (layout.nodes[PANE_A] as LeafNode).tabs[0] as FileTab;
+    const target = document.body.appendChild(document.createElement("div"));
+    mounted.push(mount(FileEditorTab, { target, props: { tab, active: true, focused: false } }));
+    await settle();
+    const s0 = docSockets[0]!;
+    s0.open();
+    s0.frame({ type: "hello" });
+    s0.frame(snap(held, 0));
+    await settle();
+    return { tab, target, s0 };
+  }
+  const applied = (over: string, push: Record<string, unknown>): string => {
+    let doc = Text.of(over.split("\n"));
+    for (const u of push.updates as { changes: unknown }[]) doc = ChangeSet.fromJSON(u.changes).apply(doc);
+    return doc.toString();
+  };
+  const overwriteButton = (target: HTMLElement): HTMLButtonElement => {
+    const found = [...target.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.trim() === "Overwrite server text (revert others' edits)");
+    if (!found) throw new Error("no Overwrite server text button");
+    return found;
+  };
+
+  test.each([
+    ["read mode is turned off", { readMode: true }, (t: FileTab) => { t.readMode = false; }],
+    ["the file can be written again", { fsWritable: false }, (t: FileTab) => { t.fsWritable = true; }],
+  ] as const)("nothing is sent while it is read-only, and the text is sent once %s", async (_how, how, writable) => {
+    const { tab, s0 } = await mountReadOnly(how, "helloZ", "hello");
+    const readOnly = { pushes: s0.frames("push").length, unsaved: isDirty(tab) };
+    writable(tab);
+    await settle();
+    const pushes = s0.frames("push");
+
+    expect({ readOnly, pushes: pushes.length, makes: pushes.length === 1 ? applied("hello", pushes[0]!) : null }).toEqual({
+      readOnly: { pushes: 0, unsaved: true }, pushes: 1, makes: "helloZ",
+    });
+  });
+
+  test("the choice's Overwrite server text is disabled while the tab is read-only and says why, and is enabled once it can be written", async () => {
+    const { tab, target } = await mountReadOnly({ readMode: true }, "mine", "theirs");
+    expect(tab.doc?.firstAttachChoice, "fixture: the tab asks which text to keep").toBe(true);
+    const readOnly = { disabled: overwriteButton(target).disabled, title: overwriteButton(target).title };
+    tab.readMode = false;
+    await settle();
+
+    expect({ readOnly, writable: { disabled: overwriteButton(target).disabled, title: overwriteButton(target).title } }).toEqual({
+      readOnly: { disabled: true, title: "This tab is read-only: its text cannot be sent over the server's." },
+      writable: { disabled: false, title: "" },
+    });
+  });
+});
+
 describe("FileEditorTab remount during a fresh-dial snapshot hold", () => {
   test("same-page recovery: a clean same-path tab preserves the ordinary recovery entry", async () => {
     const { tab, target } = await mountAttachedTab();
