@@ -1410,9 +1410,10 @@ impl SceneSession {
 
     /// Hold a conflict over the disk side `disk_content` (its hash
     /// `disk_version`, its file time `disk_mtime_ns`). A session that
-    /// already held a conflict over another disk side tells every page the
-    /// side it holds now: an overwrite names the time its page was told. A
-    /// conflict's start is told by the snapshot's `conflicted`, not here.
+    /// already held a conflict tells every page the side it holds now when
+    /// that side changes, its bytes or its time: an overwrite names the time
+    /// its page was told. A conflict's start is told by the snapshot's
+    /// `conflicted`, not here.
     fn enter_conflict_locked(
         st: &mut SceneState,
         disk_version: u64,
@@ -1420,12 +1421,12 @@ impl SceneSession {
         disk_content: String,
     ) {
         let baseline_version = st.baseline.content_hash;
-        let (id, took_another_side) = match &st.session_state {
+        let (id, tells_pages) = match &st.session_state {
             SessionState::Conflicted(conflict)
                 if conflict.baseline_version == baseline_version
                     && conflict.disk_version == disk_version =>
             {
-                (conflict.id.clone(), false)
+                (conflict.id.clone(), conflict.disk_mtime_ns != disk_mtime_ns)
             }
             held => (
                 format!("scene-{}", NEXT_CONFLICT_ID.fetch_add(1, Ordering::Relaxed)),
@@ -1443,7 +1444,7 @@ impl SceneSession {
             pending: None,
         }));
         st.flush_now = false;
-        if took_another_side {
+        if tells_pages {
             let frame = conflict_frame(disk_mtime_ns);
             st.fan(&frame);
         }

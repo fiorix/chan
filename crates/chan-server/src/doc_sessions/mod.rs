@@ -2157,12 +2157,18 @@ impl DocSession {
         disk_content: String,
     ) {
         let baseline_version = st.baseline.content_hash;
-        let reentered = matches!(
-            &st.session_state,
+        // The time of the disk side held where this enters the conflict the
+        // session holds again, over the same side.
+        let held_time = match &st.session_state {
             SessionState::Conflicted(conflict)
                 if conflict.baseline_version == baseline_version
-                    && conflict.disk_version == disk_version
-        );
+                    && conflict.disk_version == disk_version =>
+            {
+                Some(conflict.disk_mtime_ns)
+            }
+            _ => None,
+        };
+        let reentered = held_time.is_some();
         let id = match &st.session_state {
             SessionState::Conflicted(conflict) if reentered => conflict.id.clone(),
             _ => format!("doc-{}", NEXT_CONFLICT_ID.fetch_add(1, Ordering::Relaxed)),
@@ -2178,9 +2184,10 @@ impl DocSession {
             pending: None,
         }));
         st.flush_now = false;
-        // Announce entry (and retained-side refreshes) to every
-        // attachment; an identical re-entry has nothing new to say.
-        if !reentered {
+        // Announce entry, and every change of the retained side, its bytes
+        // or its time, to every attachment: an overwrite names the time its
+        // page was told. An identical re-entry has nothing new to say.
+        if held_time != Some(disk_mtime_ns) {
             let frame = conflict_frame(true, disk_mtime_ns);
             st.fan(&frame);
         }

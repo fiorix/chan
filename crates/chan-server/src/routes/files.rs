@@ -14017,6 +14017,58 @@ mod scene_divert_tests {
         );
     }
 
+    /// A conflict that takes its disk side again at another time tells its
+    /// pages the new time, whichever path takes it: a document's and a
+    /// drawing's conflict entered again over the bytes they hold, with the
+    /// file at a later time, fan one `conflict` frame naming that time.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_conflict_entered_again_at_another_time_tells_its_pages_the_time() {
+        const LATER: i64 = 1_700_000_000_000_000_999;
+        let (_cfg, root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        let (doc, canvas) = conflicted_note_and_board(&state).await;
+        let mut doc_page = state
+            .doc_sessions
+            .attach(&workspace, "n.md", "win-2", None)
+            .await
+            .unwrap();
+        let mut board_page = state
+            .scene_sessions
+            .attach(&workspace, "b.excalidraw", "win-2")
+            .await
+            .unwrap();
+        let mut doc_frames = doc_page.take_frames();
+        let mut board_frames = board_page.take_frames();
+        let _ = (heard(&mut doc_frames), heard(&mut board_frames));
+        let board_disk = std::fs::read_to_string(root.path().join("b.excalidraw")).unwrap();
+        workspace.write_text("n.md", "theirs\n").unwrap();
+        workspace.write_text("b.excalidraw", &board_disk).unwrap();
+        set_file_time(&state, root.path(), "n.md", LATER);
+        set_file_time(&state, root.path(), "b.excalidraw", LATER);
+        doc.session()
+            .test_force_conflict("theirs\n".into(), &workspace.stat("n.md").unwrap());
+        canvas
+            .session()
+            .test_force_conflict(board_disk, &workspace.stat("b.excalidraw").unwrap());
+        let taken_in =
+            vec![json!({"type": "conflict", "active": true, "disk_mtime_ns": LATER.to_string()})];
+        assert_eq!(
+            (
+                heard(&mut doc_frames),
+                heard(&mut board_frames),
+                doc.session().http_write_view().conflict_mtime_ns,
+                canvas.session().http_write_view().conflict_mtime_ns,
+            ),
+            (
+                taken_in.clone(),
+                taken_in,
+                Some(Some(LATER)),
+                Some(Some(LATER)),
+            ),
+            "(what the document's page heard, the drawing's, each conflict's disk side)"
+        );
+    }
+
     /// Reload from disk works in every state of a document session, and
     /// discards what the session holds unwritten. Asked over a version the
     /// session has passed since (a page that gave up on its request and
