@@ -6,6 +6,8 @@
 
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
+import type { LeafNode } from "./tabs.svelte";
+
 vi.mock("./caretIndex");
 
 const socket = vi.hoisted(() => ({ ready: null as (() => void) | null }));
@@ -87,6 +89,26 @@ async function savedTerminal() {
 async function closeLocally(pane: { id: string }, terminal: { id: string }): Promise<void> {
   await tabs.closeTab(pane.id, terminal.id, { force: true });
   store.scheduleSessionSave();
+}
+
+/// Open a second document in a pane of its own beside the first. Its save
+/// waits in the debounce.
+function openBeside(): void {
+  const beside = tabs.layout.nodes[tabs.splitPane("pane-saves", "row")!] as LeafNode;
+  beside.tabs.push(fixtures.fileTab({ id: "file-2", path: "notes/b.md" }));
+  beside.activeTabId = "file-2";
+  store.scheduleSessionSave();
+}
+
+/// The paths of the file tabs the window holds, in tab order.
+function openPaths(): string[] {
+  return Object.values(tabs.layout.nodes).flatMap((node) =>
+    node.kind === "leaf" ? node.tabs.flatMap((t) => (t.kind === "file" ? [t.path] : [])) : [],
+  );
+}
+
+function storedHasPath(path: string): boolean {
+  return JSON.stringify(stored ?? null).includes(`"p":"${path}"`);
 }
 
 beforeEach(async () => {
@@ -393,6 +415,82 @@ test("a peer frame in Hybrid Nav during a save in flight reads the blob only aft
   writes[1]!.answer();
   await vi.advanceTimersByTimeAsync(500);
   expect(reads).toBe(1);
+  tabs.cancelPaneMode();
+});
+
+test("a read in Hybrid Nav that finds the window's own earlier save leaves the draft fresh and the waiting save armed", async () => {
+  holdWrites();
+  // The page's first ready arms a read, and a document's save waits when it
+  // runs: the read sends that save and arms the next read behind it.
+  socket.ready?.();
+  store.scheduleSessionSave();
+  await vi.advanceTimersByTimeAsync(250);
+  expect(writes, "setup: the read sends the waiting save").toHaveLength(1);
+  writes[0]!.answer();
+  await vi.advanceTimersByTimeAsync(0);
+  // A second document opens and Hybrid Nav begins at once, so the save of
+  // the layout the mode began from waits and the server holds the earlier
+  // one when the next read runs.
+  openBeside();
+  tabs.enterPaneMode();
+
+  await vi.advanceTimersByTimeAsync(250);
+  expect(reads, "setup: the read goes out during the mode").toBe(1);
+  const stale = tabs.paneMode.stale;
+  await vi.advanceTimersByTimeAsync(750);
+  const sent = writes.length;
+  writes[1]?.answer();
+  await vi.advanceTimersByTimeAsync(0);
+  tabs.cancelPaneMode();
+
+  expect({ stale, sent, stored: storedHasPath("notes/b.md"), afterEscape: openPaths() }).toEqual({
+    stale: false,
+    sent: 2,
+    stored: true,
+    afterEscape: ["notes/a.md", "notes/b.md"],
+  });
+});
+
+test("another window's layout read in Hybrid Nav while a save waits makes the draft stale, and the save is not sent over it", async () => {
+  holdWrites();
+  await save();
+  writes[0]!.answer();
+  await vi.advanceTimersByTimeAsync(0);
+  openBeside();
+  tabs.enterPaneMode();
+  // Another window split the first document's pane downwards and saved.
+  const theirs = { k: "s", d: "c", a: { k: "l", t: [{ p: "notes/a.md" }] }, b: { k: "l", t: [] } };
+  stored = { layout: theirs };
+  peerFrame();
+
+  await vi.advanceTimersByTimeAsync(250);
+  expect(reads, "setup: the read goes out during the mode").toBe(1);
+  const read = { stale: tabs.paneMode.stale, pending: tabs.paneMode.pendingRemoteLayout };
+  await vi.advanceTimersByTimeAsync(750);
+
+  expect({ ...read, sent: writes.length }).toEqual({ stale: true, pending: theirs, sent: 1 });
+  tabs.cancelPaneMode();
+});
+
+test("once the draft is stale, a read that finds the window's own earlier save replaces the pending layout", async () => {
+  holdWrites();
+  await save();
+  writes[0]!.answer();
+  await vi.advanceTimersByTimeAsync(0);
+  const own = structuredClone(stored) as { layout: unknown };
+  tabs.enterPaneMode();
+  stored = { layout: { k: "s", d: "c", a: { k: "l", t: [{ p: "notes/a.md" }] }, b: { k: "l", t: [] } } };
+  peerFrame();
+  await vi.advanceTimersByTimeAsync(250);
+  expect(tabs.paneMode.stale, "setup: another window's layout made the draft stale").toBe(true);
+
+  // The other window undoes its split: the server holds this window's save again.
+  stored = structuredClone(own);
+  peerFrame();
+  await vi.advanceTimersByTimeAsync(250);
+
+  expect(reads, "setup: the second read goes out").toBe(2);
+  expect(tabs.paneMode.pendingRemoteLayout).toEqual(own.layout);
   tabs.cancelPaneMode();
 });
 

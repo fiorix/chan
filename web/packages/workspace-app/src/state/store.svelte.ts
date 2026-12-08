@@ -4734,9 +4734,16 @@ async function applyRemoteSessionBlob(): Promise<void> {
   if (!fetched) return;
   const remoteLayout = (fetched as SessionPayload).layout;
   if (!remoteLayout) return;
-  // Screen before echo dedupe: once a transaction is stale, even a newer
-  // snapshot that resembles its entry baseline must replace the pending one.
-  if (paneModeDeferRemoteLayout(remoteLayout)) {
+  // A blob equal to the snapshot this window last sent or seeded is the
+  // layout the window knows the server to hold: no other window has changed
+  // it. Hybrid Nav keeps a waiting save in place, so a read during the mode
+  // can find that earlier save, which lacks a change the mode began from,
+  // and screening it would call the window's own unsent change another
+  // window's. A stale transaction screens it all the same: once stale, even
+  // a newer snapshot that resembles its entry baseline must replace the
+  // pending one.
+  const own = JSON.stringify(fetched) === lastSessionSnapshot;
+  if ((paneMode.stale || !own) && paneModeDeferRemoteLayout(remoteLayout)) {
     // A reactive save armed before the conflict must not write the local
     // baseline back over the authoritative peer snapshot.
     if (sessionTimer) {
@@ -4748,7 +4755,7 @@ async function applyRemoteSessionBlob(): Promise<void> {
   // A peer's frame that arrived while the GET was out can name a later save.
   if (sessionPeerFrames === framesAsked) sessionPeerSaveUnread = false;
   // An echo of a blob this window already carries needs no apply.
-  if (JSON.stringify(fetched) === lastSessionSnapshot) return;
+  if (own) return;
   applyRemoteSessionLayout(remoteLayout);
 }
 
