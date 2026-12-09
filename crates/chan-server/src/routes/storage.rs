@@ -2134,6 +2134,7 @@ mod tests {
         lets_go: LetsGo,
         open_calls: AtomicUsize,
         first_open: std::sync::Mutex<Option<Instant>>,
+        reset_ended: std::sync::Mutex<Option<Instant>>,
     }
 
     #[cfg(unix)]
@@ -2153,6 +2154,7 @@ mod tests {
                 lets_go,
                 open_calls: AtomicUsize::new(0),
                 first_open: std::sync::Mutex::new(None),
+                reset_ended: std::sync::Mutex::new(None),
             })
         }
 
@@ -2171,13 +2173,17 @@ mod tests {
             state: &AppState,
             mode: ResetMode,
         ) -> chan_workspace::Result<ResetReport> {
-            if self.refuses_the_reset {
+            let reset = if self.refuses_the_reset {
                 self.take_the_lock(state);
-                return state.library.reset_workspace(&state.workspace_root, mode);
-            }
-            let report = state.library.reset_workspace(&state.workspace_root, mode)?;
-            self.take_the_lock(state);
-            Ok(report)
+                state.library.reset_workspace(&state.workspace_root, mode)
+            } else {
+                state
+                    .library
+                    .reset_workspace(&state.workspace_root, mode)
+                    .inspect(|_| self.take_the_lock(state))
+            };
+            *self.reset_ended.lock().unwrap() = Some(Instant::now());
+            reset
         }
 
         fn open_workspace(&self, state: &AppState) -> chan_workspace::Result<Arc<Workspace>> {
@@ -2286,13 +2292,16 @@ mod tests {
 
         let result = perform_reset_with(&test.state, ResetMode::State, Arc::clone(&ops)).await;
 
-        // Timed from the route's first ask for its workspace: the waits it
-        // makes before its reopen are no part of the reopen's bound.
+        // Timed from the end of the reset, which the route's reopen follows:
+        // the reopen starts its bound after that end, and before its first
+        // ask for the workspace, a job the blocking pool may pick up late.
+        // The waits the route makes before its reset are no part of the
+        // reopen's bound.
         let took = ops
-            .first_open
+            .reset_ended
             .lock()
             .unwrap()
-            .expect("the reset asked for its workspace")
+            .expect("the reset ran")
             .elapsed();
         assert!(
             matches!(

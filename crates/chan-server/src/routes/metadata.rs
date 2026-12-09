@@ -2178,6 +2178,7 @@ mod tests {
         lets_go: LetsGo,
         open_calls: std::sync::atomic::AtomicUsize,
         first_open: std::sync::Mutex<Option<Instant>>,
+        import_ended: std::sync::Mutex<Option<Instant>>,
     }
 
     #[cfg(unix)]
@@ -2197,6 +2198,7 @@ mod tests {
                 lets_go,
                 open_calls: std::sync::atomic::AtomicUsize::new(0),
                 first_open: std::sync::Mutex::new(None),
+                import_ended: std::sync::Mutex::new(None),
             })
         }
 
@@ -2238,14 +2240,17 @@ mod tests {
                 &state.library,
                 &state.workspace_root,
             ));
-            if !self.rescans {
-                return Ok(report);
-            }
-            // The rescan's own reopen, which the other process's lock refuses.
-            state
-                .library
-                .open_workspace(&state.workspace_root)
-                .map(|_| report)
+            let imported = if self.rescans {
+                // The rescan's own reopen, which the other process's lock refuses.
+                state
+                    .library
+                    .open_workspace(&state.workspace_root)
+                    .map(|_| report)
+            } else {
+                Ok(report)
+            };
+            *self.import_ended.lock().unwrap() = Some(Instant::now());
+            imported
         }
 
         fn open_workspace(&self, state: &AppState) -> chan_workspace::Result<Arc<Workspace>> {
@@ -2530,13 +2535,16 @@ mod tests {
 
         let result = ops.import(&test.state, &test.archive).await;
 
-        // Timed from the route's first ask for its workspace: the waits it
-        // makes before its reopen are no part of the reopen's bound.
+        // Timed from the end of the import, which the route's reopen
+        // follows: the reopen starts its bound after that end, and before
+        // its first ask for the workspace, a job the blocking pool may pick
+        // up late. The waits the route makes before its import are no part
+        // of the reopen's bound.
         let took = ops
-            .first_open
+            .import_ended
             .lock()
             .unwrap()
-            .expect("the import asked for its workspace")
+            .expect("the import ran")
             .elapsed();
         assert!(
             matches!(
