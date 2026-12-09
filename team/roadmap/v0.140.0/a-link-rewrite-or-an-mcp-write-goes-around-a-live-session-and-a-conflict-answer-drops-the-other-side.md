@@ -1,6 +1,6 @@
 # A link rewrite or an MCP write goes around a live session, and a conflict answer drops the other side
 
-Status: accepted for v0.139.0 on 2026-12-06 with the harmonised editing design, which the owner set as the plan that day ("let's carry on from this session and start building what fable has suggested"); not started. Three steps, each reviewed on its own: the path gate on the files routes, the MCP writer with the link rewrite and the conflict answer, and the read-only view. It follows the base rule of [a lost answer to a live push is settled by inference](a-lost-answer-to-a-live-push-is-settled-by-inference.md).
+Status: accepted for v0.139.0 on 2026-12-06 with the harmonised editing design, which the owner set as the plan that day ("let's carry on from this session and start building what fable has suggested"); not started. Three steps, each reviewed on its own: the path gate on the files routes, the MCP writer with the link rewrite and the conflict answer, and the read-only view. It follows the base rule of [a lost answer to a live push is settled by inference](a-lost-answer-to-a-live-push-is-settled-by-inference.md). Moved to v0.140.0 by the owner on 2026-12-09, after the v0.138.0 GA, its state unchanged ("everything else moves to v0.140").
 
 ## What is there now
 

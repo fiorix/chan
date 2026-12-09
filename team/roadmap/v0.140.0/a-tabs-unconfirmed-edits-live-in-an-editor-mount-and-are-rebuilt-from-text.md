@@ -1,6 +1,6 @@
 # A tab's unconfirmed edits live in an editor mount and are rebuilt from text
 
-Status: accepted for v0.139.0 on 2026-12-06 with the harmonised editing design, which the owner set as the plan that day ("let's carry on from this session and start building what fable has suggested"); not started. Four steps, each reviewed on its own: the replica as a module, the views that mirror it, the attach and the pump, and the question a reset asks. The module can start beside the server items; the rest follows [a lost answer to a live push is settled by inference](a-lost-answer-to-a-live-push-is-settled-by-inference.md).
+Status: accepted for v0.139.0 on 2026-12-06 with the harmonised editing design, which the owner set as the plan that day ("let's carry on from this session and start building what fable has suggested"); not started. Four steps, each reviewed on its own: the replica as a module, the views that mirror it, the attach and the pump, and the question a reset asks. The module can start beside the server items; the rest follows [a lost answer to a live push is settled by inference](a-lost-answer-to-a-live-push-is-settled-by-inference.md). Moved to v0.140.0 by the owner on 2026-12-09, after the v0.138.0 GA, its state unchanged ("everything else moves to v0.140").
 
 ## What is there now
 

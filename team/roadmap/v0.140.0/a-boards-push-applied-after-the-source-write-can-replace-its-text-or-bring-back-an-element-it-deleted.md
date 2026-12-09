@@ -1,6 +1,6 @@
 # A board's push applied after the Source write can replace its text or bring back an element it deleted
 
-Status: accepted for v0.139.0 by the owner on 2026-12-08 ("the drawing case can go to v0.139"), from the closing review of the v0.138.0 text-safety candidate; not started. v0.138.0 ships the case: it joins the owner's waiver of the same day, an acknowledged push lost by a crash within one record tick ([a live push is acknowledged before its text is durable](a-live-push-is-acknowledged-before-its-text-is-durable.md)), as the second case he named for that release.
+Status: accepted for v0.139.0 by the owner on 2026-12-08 ("the drawing case can go to v0.139"), from the closing review of the v0.138.0 text-safety candidate; not started. v0.138.0 ships the case: it joins the owner's waiver of the same day, an acknowledged push lost by a crash within one record tick ([a live push is acknowledged before its text is durable](a-live-push-is-acknowledged-before-its-text-is-durable.md)), as the second case he named for that release. Moved to v0.140.0 by the owner on 2026-12-09, after the v0.138.0 GA, its state unchanged ("everything else moves to v0.140").
 
 ## What is there now
 

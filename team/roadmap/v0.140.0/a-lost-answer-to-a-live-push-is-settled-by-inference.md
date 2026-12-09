@@ -1,6 +1,6 @@
 # A lost answer to a live push is settled by inference
 
-Status: accepted for v0.139.0 on 2026-12-06 with the harmonised editing design, which the owner set as the plan that day ("let's carry on from this session and start building what fable has suggested"); not started. It follows [a document's version and id end with its server object](a-documents-version-and-id-end-with-its-server-object.md).
+Status: accepted for v0.139.0 on 2026-12-06 with the harmonised editing design, which the owner set as the plan that day ("let's carry on from this session and start building what fable has suggested"); not started. It follows [a document's version and id end with its server object](a-documents-version-and-id-end-with-its-server-object.md). Moved to v0.140.0 by the owner on 2026-12-09, after the v0.138.0 GA, its state unchanged ("everything else moves to v0.140").
 
 ## What is there now
 
