@@ -32,10 +32,10 @@ The pieces a narrower cut needs exist:
 
 ## Decided
 
-On 2026-12-09 the owner took both recommendations ("yes revoking a token should revoke the browser sessions on that devserver; you recommended right"):
+On 2026-12-09 the owner settled both:
 
-1. **Sessions on the revoked devserver** end with its tunnel, which cannot come back once its token is revoked, so no session on that devserver outlives the cut.
-2. **Tokens without the tunnel scope** (the desktop's and the phones' account tokens, revoked or given back) keep today's owner-wide cut. They have no devserver, and a session does not record the token that opened it; narrowing them would first need each session to carry that token.
+1. **Sessions on the revoked devserver** end with its tunnel, which cannot come back once its token is revoked, so no session on that devserver outlives the cut ("yes revoking a token should revoke the browser sessions on that devserver; you recommended right").
+2. **Tokens without the tunnel scope** (the desktop's and the phones' sign-in tokens, revoked or given back) are to be narrowed by the same rule, so that revoking one ends only the sessions it opened, in a row of its own in v0.140.0, [revoking a desktop's or phone's sign-in token drops every tunnel and session of its owner](../v0.140.0/revoking-a-desktops-or-phones-sign-in-token-drops-every-tunnel-and-session-of-its-owner.md) ("let's do b but let's then move this as an item to v0.140 and we keep v0.139 lean"). This row leaves their cut as it is.
 
 ## Implementation boundaries
 
@@ -49,7 +49,7 @@ On 2026-12-09 the owner took both recommendations ("yes revoking a token should 
 1. One owner with two tunnel tokens, each with a live tunnel and a live browser session into its devserver, and a live browser session on a third devserver: revoking one token by each of the three routes ends its tunnel and the session into it, leaves the other tunnel up with no redial, and leaves the other two sessions valid.
 2. The durable cut alone, with the first cut failed or skipped, gives the same result once it settles.
 3. A token minted before this change is cut the same way.
-4. Revoking or giving back an account token still cuts every tunnel and browser session of its owner.
+4. Revoking or giving back a sign-in token behaves as before this row.
 5. `user revoke-access` still ends every session, token and tunnel of the user.
 
 Next: build.
