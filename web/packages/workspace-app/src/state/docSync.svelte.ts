@@ -85,6 +85,7 @@ import { sessionWindowId, type ConflictDisk } from "../api/client";
 import { externalValue } from "../editor/base";
 import { isDraftPath } from "./workspace.svelte";
 import { isEditableText, isExcalidraw } from "./fileTypes";
+import { linesHeld } from "./linesHeld";
 import { readStorageFlag } from "./storage";
 import { windowCaps } from "./windowCaps";
 import {
@@ -462,10 +463,9 @@ function linesTakenOut(from: string, to: string): string[] {
   const b = to.split("\n");
   const out: string[] = [];
   for (const run of changedLineRuns(a, b)) {
-    const replacement = b.slice(run.fromB, run.toB);
-    for (const line of a.slice(run.fromA, run.toA)) {
-      if (line.trim() !== "" && !replacement.some((kept) => kept.includes(line))) out.push(line);
-    }
+    const replaced = a.slice(run.fromA, run.toA).filter((line) => line.trim() !== "");
+    const held = linesHeld(replaced, b.slice(run.fromB, run.toB));
+    for (const line of replaced) if (!held.has(line)) out.push(line);
   }
   return out;
 }

@@ -364,9 +364,10 @@ type Push = { version: number; updates: { clientID: string; changes: unknown }[]
 /// A tab that holds `mine` over the saved text `base` meets a server that
 /// holds `server`, neither of them the base: it asks which text to keep, and
 /// the person chooses Overwrite server text. With `bound: "after"` no editor
-/// is bound when the person chooses, and one binds afterwards.
+/// is bound when the person chooses, and one binds afterwards. `choiceMs` is
+/// how long the choice took.
 async function overwrite(server: string, mine: string, base: string, bound: "before" | "after" = "before"):
-    Promise<{ sock: FakeSocket; view: EditorView; session: NonNullable<ReturnType<typeof acquireDocSession>>; end: () => void }> {
+    Promise<{ sock: FakeSocket; view: EditorView; session: NonNullable<ReturnType<typeof acquireDocSession>>; end: () => void; choiceMs: number }> {
   tabs += 1;
   const tab = fileTab({ id: `line-hunks-${tabs}`, content: mine, saved: base, savedMtimeNs: "1000000000", mode: "source" });
   const session = acquireDocSession(tab);
@@ -392,7 +393,10 @@ async function overwrite(server: string, mine: string, base: string, bound: "bef
   sock.frame({ type: "snapshot", path: tab.path, version: 3, doc: server, dirty: false, mtime_ns: "2000000000", cursors: [] });
   await micro();
   expect(session!.firstAttachChoicePending(), "fixture: the tab asks which text to keep").toBe(true);
-  expect(session!.chooseFirstAttach("overwrite")).toBe(true);
+  const choosing = performance.now();
+  const chose = session!.chooseFirstAttach("overwrite");
+  const choiceMs = performance.now() - choosing;
+  expect(chose).toBe(true);
   await micro();
   if (view === null) {
     expect(sock.pushes(), "fixture: nothing is sent before an editor binds").toHaveLength(0);
@@ -400,7 +404,7 @@ async function overwrite(server: string, mine: string, base: string, bound: "bef
     await micro();
   }
   const shown = view;
-  return { sock, view: shown, session: session!, end: () => { shown.destroy(); parent.remove(); resetDocSyncForTests(); } };
+  return { sock, view: shown, session: session!, end: () => { shown.destroy(); parent.remove(); resetDocSyncForTests(); }, choiceMs };
 }
 
 /// The updates of a push as one change of `over`.
@@ -554,6 +558,29 @@ describe("a change the page builds from two texts to send", () => {
     expect({ whole: applied(server, changes) === mine, parts: keptPartLines(server, changes), runs }).toEqual({
       whole: true, parts: [], runs: ["line 10\n .. ine 63990\n"],
     });
+  });
+
+  // Overwrite server text looks through each run of lines it replaces for
+  // the lines it takes out, to ask first where another tab shows one, and a
+  // run can span nearly all of a large text. Looked for one by one through
+  // every line of the run's replacement, that costs the product of the two
+  // counts, tens of seconds over 64,000 lines with the page frozen; looked
+  // for together it is a pass over each. The bound is many times what the
+  // choice costs, for a slow runner.
+  test.each([
+    ["with two lines changed", (line: string, i: number) => (i === 10 || i === 63_990 ? `mine ${i}` : line)],
+    ["with a mark added to every line", (line: string) => `${line}!`],
+    ["with every line replaced", (_line: string, i: number) => `row ${i}`],
+  ])("Overwrite server text over 64,000 lines %s is chosen within 5 s", async (_shape, edit) => {
+    const lines = Array.from({ length: 64_000 }, (_, i) => `line ${i}`);
+    const server = lines.join("\n");
+    const mine = lines.map(edit).join("\n");
+    const { sock, end, choiceMs } = await overwrite(server, mine, "neither");
+    const pushes = sock.pushes() as unknown as Push[];
+    end();
+
+    expect({ pushes: pushes.length, makes: applied(server, pushed(pushes[0]!, server)) === mine }).toEqual({ pushes: 1, makes: true });
+    expect(choiceMs).toBeLessThan(5_000);
   });
 });
 
