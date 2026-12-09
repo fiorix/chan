@@ -8690,13 +8690,21 @@ mod tests {
     }
 
     /// A close while another close of the tenant holds its editors answers
-    /// at once that the editors are still writing, and takes no thread of
-    /// the blocking pool to wait for them: on a pool of three, the first
-    /// close's hold, held at its record write while it holds the workspace's
-    /// cell, still gets the threads its writes need once it goes on, and
-    /// the first close ends.
+    /// at once that the editors are still writing: its answer is ready at
+    /// its first poll, so it waits for nothing the first close holds and
+    /// takes no thread of the blocking pool. On a pool of three, the first
+    /// close's hold, held at its own record write while it holds the
+    /// tenant's one hold and the workspace's cell, still gets the threads
+    /// its writes need once it goes on, and the first close ends.
+    ///
+    /// The session's last detach wakes the flusher, whose record write
+    /// comes before any close's. It is let by at a gate of its own, so the
+    /// write the second gate holds is the first close's, which that close
+    /// reaches only once it has claimed the tenant's hold: the other closes
+    /// are started after that, and none of them can claim it instead.
     #[test]
     fn a_close_while_another_holds_the_editors_answers_at_once_and_the_first_ends() {
+        use futures::FutureExt as _;
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .max_blocking_threads(3)
@@ -8717,17 +8725,26 @@ mod tests {
                 .expect("attach");
             drop(workspace);
             let _frames = handle.take_frames();
-            // A clean session: the hold's record removal is the only
-            // record write, so the gate holds the first close's hold.
+            let session = Arc::clone(handle.session());
+            let (flushed_tx, flushed) = tokio::sync::oneshot::channel();
+            let (flusher_release, flusher_release_rx) = tokio::sync::oneshot::channel();
+            session.test_hold_next_record(crate::doc_sessions::RecordGate {
+                entered: flushed_tx,
+                release: flusher_release_rx,
+            });
+            drop(handle);
+            within("the flusher's record write", flushed)
+                .await
+                .expect("the flusher's record write reached its gate");
+            // The flush of a clean session leaves no record write due, so
+            // the next one is the first close's hold's.
             let (entered_tx, entered) = tokio::sync::oneshot::channel();
             let (release, release_rx) = tokio::sync::oneshot::channel();
-            handle
-                .session()
-                .test_hold_next_record(crate::doc_sessions::RecordGate {
-                    entered: entered_tx,
-                    release: release_rx,
-                });
-            drop(handle);
+            session.test_hold_next_record(crate::doc_sessions::RecordGate {
+                entered: entered_tx,
+                release: release_rx,
+            });
+            let _ = flusher_release.send(());
             let first = {
                 let host = Arc::clone(&host);
                 tokio::spawn(async move { host.close_workspace("/parked", false).await })
@@ -8735,20 +8752,25 @@ mod tests {
             within("the first close's record write", entered)
                 .await
                 .expect("the first hold reached its record write");
-            let started = std::time::Instant::now();
+            assert!(
+                state
+                    .editor_hold_in_flight
+                    .load(std::sync::atomic::Ordering::SeqCst),
+                "fixture: the first close holds the tenant's hold before the other closes start"
+            );
             let mut others = Vec::new();
             for _ in 0..2 {
                 let host = Arc::clone(&host);
                 others.push(tokio::spawn(async move {
-                    host.close_workspace("/parked", false).await
+                    host.close_workspace("/parked", false).now_or_never()
                 }));
             }
             let mut answered = Vec::new();
             for other in others {
                 let answer = within("another close", other).await.expect("close task");
-                answered.push((
-                    matches!(answer, Err(chan_library::Error::EditorsStillWriting)),
-                    started.elapsed() < Duration::from_secs(2),
+                answered.push(matches!(
+                    answer,
+                    Some(Err(chan_library::Error::EditorsStillWriting))
                 ));
             }
             let _ = release.send(());
@@ -8759,8 +8781,8 @@ mod tests {
         runtime.shutdown_background();
         assert_eq!(
             outcome,
-            (vec![(true, true), (true, true)], true, false),
-            "(each other close: (still writing, answered at once), the first close completed, \
+            (vec![true, true], true, false),
+            "(each other close: still writing at its first poll, the first close completed, \
              still mounted)"
         );
     }
