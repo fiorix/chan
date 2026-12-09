@@ -6,7 +6,7 @@ Status: analysis and implementation proposal. Grounded against `a27007f5` (`v0.7
 
 ## Summary
 
-v0.70.1 already grants native IPC to self-hosted gateway windows at runtime. The desktop discovers the gateway's proxy apex, converts it to a wildcard such as `https://*.usr.devsrv.io`, and installs the full devserver-window capability with `tauri::Manager::add_capability`. Adding a second static exception for `*.usr.devsrv.io` would duplicate existing behavior and preserve the wrong trust boundary.
+v0.70.1 already grants native IPC to self-hosted gateway windows at runtime. The desktop discovers the gateway's proxy apex, converts it to a wildcard such as `https://*.usr.example.com`, and installs the full devserver-window capability with `tauri::Manager::add_capability`. Adding a second static exception for `*.usr.example.com` would duplicate existing behavior and preserve the wrong trust boundary.
 
 For v0.71, remove both gateway-wide grants:
 
@@ -26,7 +26,7 @@ The selected policy is exact ACL only. Keep the existing command vocabulary inta
 The desktop currently has two independent ways for a gateway window to receive IPC:
 
 1. `desktop/src-tauri/capabilities/devserver-window.json` statically grants `lib-*` windows on `https://*.devserver.chan.app` the `workspace-window` permission set, upload picker, fullscreen, webview zoom, and opener permissions.
-2. `desktop/src-tauri/src/runtime_capability.rs` builds the same capability for self-hosted gateways. `gateway_proxy_remote_urls("https://usr.devsrv.io")` returns only `https://*.usr.devsrv.io`, and `mint_gateway_grant` installs it once per wildcard and application run.
+2. `desktop/src-tauri/src/runtime_capability.rs` builds the same capability for self-hosted gateways. `gateway_proxy_remote_urls("https://usr.example.com")` returns only `https://*.usr.example.com`, and `mint_gateway_grant` installs it once per wildcard and application run.
 
 `desktop/src-tauri/src/gateway.rs::connect_gateway` calls `mint_gateway_grant` after the first account roster attempt unless that attempt returns `401`. A `200` or `304` proves the PAT can read the account roster. The current `Upstream` branch also reaches the mint because every non-`401` `RosterFetch` shares the same tail. That nuance does not change the v0.70.1 diagnosis, but v0.71 should move the mint out of account connect entirely.
 
@@ -66,14 +66,14 @@ The remote devserver capability grants the same IPC vocabulary as a loopback `li
 
 Exact-origin scoping does not reduce this set. The decision is to narrow who receives the existing vocabulary, not to introduce per-command grants in this release.
 
-## Why `alice.usr.devsrv.io` Should Work on v0.70.1
+## Why `alice.usr.example.com` Should Work on v0.70.1
 
-If discovery advertises `devserver_proxy_origin: "https://usr.devsrv.io"`, the current runtime builder mints `remote.urls: ["https://*.usr.devsrv.io"]`. A `lib-*` webview loaded from `https://alice.usr.devsrv.io` therefore matches the grant. The current `{owner}--{disc}` form is also one label and matches the same wildcard.
+If discovery advertises `devserver_proxy_origin: "https://usr.example.com"`, the current runtime builder mints `remote.urls: ["https://*.usr.example.com"]`. A `lib-*` webview loaded from `https://alice.usr.example.com` therefore matches the grant. The current `{owner}--{disc}` form is also one label and matches the same wildcard.
 
-A static `https://*.usr.devsrv.io` addition cannot fix a correctly executed v0.70.1 runtime path because it grants the same origin set. Diagnose which input or call path differs from that model:
+A static `https://*.usr.example.com` addition cannot fix a correctly executed v0.70.1 runtime path because it grants the same origin set. Diagnose which input or call path differs from that model:
 
 1. **Binary provenance.** Reproduce with the exact v0.70.1 release artifact, confirm the version in About, and launch that bundle's executable directly when collecting logs. Eliminate an older installed app, an unrefreshed shadow bundle, and a stale process before changing policy.
-2. **Discovery.** Fetch `https://<configured-identity-origin>/.well-known/chan-gateway`. Confirm `kind: "chan-gateway"`, `api_version: 1`, the configured identity origin, and `devserver_proxy_origin: "https://usr.devsrv.io"` with the expected scheme and port. An advertised tenant host would incorrectly produce a wildcard below that tenant.
+2. **Discovery.** Fetch `https://<configured-identity-origin>/.well-known/chan-gateway`. Confirm `kind: "chan-gateway"`, `api_version: 1`, the configured identity origin, and `devserver_proxy_origin: "https://usr.example.com"` with the expected scheme and port. An advertised tenant host would incorrectly produce a wildcard below that tenant.
 3. **Registration path.** Confirm the address is configured on the Gateways screen and the failing machine is a synthesized gateway roster row. A plain devserver row uses the raw-dial path in `connect_devserver_impl_inner`; it does not run `connect_gateway` and therefore does not mint a gateway capability. The one-shot backstop only identifies this mistake after a raw connect fails.
 4. **Account connect.** Confirm the gateway reached the account connect tail and did not receive `401`. A mint error raises the launcher notice titled `Gateway windows limited`; the desktop also logs `gateway window grant failed`.
 5. **Actual webview origin.** In the failing window's DevTools, record `location.origin`. Compare its scheme, host, and effective port with the discovery-derived wildcard. The apex itself, another suffix, `http` instead of `https`, or a non-default port not advertised by discovery is outside the grant.
@@ -129,7 +129,7 @@ Benefits:
 
 ### Reject hardcoded domain policy
 
-Adding `*.usr.devsrv.io`, retaining `*.devserver.chan.app`, or maintaining an official-domain allowlist has the same structural defect: account-level trust in a gateway becomes native trust in every devserver origin below it. It also makes custom gateway support a release-by-release domain list.
+Adding `*.usr.example.com`, retaining `*.devserver.chan.app`, or maintaining an official-domain allowlist has the same structural defect: account-level trust in a gateway becomes native trust in every devserver origin below it. It also makes custom gateway support a release-by-release domain list.
 
 ### Defer a local-shell proxy
 
@@ -375,7 +375,7 @@ At the HTTP boundary, verify validation happens before the desktop requests `ent
 
 ### Manual smoke
 
-Smoke both the official gateway and a custom gateway such as `usr.devsrv.io`:
+Smoke both the official gateway and a custom gateway such as `usr.example.com`:
 
 1. Connect the account gateway and confirm that doing so alone grants no devserver origin.
 2. Connect an owned row and inspect that the capability origin equals the exact webview `location.origin`.

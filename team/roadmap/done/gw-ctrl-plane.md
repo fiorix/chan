@@ -2,9 +2,9 @@
 
 > Status: shipped in [v0.79.0](../../release/release-v0.79.0.md): the gateway is administrable as a product boundary without database access, with explicit user access states, a durable per-user connected-devserver limit across the fleet, session and tunnel inspection and revocation, and an idempotent admin API. Account credentials and database roles are separated.
 
-Consumer: the proprietary devsrv product. The contracts are deliberately generic gateway capabilities. No billing provider, product name, price, deployment topology, or devsrv-specific schema belongs in chan.
+Consumer: a downstream deployment's proprietary product. The contracts are deliberately generic gateway capabilities. No billing provider, product name, price, deployment topology, or product-specific schema belongs in chan.
 
-This document is self-contained. It consolidates every chan-side dependency needed by devsrv and supersedes the older devsrv notes about entitlement, account deletion, session `whoami`, resource limits, and distributed proxy administration.
+This document is self-contained. It consolidates every chan-side dependency that product needs and supersedes the older notes about entitlement, account deletion, session `whoami`, resource limits, and distributed proxy administration.
 
 The shared control-authority decision is recorded in [`gateway/docs/adr/0003-tunnels-and-tenant-sessions-share-control-authority.md`](../../../gateway/docs/adr/0003-tunnels-and-tenant-sessions-share-control-authority.md). Schema lands in `gateway/migrations/0016_gateway_control_plane.sql`.
 
@@ -41,7 +41,7 @@ v0.77.0 already provides:
 
 v0.77.0 does not provide:
 
-- the internal OAuth-session `whoami` contract already consumed by devsrv-account;
+- the internal OAuth-session `whoami` contract already consumed by the product's account service;
 - idempotent account-service admin routes for access revocation and deletion;
 - durable per-user devserver limits;
 - reversible per-user tunnel suspension;
@@ -51,7 +51,7 @@ v0.77.0 does not provide:
 - global auth-audit queries or aggregate utilization;
 - CLI commands for tenant-session revocation or fleet-wide drain.
 
-Do not implement those gaps in deployment shell, with direct SQL from another repository, or with query-time fan-out from devsrv. They belong behind the gateway's existing admin boundaries.
+Do not implement those gaps in deployment shell, with direct SQL from another repository, or with query-time fan-out from the product. They belong behind the gateway's existing admin boundaries.
 
 ## Vocabulary and semantics
 
@@ -351,7 +351,7 @@ Overview:
 }
 ```
 
-### Existing devsrv account admin contract
+### Existing product account admin contract
 
 Add:
 
@@ -770,7 +770,7 @@ GET /auth/{provider}?return_to=%2Faccount%2F
 - If product authorization later refuses the authenticated user with `oauth_login`, redirect to the same validated target with a stable `denied=oauth_login` query marker. Preserve any existing safe query parameters.
 - Never put the raw target in structured logs or provider state, and do not weaken the existing state, nonce, or PKCE checks.
 
-The devsrv product will use `/account/`. The contract is intentionally generic and remains useful to any same-origin product surface without adding devsrv-specific code to chan.
+The downstream product will use `/account/`. The contract is intentionally generic and remains useful to any same-origin product surface without adding product-specific code to chan.
 
 Tests must cover the default destination, `/account/`, a safe path with query parameters, absolute and scheme-relative URLs, encoded slash/backslash variants, control characters, malformed encoding, one-time consumption, callback replay, and unchanged state/PKCE refusal behavior.
 

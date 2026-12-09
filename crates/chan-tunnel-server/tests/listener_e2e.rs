@@ -212,17 +212,17 @@ async fn wait_registered(reg: &Registry, user: &str, workspace: &str) -> bool {
 #[tokio::test]
 async fn registration_keys_on_token_devserver_id_not_hello_workspace() {
     // The registry keys on the token-resolved devserver id ("ds-1"), NOT the
-    // client's Hello.workspace placeholder ("devsrv"). The ack echoes the
+    // client's Hello.workspace placeholder ("laptop"). The ack echoes the
     // resolved id.
     let validator = StubValidator::new("alice", vec![TUNNEL_SCOPE.into()], &[("good", "ds-1")]);
     let h = spawn_listener(validator, 0).await;
-    let (reg, _yconn) = dial(&cfg(h.port, "good", "devsrv")).await.expect("dial ok");
+    let (reg, _yconn) = dial(&cfg(h.port, "good", "laptop")).await.expect("dial ok");
     assert_eq!(reg.user, "alice");
     assert_eq!(reg.workspace, "ds-1");
     assert_eq!(reg.prefix, "/ds-1");
     // Keyed on the devserver id, not the placeholder label.
     assert!(wait_registered(&h.registry, "alice", "ds-1").await);
-    assert!(h.registry.get("alice", "devsrv").is_none());
+    assert!(h.registry.get("alice", "laptop").is_none());
     let registered = h.registry.list_workspaces_for("alice");
     assert_eq!(registered.len(), 1);
     assert_eq!(registered[0].workspace.as_ref(), "ds-1");
@@ -234,7 +234,7 @@ async fn hello_name_reaches_the_validator_hook() {
     // announce hook (trimmed), with the same token the dial used.
     let validator = StubValidator::new("alice", vec![TUNNEL_SCOPE.into()], &[("good", "ds-1")]);
     let h = spawn_listener(validator.clone(), 0).await;
-    let mut config = cfg(h.port, "good", "devsrv");
+    let mut config = cfg(h.port, "good", "laptop");
     config.name = Some("  office box  ".into());
     let (_reg, _yconn) = dial(&config).await.expect("dial ok");
     assert!(wait_registered(&h.registry, "alice", "ds-1").await);
@@ -255,7 +255,7 @@ async fn hello_name_reaches_the_validator_hook() {
     // No name (an old client's Hello): the hook stays silent.
     let quiet = StubValidator::new("bob", vec![TUNNEL_SCOPE.into()], &[("tok", "ds-2")]);
     let h2 = spawn_listener(quiet.clone(), 0).await;
-    let (_reg, _yconn2) = dial(&cfg(h2.port, "tok", "devsrv")).await.expect("dial ok");
+    let (_reg, _yconn2) = dial(&cfg(h2.port, "tok", "laptop")).await.expect("dial ok");
     assert!(wait_registered(&h2.registry, "bob", "ds-2").await);
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(quiet.announced().is_empty());
@@ -316,15 +316,15 @@ async fn per_user_cap_blocks_third_devserver() {
         &[("t1", "ds-1"), ("t2", "ds-2"), ("t3", "ds-3")],
     );
     let h = spawn_listener(validator, 2).await;
-    let (_a, _y1) = dial(&cfg(h.port, "t1", "devsrv"))
+    let (_a, _y1) = dial(&cfg(h.port, "t1", "laptop"))
         .await
         .expect("first dial");
     assert!(wait_registered(&h.registry, "alice", "ds-1").await);
-    let (_b, _y2) = dial(&cfg(h.port, "t2", "devsrv"))
+    let (_b, _y2) = dial(&cfg(h.port, "t2", "laptop"))
         .await
         .expect("second dial");
     assert!(wait_registered(&h.registry, "alice", "ds-2").await);
-    let err = dial(&cfg(h.port, "t3", "devsrv"))
+    let err = dial(&cfg(h.port, "t3", "laptop"))
         .await
         .map(|_| ())
         .expect_err("third dial should hit the cap");
@@ -357,7 +357,7 @@ async fn controller_capacity_denial_is_a_stable_pre_registration_refusal() {
     let validator = StubValidator::new("alice", vec![TUNNEL_SCOPE.into()], &[("good", "ds-1")]);
     let h = spawn_controller_admitted_listener(validator, Arc::new(CapacityAdmission)).await;
 
-    let error = dial(&cfg(h.port, "good", "devsrv"))
+    let error = dial(&cfg(h.port, "good", "laptop"))
         .await
         .map(|_| ())
         .expect_err("controller capacity denial should refuse the handshake");
@@ -410,7 +410,7 @@ async fn admission_completes_before_hello_ack_ok() {
     let h = spawn_controller_admitted_listener(validator, admission.clone()).await;
 
     let dial_task = tokio::spawn({
-        let config = cfg(h.port, "good", "devsrv");
+        let config = cfg(h.port, "good", "laptop");
         async move { dial(&config).await }
     });
     // The handshake is parked inside admit; the client must still be
@@ -467,7 +467,7 @@ async fn control_unavailable_denial_carries_the_stable_refusal_code() {
     let validator = StubValidator::new("alice", vec![TUNNEL_SCOPE.into()], &[("good", "ds-1")]);
     let h = spawn_controller_admitted_listener(validator, Arc::new(UnavailableAdmission)).await;
 
-    let error = dial(&cfg(h.port, "good", "devsrv"))
+    let error = dial(&cfg(h.port, "good", "laptop"))
         .await
         .map(|_| ())
         .expect_err("control-unavailable denial should refuse the handshake");
@@ -487,14 +487,14 @@ async fn reconnect_evicts_previous_registration() {
     // (a devserver restart reclaiming its slot) replaces the first.
     let validator = StubValidator::new("alice", vec![TUNNEL_SCOPE.into()], &[("good", "ds-1")]);
     let h = spawn_listener(validator, 0).await;
-    let (_a, _y1) = dial(&cfg(h.port, "good", "devsrv"))
+    let (_a, _y1) = dial(&cfg(h.port, "good", "laptop"))
         .await
         .expect("first dial");
     assert!(wait_registered(&h.registry, "alice", "ds-1").await);
     let first_at = h.registry.get("alice", "ds-1").unwrap().connected_at;
     // Tiny pause so the timestamps differ unambiguously.
     tokio::time::sleep(Duration::from_millis(20)).await;
-    let (_b, _y2) = dial(&cfg(h.port, "good", "devsrv"))
+    let (_b, _y2) = dial(&cfg(h.port, "good", "laptop"))
         .await
         .expect("second dial");
     // Wait for the new registration to land; it has a strictly

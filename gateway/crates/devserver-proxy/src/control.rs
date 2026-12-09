@@ -2151,7 +2151,7 @@ mod tests {
                 .parse()
                 .unwrap(),
             token: token.into(),
-            workspace: "devsrv".into(),
+            workspace: "laptop".into(),
             name: None,
             client_version: "chan/test".into(),
             initial_backoff: Duration::from_millis(50),

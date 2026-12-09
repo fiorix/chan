@@ -1009,7 +1009,7 @@ mod tests {
         ClientConfig {
             tunnel_url: url::Url::parse("http://tunnel.test/v1/tunnel").expect("constant url"),
             token: "unused".into(),
-            workspace: "devsrv".into(),
+            workspace: "laptop".into(),
             name: None,
             client_version: "chan/test".into(),
             initial_backoff: Duration::from_millis(50),

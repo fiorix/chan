@@ -368,7 +368,7 @@ fn cfg(port: u16, name: Option<&str>) -> ClientConfig {
         tunnel_url: Url::parse(&format!("http://127.0.0.1:{port}/v1/tunnel"))
             .expect("hard-coded url is valid"),
         token: "chan_pat_lifetime-under-test".into(),
-        workspace: "devsrv".into(),
+        workspace: "laptop".into(),
         name: name.map(str::to_owned),
         client_version: "chan/test".into(),
         dial_timeout: Duration::from_secs(5),
@@ -457,7 +457,7 @@ async fn scan_based_pin_allows_only_the_h2_decoder_scratch_block() {
     let duplex = chan_tunnel_proto::H2Duplex::new(send_stream, response.into_body());
     let cfg = ClientConfig {
         token: "unused".into(),
-        workspace: "devsrv".into(),
+        workspace: "laptop".into(),
         name: Some("office box".into()),
         ..ClientConfig::default()
     };

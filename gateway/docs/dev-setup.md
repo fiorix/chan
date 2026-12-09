@@ -23,7 +23,7 @@ Production splits the gateway into an **account and control plane** and a **prox
 ```mermaid
 flowchart TB
     browser["browser (https)"]
-    devsrv["chan devserver (tunnel dial)"]
+    devserver["chan devserver (tunnel dial)"]
     subgraph account["account + control plane"]
         gwnginx["TLS edge: gw.{domain}"]
         pod["gateway pod: postgres + profile + identity + control (loopback)"]
@@ -34,7 +34,7 @@ flowchart TB
     end
     browser -->|"sign-in"| gwnginx --> pod
     browser -->|"tenant"| pnginx --> proxy
-    devsrv -->|"/v1/tunnel (h2c)"| pnginx
+    devserver -->|"/v1/tunnel (h2c)"| pnginx
     proxy -->|"overlay: control session + token validate ONLY"| pod
 ```
 
