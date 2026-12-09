@@ -3931,8 +3931,10 @@ fn assert_stall_close(frame: Option<&tokio_tungstenite::tungstenite::protocol::C
 /// a live page does, and read until the server ends the socket. The
 /// client redials when it does.
 async fn assert_short_ack_is_closed(view: &mut Client, generation: u64, short: u64) {
-    ack(view, generation, short).await;
+    // Stamped before the ack is written: when the ack repeats the last
+    // position, the server starts its clock as it reads the ack.
     let acked_at = tokio::time::Instant::now();
+    ack(view, generation, short).await;
     let deadline = acked_at + NO_PROGRESS_LIMIT + SHORT_ACK_SLACK;
     let mut ping = tokio::time::interval(std::time::Duration::from_millis(250));
     let mut pongs = 0usize;

@@ -3244,8 +3244,10 @@ mod tests {
             );
             tx.send(required_generation).unwrap();
         }
-        release_tx.send(()).unwrap();
+        // Stamped before the release: the send does not wait, and pass 1 can
+        // finish and start the cooldown before this thread runs again.
         let released_at = Instant::now();
+        release_tx.send(()).unwrap();
 
         // Pass 1 must finish real work before the follow-up starts, so the
         // wait rides the convergence budget; a swallowed generation is the
