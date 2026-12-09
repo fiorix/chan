@@ -4,7 +4,7 @@ All notable changes to this project will be documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [Unreleased]
+## [v0.138.0] - 2026-12-09
 
 v0.138.0 closes the known ways the editor could lose, double or overwrite text, apart from the cases named under Notes; brings `cs tunnel`, `cs upload` and `cs download` to the phone apps, with direct https devservers and hardened release builds; asks before closing Chan's last window quits it; lets a gateway sign people in through an OpenID Connect issuer its operator chooses; and offers post-quantum key exchange on Chan's TLS connections, with preshared keys on WireGuard peers.
 

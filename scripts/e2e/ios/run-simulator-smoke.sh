@@ -217,15 +217,15 @@ PLIST_RC=0
 node -e '
 const assert = require("node:assert/strict");
 const plist = JSON.parse(process.argv[1]);
-assert.equal(plist.CFBundleShortVersionString, "0.137.0");
-assert.equal(plist.CFBundleVersion, "0.137.0");
+assert.equal(plist.CFBundleShortVersionString, "0.138.0");
+assert.equal(plist.CFBundleVersion, "0.138.0");
 const [major, minor] = String(plist.MinimumOSVersion || "0").split(".").map(Number);
 assert.ok(major > 17 || (major === 17 && (minor || 0) >= 4), `MinimumOSVersion ${plist.MinimumOSVersion} < 17.4`);
 assert.equal(plist.NSAppTransportSecurity?.NSAllowsLocalNetworking, true);
 ' "$PLIST_JSON" >"$WORK/plist-check.log" 2>&1 || PLIST_RC="$?"
 
 if [ "$PLIST_RC" = 0 ]; then
-    echo "verdict tier4 sim-plist 0 PASS Chan.app Info.plist pins 0.137.0 and iOS >= 17.4 ($SHA)"
+    echo "verdict tier4 sim-plist 0 PASS Chan.app Info.plist pins 0.138.0 and iOS >= 17.4 ($SHA)"
 else
     echo "verdict tier4 sim-plist 1 FAIL Chan.app Info.plist check failed ($SHA)"
     cat "$WORK/plist-check.log" >&2

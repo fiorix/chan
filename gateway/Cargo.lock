@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "admin"
-version = "0.137.0"
+version = "0.138.0"
 dependencies = [
  "anyhow",
  "chan-tls",
@@ -317,7 +317,7 @@ dependencies = [
 
 [[package]]
 name = "chan-metrics"
-version = "0.137.0"
+version = "0.138.0"
 dependencies = [
  "serde",
  "tokio",
@@ -325,7 +325,7 @@ dependencies = [
 
 [[package]]
 name = "chan-tls"
-version = "0.137.0"
+version = "0.138.0"
 dependencies = [
  "ml-kem",
  "ring",
@@ -339,7 +339,7 @@ dependencies = [
 
 [[package]]
 name = "chan-tunnel-client"
-version = "0.137.0"
+version = "0.138.0"
 dependencies = [
  "axum",
  "base64",
@@ -365,7 +365,7 @@ dependencies = [
 
 [[package]]
 name = "chan-tunnel-proto"
-version = "0.137.0"
+version = "0.138.0"
 dependencies = [
  "base64",
  "bytes",
@@ -382,7 +382,7 @@ dependencies = [
 
 [[package]]
 name = "chan-tunnel-server"
-version = "0.137.0"
+version = "0.138.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -712,7 +712,7 @@ dependencies = [
 
 [[package]]
 name = "devserver-control"
-version = "0.137.0"
+version = "0.138.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -739,7 +739,7 @@ dependencies = [
 
 [[package]]
 name = "devserver-control-proto"
-version = "0.137.0"
+version = "0.138.0"
 dependencies = [
  "base64",
  "bytes",
@@ -755,7 +755,7 @@ dependencies = [
 
 [[package]]
 name = "devserver-proxy"
-version = "0.137.0"
+version = "0.138.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1061,7 +1061,7 @@ dependencies = [
 
 [[package]]
 name = "gateway-common"
-version = "0.137.0"
+version = "0.138.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -1459,7 +1459,7 @@ checksum = "3d3067d79b975e8844ca9eb072e16b31c3c1c36928edf9c6789548c524d0d954"
 
 [[package]]
 name = "identity"
-version = "0.137.0"
+version = "0.138.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2109,7 +2109,7 @@ dependencies = [
 
 [[package]]
 name = "profile"
-version = "0.137.0"
+version = "0.138.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -4101,7 +4101,7 @@ checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
 
 [[package]]
 name = "wireguard-agent"
-version = "0.137.0"
+version = "0.138.0"
 dependencies = [
  "anyhow",
  "base64",
