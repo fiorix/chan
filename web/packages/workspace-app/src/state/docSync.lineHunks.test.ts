@@ -86,6 +86,13 @@ class FakeSocket {
   }
 }
 
+/// The bound of each property test below. Each opens a session per edit,
+/// 1,320 or 2,640 of them over the fixture's 220 cases: 3 to 6 s alone, and
+/// 20 to over 30 s inside the whole suite in a gate guest of 4 CPUs and
+/// 8 GiB, where vitest sizes its pool by the host's cores. The default 30 s
+/// is a hang check, not a product bound.
+const PROPERTY_MS = 120_000;
+
 const sockets: FakeSocket[] = [];
 let tabs = 0;
 
@@ -319,7 +326,7 @@ describe("a disk change of line hunks carried over a tab's unconfirmed edit", ()
     expect(counts.across).toBeGreaterThan(100);
     expect(counts.over).toBeGreaterThan(50);
     expect(counts.outside).toBeGreaterThan(100);
-  });
+  }, PROPERTY_MS);
 
   test("an insertion lands whole where it was typed, or beside a hunk's new lines when typed at it", async () => {
     const next = rng(0x1225e7);
@@ -337,7 +344,7 @@ describe("a disk change of line hunks carried over a tab's unconfirmed edit", ()
     }
     expect(atHunk).toBeGreaterThan(150);
     expect(outside).toBeGreaterThan(150);
-  });
+  }, PROPERTY_MS);
 
   test("a replacement deletes as a deletion does and lands its text as an insertion does", async () => {
     const next = rng(0x5e7ace);
@@ -356,7 +363,7 @@ describe("a disk change of line hunks carried over a tab's unconfirmed edit", ()
     expect(counts.inside).toBeGreaterThan(30);
     expect(counts.across).toBeGreaterThan(80);
     expect(counts.outside).toBeGreaterThan(80);
-  });
+  }, PROPERTY_MS);
 });
 
 type Push = { version: number; updates: { clientID: string; changes: unknown }[] };
