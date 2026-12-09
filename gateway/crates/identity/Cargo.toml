@@ -68,8 +68,8 @@ wiremock = "0.6"
 
 [package.metadata.deb]
 name = "chan-gateway-identity"
-maintainer = "fiorix <fiorix@gmail.com>"
-copyright = "2026, fiorix <fiorix@gmail.com>"
+maintainer = "Hexcroft <chan@hexcroft.com>"
+copyright = "2026 Alexandre Fiori"
 license-file = ["../../LICENSE", "0"]
 extended-description = """\
 Public-facing OAuth2 sign-in service for the chan-gateway suite.

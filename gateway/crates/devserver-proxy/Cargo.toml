@@ -65,8 +65,8 @@ tower = { version = "0.5", features = ["util"] }
 
 [package.metadata.deb]
 name = "chan-gateway-devserver-proxy"
-maintainer = "fiorix <fiorix@gmail.com>"
-copyright = "2026, fiorix <fiorix@gmail.com>"
+maintainer = "Hexcroft <chan@hexcroft.com>"
+copyright = "2026 Alexandre Fiori"
 license-file = ["../../LICENSE", "0"]
 extended-description = """\
 Fleet data-plane service for the chan-gateway suite. The tunnel listener

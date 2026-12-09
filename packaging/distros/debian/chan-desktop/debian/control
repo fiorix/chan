@@ -1,7 +1,7 @@
 Source: chan-desktop
 Section: editors
 Priority: optional
-Maintainer: Alexandre Fiori <fiorix@gmail.com>
+Maintainer: Hexcroft <chan@hexcroft.com>
 Standards-Version: 4.6.2
 Rules-Requires-Root: no
 Homepage: https://chan.app

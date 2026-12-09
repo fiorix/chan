@@ -2,4 +2,4 @@ chan-desktop (@VERSION@-1~@SERIES@@SERIESREV@) @SERIES@; urgency=medium
 
   * Vendored source package for @PPA@.
 
- -- Alexandre Fiori <fiorix@gmail.com>  @DATE@
+ -- Hexcroft <chan@hexcroft.com>  @DATE@

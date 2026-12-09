@@ -49,8 +49,8 @@ tower = { version = "0.5", features = ["util"] }
 # for the systemd unit, env template and postinst script.
 [package.metadata.deb]
 name = "chan-gateway-profile"
-maintainer = "fiorix <fiorix@gmail.com>"
-copyright = "2026, fiorix <fiorix@gmail.com>"
+maintainer = "Hexcroft <chan@hexcroft.com>"
+copyright = "2026 Alexandre Fiori"
 license-file = ["../../LICENSE", "0"]
 extended-description = """\
 Internal HTTP API in front of Postgres for the chan-gateway suite.

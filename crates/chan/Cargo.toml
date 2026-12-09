@@ -134,7 +134,7 @@ chan-server = { workspace = true, default-features = false, features = ["metal",
 # native macOS package, so no Cargo metadata for one.
 
 [package.metadata.deb]
-maintainer = "Alexandre Fiori <fiorix@gmail.com>"
+maintainer = "Hexcroft <chan@hexcroft.com>"
 copyright = "2026 Alexandre Fiori"
 license-file = ["../../LICENSE", "0"]
 extended-description = """

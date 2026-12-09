@@ -52,8 +52,8 @@ EOF
     export GIT_SSH_COMMAND="ssh -i $work/aur-key -o IdentitiesOnly=yes -o UserKnownHostsFile=$work/aur-known-hosts -o StrictHostKeyChecking=yes"
     clone="$work/aur"
     git clone "ssh://aur@aur.archlinux.org/$pkgbase.git" "$clone"
-    git -C "$clone" config user.name "Alexandre Fiori"
-    git -C "$clone" config user.email "fiorix@gmail.com"
+    git -C "$clone" config user.name "Hexcroft"
+    git -C "$clone" config user.email "chan@hexcroft.com"
     # The clone is the pre-push ground truth: the version the AUR had on
     # master before this run touched it, or nothing for a pkgbase that has
     # never been pushed. The verify step tolerates the RPC index reporting a

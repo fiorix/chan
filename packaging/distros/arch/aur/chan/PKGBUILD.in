@@ -1,4 +1,4 @@
-# Maintainer: Alexandre Fiori <fiorix@gmail.com>
+# Maintainer: Hexcroft <chan@hexcroft.com>
 #
 # Versionless template. packaging/distros/arch/make-aur-package.sh renders the
 # release version, pkgrel, source location, and checksum into the AUR metadata.

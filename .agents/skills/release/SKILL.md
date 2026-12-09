@@ -81,7 +81,7 @@ The marketing site reads the workspace version at build time, so it needs no sep
 
 GA only (not rc pins), the distro source packages: both publish after the tag via `publish-downstream`, so neither gates it, but keep them current in the GA commit:
 
-- Fedora COPR: bump `%global upstream_version` in BOTH `packaging/distros/fedora/chan.spec` and `chan-desktop.spec` (a fallback: COPR's `make-srpm.sh` rewrites it from the workspace Cargo.toml), and prepend a dated `%changelog` entry to BOTH.
+- Fedora COPR: bump `%global upstream_version` in BOTH `packaging/distros/fedora/chan.spec` and `chan-desktop.spec` (a fallback: COPR's `make-srpm.sh` rewrites it from the workspace Cargo.toml), and prepend a dated `%changelog` entry to BOTH, signed `Hexcroft <chan@hexcroft.com>` (entries before 0.139.0 keep the old name).
 - Ubuntu Launchpad (PPA): no manual version edit. `packaging/distros/debian/build-source.sh` derives the version from `HEAD:Cargo.toml` and fills the `debian/{chan,chan-desktop}/debian/changelog.in` `@VERSION@`/`@DATE@` template at build time; there is no per-release Debian changelog to hand-edit.
 - Arch: no manual version edit and no GA pin. `packaging/linux/arch/PKGBUILD` remains the local binary QA path. The AUR renderer under `packaging/distros/arch/` derives `pkgver` from the GA tag and uses `pkgrel=1` unless a packaging-only repair is dispatched explicitly (`aur_pkgrel`).
 - Nix: no manual version edit. The flake reads the root Cargo workspace version, and the GA downstream job adds a revision to each stable Cachix pin after building the tagged source (`packaging/nix/README.md`, Cachix release path).

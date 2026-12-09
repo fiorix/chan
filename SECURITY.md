@@ -4,7 +4,7 @@
 
 If you believe you've found a security issue in chan, please report it privately. Do **not** open a public GitHub issue.
 
-Email: **fiorix@gmail.com**
+Email: **security@hexcroft.com**
 
 Please include:
 

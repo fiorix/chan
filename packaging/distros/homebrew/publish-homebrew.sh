@@ -48,8 +48,8 @@ EOF
         clone="$work/tap"
         git clone "$remote" "$clone"
     fi
-    git -C "$clone" config user.name "Alexandre Fiori"
-    git -C "$clone" config user.email "fiorix@gmail.com"
+    git -C "$clone" config user.name "Hexcroft"
+    git -C "$clone" config user.email "chan@hexcroft.com"
     install -D "$generated/Casks/chan-desktop.rb" "$clone/Casks/chan-desktop.rb"
     install -D "$generated/Formula/chan.rb" "$clone/Formula/chan.rb"
     git -C "$clone" add -- Casks/chan-desktop.rb Formula/chan.rb
