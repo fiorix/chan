@@ -1291,17 +1291,23 @@ async fn transfer_route_admits_body_beyond_the_general_request_cap() {
     let body = vec![b'x'; 8 * 1024];
     let cookie = session_and_csrf_cookie(&app, uid, "blog", &host, csrf);
 
-    let res = client
-        .post(format!("http://{proxy_addr}/blog/api/fs/upload"))
-        .header(header::HOST, &host)
-        .header(header::COOKIE, &cookie)
-        .header("x-chan-csrf", csrf)
-        .body(body.clone())
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(res.status(), StatusCode::OK);
-    assert_eq!(captured.requests.lock().unwrap().len(), 1);
+    // A workspace tenant and the terminal tenant get the same allowance.
+    for (path, forwarded) in [
+        ("/blog/api/fs/upload", 1),
+        ("/api/terminal/api/fs/upload", 2),
+    ] {
+        let res = client
+            .post(format!("http://{proxy_addr}{path}"))
+            .header(header::HOST, &host)
+            .header(header::COOKIE, &cookie)
+            .header("x-chan-csrf", csrf)
+            .body(body.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK, "{path}");
+        assert_eq!(captured.requests.lock().unwrap().len(), forwarded, "{path}");
+    }
 
     // A non-transfer route over the same cap is cut mid-body and never
     // reaches the devserver.
@@ -1316,7 +1322,7 @@ async fn transfer_route_admits_body_beyond_the_general_request_cap() {
         .unwrap();
     assert_eq!(res.status(), StatusCode::PAYLOAD_TOO_LARGE);
     assert_eq!(res.text().await.unwrap(), "payload too large");
-    assert_eq!(captured.requests.lock().unwrap().len(), 1);
+    assert_eq!(captured.requests.lock().unwrap().len(), 2);
     app.cleanup().await;
 }
 
@@ -1339,17 +1345,21 @@ async fn transfer_route_serves_body_beyond_the_general_response_cap() {
     let proxy_addr = serve_router_real(app.router.clone()).await;
     let client = reqwest::Client::new();
 
-    let res = client
-        .get(format!(
-            "http://{proxy_addr}/blog/api/fs/big.bin?download=1"
-        ))
-        .header(header::HOST, &host)
-        .header(header::COOKIE, &cookie)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(res.status(), StatusCode::OK);
-    assert_eq!(res.bytes().await.unwrap().len(), 8 * 1024);
+    // A workspace tenant and the terminal tenant get the same allowance.
+    for path in [
+        "/blog/api/fs/big.bin?download=1",
+        "/api/terminal/api/fs/big.bin?download=1",
+    ] {
+        let res = client
+            .get(format!("http://{proxy_addr}{path}"))
+            .header(header::HOST, &host)
+            .header(header::COOKIE, &cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK, "{path}");
+        assert_eq!(res.bytes().await.unwrap().len(), 8 * 1024, "{path}");
+    }
 
     let res = client
         .get(format!("http://{proxy_addr}/blog/api/graph"))

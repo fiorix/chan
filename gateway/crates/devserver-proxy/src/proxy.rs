@@ -803,9 +803,15 @@ enum TransferRoute {
     ServerSideCopy,
 }
 
+/// Mount path of the devserver's shared terminal tenant, the one tenant
+/// mounted two segments deep. It mirrors the devserver's fixed terminal
+/// prefix; a workspace slug can never be `api`, so it is unambiguous.
+const TERMINAL_TENANT_PATH: &str = "api/terminal/";
+
 /// Classify a forwarded request by method, path, and query. The path
-/// here is the forwarded `/{workspace}/...` path; the tenant segment is
-/// stripped before matching so workspace and terminal tenants classify
+/// here is the forwarded tenant path; the tenant prefix, a workspace's
+/// `/{workspace}` or the terminal tenant's `/api/terminal`, is stripped
+/// before matching so workspace and terminal tenants classify
 /// identically. Only the sanctioned bulk shapes qualify:
 ///
 /// - `POST /{tenant}/api/fs/upload` (multipart upload),
@@ -821,7 +827,10 @@ fn transfer_route_class(method: &Method, path_and_query: &str) -> Option<Transfe
     let path = parts.next().unwrap_or("");
     let query = parts.next();
     let rest = path.strip_prefix('/')?;
-    let tenant_path = rest.split_once('/').map(|(_, tail)| tail).unwrap_or("");
+    let tenant_path = match rest.strip_prefix(TERMINAL_TENANT_PATH) {
+        Some(tail) => tail,
+        None => rest.split_once('/').map(|(_, tail)| tail).unwrap_or(""),
+    };
     if method == Method::POST {
         if tenant_path == "api/fs/upload" {
             return Some(TransferRoute::Bulk);
@@ -2533,6 +2542,21 @@ mod tests {
             "/t/api/fs/archive.tar?download=true"
         )));
         assert!(copy(class(&Method::POST, "/blog/api/fs/transfer")));
+
+        // The terminal tenant classifies like a workspace tenant.
+        assert!(bulk(class(
+            &Method::POST,
+            "/api/terminal/api/fs/upload?w=w-1&root=filesystem"
+        )));
+        assert!(bulk(class(
+            &Method::GET,
+            "/api/terminal/api/fs/big.bin?download=1"
+        )));
+        assert!(copy(class(&Method::POST, "/api/terminal/api/fs/transfer")));
+        assert!(class(&Method::GET, "/api/terminal/api/fs/big.bin").is_none());
+        assert!(class(&Method::GET, "/api/terminal/api/fs/upload").is_none());
+        // Two leading segments that are not the terminal tenant.
+        assert!(class(&Method::POST, "/api/other/api/fs/upload").is_none());
 
         // The same paths under the wrong method stay general.
         for method in [Method::GET, Method::PUT, Method::DELETE] {
